@@ -1,0 +1,161 @@
+package proxy
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+)
+
+type CaddyDriver struct {
+	AdminURL string
+	Client   *http.Client
+}
+
+func NewCaddyDriver(adminURL string) *CaddyDriver {
+	return &CaddyDriver{
+		AdminURL: strings.TrimSuffix(adminURL, "/"),
+		Client:   &http.Client{Timeout: 10 * time.Second},
+	}
+}
+
+// ensureBaseServer guarantees the primary HTTP/HTTPS server block ('vxpanel_srv') exists in Caddy.
+func (c *CaddyDriver) ensureBaseServer() error {
+	resp, err := c.Client.Get(c.AdminURL + "/config/apps/http/servers/vxpanel_srv")
+	if err == nil {
+		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			return nil
+		}
+	}
+
+	baseConfig := map[string]any{
+		"apps": map[string]any{
+			"http": map[string]any{
+				"servers": map[string]any{
+					"vxpanel_srv": map[string]any{
+						"listen": []string{":80", ":443"},
+						"routes": []any{},
+					},
+				},
+			},
+		},
+	}
+
+	body, _ := json.Marshal(baseConfig)
+	req, _ := http.NewRequest(http.MethodPost, c.AdminURL+"/load", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+
+	res, err := c.Client.Do(req)
+	if err != nil {
+		return fmt.Errorf("caddy admin API unreachable: %w", err)
+	}
+	defer res.Body.Close()
+
+	if res.StatusCode >= 300 {
+		errBytes, _ := io.ReadAll(res.Body)
+		return fmt.Errorf("caddy init failed (%d): %s", res.StatusCode, string(errBytes))
+	}
+	return nil
+}
+
+func (c *CaddyDriver) UpsertSite(cfg SiteConfig) error {
+	if err := c.ensureBaseServer(); err != nil {
+		return err
+	}
+
+	routeID := siteRouteID(cfg.Domain)
+	dialTarget := normalizeHostPort(cfg.UpstreamTarget)
+
+	// Remove existing route with same ID if present (clean idempotent update)
+	_ = c.RemoveSite(cfg.Domain)
+
+	handlers := []map[string]any{
+		{
+			"handler": "headers",
+			"response": map[string]any{
+				"set": map[string][]string{
+					"X-Frame-Options":        {"SAMEORIGIN"},
+					"X-Content-Type-Options": {"nosniff"},
+					"Referrer-Policy":        {"strict-origin-when-cross-origin"},
+				},
+			},
+		},
+		{
+			"handler": "reverse_proxy",
+			"upstreams": []map[string]string{
+				{"dial": dialTarget},
+			},
+			"headers": map[string]any{
+				"request": map[string]any{
+					"set": map[string][]string{
+						"X-Forwarded-Proto": {"{http.request.scheme}"},
+						"X-Real-IP":         {"{http.request.remote.host}"},
+					},
+				},
+			},
+		},
+	}
+
+	routePayload := map[string]any{
+		"@id": routeID,
+		"match": []map[string]any{
+			{"host": []string{cfg.Domain}},
+		},
+		"handle": []map[string]any{
+			{
+				"handler": "subroute",
+				"routes": []map[string]any{
+					{"handle": handlers},
+				},
+			},
+		},
+		"terminal": true,
+	}
+
+	body, err := json.Marshal(routePayload)
+	if err != nil {
+		return err
+	}
+
+	endpoint := fmt.Sprintf("%s/config/apps/http/servers/vxpanel_srv/routes", c.AdminURL)
+	req, _ := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+
+	res, err := c.Client.Do(req)
+	if err != nil {
+		return fmt.Errorf("caddy add route failed: %w", err)
+	}
+	defer res.Body.Close()
+
+	if res.StatusCode >= 300 {
+		errBytes, _ := io.ReadAll(res.Body)
+		return fmt.Errorf("caddy rejected route (%d): %s", res.StatusCode, string(errBytes))
+	}
+
+	return nil
+}
+
+func (c *CaddyDriver) RemoveSite(domain string) error {
+	routeID := siteRouteID(domain)
+	req, _ := http.NewRequest(http.MethodDelete, fmt.Sprintf("%s/id/%s", c.AdminURL, routeID), nil)
+	res, err := c.Client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	return nil
+}
+
+func (c *CaddyDriver) Reload() error {
+	// Caddy Admin API applies changes instantaneously without process reload
+	return nil
+}
+
+func siteRouteID(domain string) string {
+	clean := strings.ReplaceAll(domain, ".", "_")
+	return "vxpanel_site_" + clean
+}

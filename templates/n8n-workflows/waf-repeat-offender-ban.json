@@ -1,0 +1,64 @@
+{
+  "name": "VXPanel - WAF Repeat Offender Auto-Ban",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "vxpanel-waf-shield",
+        "responseMode": "onReceived"
+      },
+      "name": "WAF Event Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "number": [
+            {
+              "value1": "={{ $json.body.data.offense_count }}",
+              "operation": "largerEqual",
+              "value2": 5
+            }
+          ]
+        }
+      },
+      "name": "Repeat Attacker (>=5)?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://host.docker.internal:8443/api/v1/firewall/block-ip",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "Bearer {{ $env.VXPANEL_API_TOKEN }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ ip: $json.body.data.attacker_ip, reason: 'Automated n8n WAF Escalation (>=5 offenses)' }) }}"
+      },
+      "name": "Block IP at Host Firewall",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [700, 220]
+    }
+  ],
+  "connections": {
+    "WAF Event Trigger": {
+      "main": [[{ "node": "Repeat Attacker (>=5)?", "type": "main", "index": 0 }]]
+    },
+    "Repeat Attacker (>=5)?": {
+      "main": [[{ "node": "Block IP at Host Firewall", "type": "main", "index": 0 }]]
+    }
+  },
+  "active": true
+}

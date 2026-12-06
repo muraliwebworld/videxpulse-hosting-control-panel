@@ -1,0 +1,149 @@
+package proxy
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"text/template"
+)
+
+type NginxDriver struct {
+	SitesDir string
+}
+
+func NewNginxDriver(sitesDir string) *NginxDriver {
+	_ = os.MkdirAll(sitesDir, 0755)
+	return &NginxDriver{SitesDir: sitesDir}
+}
+
+const nginxVhostTemplate = `# Managed by VXPanel - Do not edit manually
+server {
+    listen 80;
+    listen [::]:80;
+    server_name {{ .Domain }};
+
+    client_max_body_size {{ .ClientMaxBody }};
+
+    # Security Headers
+    add_header X-Frame-Options "SAMEORIGIN" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+
+    # Access & Error Logs for CrowdSec & AI Log Diagnostics
+    access_log /var/log/nginx/{{ .SafeName }}.access.log;
+    error_log  /var/log/nginx/{{ .SafeName }}.error.log warn;
+
+    location / {
+        proxy_pass {{ .UpstreamURL }};
+        proxy_http_version 1.1;
+
+        # WebSocket & Server-Sent Events (SSE) support for n8n & AI streaming
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_buffering off;
+        proxy_cache off;
+
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        proxy_connect_timeout 60s;
+        proxy_send_timeout 300s;
+        proxy_read_timeout 300s;
+    }
+}
+`
+
+func (n *NginxDriver) UpsertSite(cfg SiteConfig) error {
+	if err := os.MkdirAll(n.SitesDir, 0755); err != nil {
+		return err
+	}
+
+	safeName := sanitizeDomainFilename(cfg.Domain)
+	finalPath := filepath.Join(n.SitesDir, safeName+".conf")
+	backupPath := finalPath + ".bak"
+	tempPath := finalPath + ".tmp"
+
+	// Backup existing config if updating
+	hadExisting := false
+	if existing, err := os.ReadFile(finalPath); err == nil {
+		hadExisting = true
+		_ = os.WriteFile(backupPath, existing, 0644)
+	}
+
+	tmpl, err := template.New("nginx_vhost").Parse(nginxVhostTemplate)
+	if err != nil {
+		return fmt.Errorf("parse nginx template: %w", err)
+	}
+
+	data := map[string]any{
+		"Domain":        cfg.Domain,
+		"SafeName":      safeName,
+		"UpstreamURL":   normalizeHTTPURL(cfg.UpstreamTarget),
+		"ClientMaxBody": cfg.ClientMaxBody,
+	}
+
+	var rendered bytes.Buffer
+	if err := tmpl.Execute(&rendered, data); err != nil {
+		return fmt.Errorf("render nginx vhost: %w", err)
+	}
+
+	// Write staging file and atomically rename into place
+	if err := os.WriteFile(tempPath, rendered.Bytes(), 0644); err != nil {
+		return fmt.Errorf("write temp vhost: %w", err)
+	}
+	if err := os.Rename(tempPath, finalPath); err != nil {
+		return fmt.Errorf("atomic swap vhost: %w", err)
+	}
+
+	// Validate with nginx -t before reloading
+	if err := n.testConfig(); err != nil {
+		// Rollback immediately on invalid syntax
+		if hadExisting {
+			_ = os.Rename(backupPath, finalPath)
+		} else {
+			_ = os.Remove(finalPath)
+		}
+		return fmt.Errorf("nginx config validation failed (rolled back): %w", err)
+	}
+
+	_ = os.Remove(backupPath)
+	return n.Reload()
+}
+
+func (n *NginxDriver) RemoveSite(domain string) error {
+	safeName := sanitizeDomainFilename(domain)
+	finalPath := filepath.Join(n.SitesDir, safeName+".conf")
+	if err := os.Remove(finalPath); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err := n.testConfig(); err != nil {
+		return err
+	}
+	return n.Reload()
+}
+
+func (n *NginxDriver) testConfig() error {
+	cmd := exec.Command("nginx", "-t")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func (n *NginxDriver) Reload() error {
+	cmd := exec.Command("systemctl", "reload", "nginx")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("nginx reload failed: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func sanitizeDomainFilename(domain string) string {
+	r := strings.NewReplacer("/", "_", "\\", "_", "..", "_", " ", "_")
+	return r.Replace(strings.ToLower(strings.TrimSpace(domain)))
+}

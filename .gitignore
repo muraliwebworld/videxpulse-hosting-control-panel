@@ -1,0 +1,19 @@
+# Binaries & Build Artifacts
+/dist/
+/vxpanel
+*.exe
+*.test
+*.out
+
+# Frontend
+/web/node_modules/
+/web/dist/*
+!/web/dist/.keep
+
+# Local Data & Secrets
+*.db
+*.db-wal
+*.db-shm
+.env
+config.env
+.DS_Store

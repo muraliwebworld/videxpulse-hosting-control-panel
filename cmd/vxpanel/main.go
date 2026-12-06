@@ -1,0 +1,762 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"os/exec"
+	"runtime"
+	"strconv"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
+	"github.com/go-chi/cors"
+	"golang.org/x/crypto/bcrypt"
+
+	"github.com/muraliwebworld/vxpanel-web-panel"
+	"github.com/muraliwebworld/vxpanel-web-panel/internal/ai"
+	"github.com/muraliwebworld/vxpanel-web-panel/internal/auth"
+	"github.com/muraliwebworld/vxpanel-web-panel/internal/backup"
+	"github.com/muraliwebworld/vxpanel-web-panel/internal/db"
+	"github.com/muraliwebworld/vxpanel-web-panel/internal/docker"
+	"github.com/muraliwebworld/vxpanel-web-panel/internal/events"
+	"github.com/muraliwebworld/vxpanel-web-panel/internal/files"
+	"github.com/muraliwebworld/vxpanel-web-panel/internal/monitor"
+	"github.com/muraliwebworld/vxpanel-web-panel/internal/osdriver"
+	"github.com/muraliwebworld/vxpanel-web-panel/internal/proxy"
+	"github.com/muraliwebworld/vxpanel-web-panel/internal/security"
+	"github.com/muraliwebworld/vxpanel-web-panel/internal/ssl"
+	"github.com/muraliwebworld/vxpanel-web-panel/internal/terminal"
+)
+
+var (
+	Version   = "0.1.0-alpha"
+	Commit    = "dev"
+	BuildDate = "unknown"
+)
+
+type App struct {
+	DB       *sql.DB
+	OSDriver osdriver.OSDriver
+	Proxy    *proxy.DualProxyManager
+	Docker   *docker.Provisioner
+	Events   *events.Bus
+	Backup   *backup.Scheduler
+	SSL      *ssl.Monitor
+	Port     string
+}
+
+func main() {
+	cmd := "serve"
+	if len(os.Args) > 1 {
+		cmd = os.Args[1]
+	}
+
+	dbPath := getEnv("VXPANEL_DB_PATH", "/var/lib/vxpanel/vxpanel.db")
+	port := getEnv("VXPANEL_PORT", "8443")
+
+	switch cmd {
+	case "version":
+		fmt.Printf("VXPanel v%s (%s/%s, commit=%s, built=%s)\n", Version, runtime.GOOS, runtime.GOARCH, Commit, BuildDate)
+		return
+
+	case "reset-password":
+		if len(os.Args) < 3 {
+			log.Fatal("Usage: vxpanel reset-password <new-password>")
+		}
+		database, err := db.InitSQLite(dbPath)
+		if err != nil {
+			log.Fatalf("DB init failed: %v", err)
+		}
+		defer database.Close()
+		if err := setAdminPassword(database, os.Args[2]); err != nil {
+			log.Fatalf("Failed to update password: %v", err)
+		}
+		fmt.Println("Admin password updated successfully.")
+		return
+
+	case "mcp":
+		driver, err := osdriver.NewDriver()
+		if err != nil {
+			log.Fatal(err)
+		}
+		mcpSrv := ai.NewMCPServer(driver)
+		if err := mcpSrv.ServeStdio(os.Stdin, os.Stdout); err != nil {
+			log.Fatal(err)
+		}
+		return
+
+	case "upgrade":
+		if err := selfUpgrade(); err != nil {
+			log.Fatalf("Upgrade failed: %v", err)
+		}
+		fmt.Println("VXPanel upgraded successfully. Restarting service...")
+		_ = exec.Command("systemctl", "restart", "vxpanel").Run()
+		return
+
+	case "decrypt-backup":
+		if len(os.Args) < 4 {
+			log.Fatal("Usage: vxpanel decrypt-backup <file.tar.gz.enc> <passphrase> [output.tar.gz]")
+		}
+		src := os.Args[2]
+		pass := os.Args[3]
+		dst := src + ".tar.gz"
+		if len(os.Args) >= 5 {
+			dst = os.Args[4]
+		}
+		if err := backup.DecryptFileAES256(src, dst, pass); err != nil {
+			log.Fatalf("Decrypt failed: %v", err)
+		}
+		fmt.Printf("Decrypted archive written to %s\n", dst)
+		return
+
+	case "serve":
+		database, err := db.InitSQLite(dbPath)
+		if err != nil {
+			log.Fatalf("DB init failed: %v", err)
+		}
+		defer database.Close()
+
+		ensureAdminSeeded(database)
+
+		driver, err := osdriver.NewDriver()
+		if err != nil {
+			log.Fatalf("OS driver detection failed (running on non-Linux dev?): %v", err)
+		}
+
+		jwtSecret := getEnv("VXPANEL_JWT_SECRET", "change-me-in-config-env")
+		dataDir := getEnv("VXPANEL_DATA_DIR", "/var/lib/vxpanel")
+
+		eventBus := events.NewBus(database, jwtSecret)
+		app := &App{
+			DB:       database,
+			OSDriver: driver,
+			Proxy:    proxy.NewDualProxyManager(),
+			Docker:   docker.NewProvisioner(dataDir+"/stacks", database),
+			Events:   eventBus,
+			Backup:   backup.NewScheduler(database, eventBus, dataDir+"/backups"),
+			SSL:      ssl.NewMonitor(database, eventBus),
+			Port:     port,
+		}
+		app.StartServer(jwtSecret)
+
+	default:
+		log.Fatalf("Unknown command: %s (available: serve, reset-password, mcp, upgrade, decrypt-backup, version)", cmd)
+	}
+}
+
+func (a *App) StartServer(jwtSecret string) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Background workers
+	go a.SSL.StartBackgroundLoop(ctx)
+	go monitor.NewWatcher(a.Events).Start(ctx)
+	if cfg, err := a.Backup.LoadConfig(); err == nil && cfg.Enabled {
+		go a.Backup.StartCron(ctx, cfg)
+	}
+
+	apiToken := getEnv("VXPANEL_API_TOKEN", "")
+	authMgr := auth.NewManager(a.DB, jwtSecret, apiToken)
+	mcpSrv := ai.NewMCPServer(a.OSDriver)
+	copilot := ai.NewCoPilot(mcpSrv)
+	termHandler := terminal.NewHandler(jwtSecret)
+	fileMgr := files.NewManager("/var/www", "/var/lib/vxpanel/stacks", "/etc/vxpanel")
+
+	r := chi.NewRouter()
+	r.Use(middleware.RequestID)
+	r.Use(middleware.RealIP)
+	r.Use(middleware.Logger)
+	r.Use(middleware.Recoverer)
+	r.Use(middleware.Timeout(60 * time.Second))
+	r.Use(cors.Handler(cors.Options{
+		AllowedOrigins:   []string{"*"},
+		AllowedMethods:   []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
+		AllowedHeaders:   []string{"Accept", "Authorization", "Content-Type"},
+		AllowCredentials: true,
+	}))
+
+	// API v1 Routes
+	r.Route("/api/v1", func(r chi.Router) {
+		// Public routes
+		r.Get("/health", a.handleHealth)
+		r.Post("/auth/login", authMgr.HandleLogin)
+		r.Get("/terminal/ws", termHandler.ServeWS) // Authenticates via ?token= query param
+
+		// Protected routes (JWT or VXPANEL_API_TOKEN required)
+		r.Group(func(r chi.Router) {
+			r.Use(authMgr.RequireAuth)
+
+			r.Get("/auth/me", authMgr.HandleMe)
+			r.Get("/system/info", a.handleSystemInfo)
+
+			// Sites & Dual Proxy
+			r.Get("/sites", a.handleListSites)
+			r.Post("/sites", a.handleCreateSite)
+			r.Delete("/sites/{domain}", a.handleDeleteSite)
+			r.Post("/sites/{domain}/waf", a.handleToggleSiteWAF)
+
+			// Docker Stacks
+			r.Get("/stacks", a.handleListStacks)
+			r.Post("/stacks/deploy", a.handleDeployStack)
+			r.Post("/stacks/{name}/{action}", a.handleControlStack)
+
+			// Firewall, CrowdSec, Services & SSH Hardening
+			r.Post("/firewall/allow", a.handleFirewallAllow)
+			r.Post("/firewall/block-ip", a.handleFirewallBlockIP)
+			r.Post("/services/{name}/{action}", a.handleServiceAction)
+			r.Get("/security/decisions", a.handleListDecisions)
+			r.Post("/security/unban", a.handleUnbanIP)
+			r.Get("/security/ssh", a.handleGetSSHStatus)
+			r.Post("/security/ssh", a.handleUpdateSSH)
+
+			// Chrooted File Manager
+			r.Get("/files/list", fileMgr.HandleList)
+			r.Get("/files/read", fileMgr.HandleRead)
+			r.Post("/files/write", fileMgr.HandleWrite)
+			r.Post("/files/upload", fileMgr.HandleUpload)
+
+			// Backups & SSL
+			r.Get("/backups/config", a.handleGetBackupConfig)
+			r.Post("/backups/config", a.handleSaveBackupConfig)
+			r.Post("/backups/run", a.handleRunBackup)
+			r.Get("/ssl/status", a.handleSSLStatus)
+
+			// Event Bus, SSE & n8n Webhooks
+			r.Get("/events", a.handleListEvents)
+			r.Get("/events/stream", a.handleEventStream)
+			r.Get("/webhooks", a.handleListWebhooks)
+			r.Post("/webhooks", a.handleRegisterWebhook)
+			r.Delete("/webhooks/{id}", a.handleDeleteWebhook)
+
+			// MCP & AI Co-Pilot
+			r.Handle("/mcp", mcpSrv)
+			r.Post("/ai/ask", func(w http.ResponseWriter, r *http.Request) {
+				var req struct {
+					Prompt      string `json:"prompt"`
+					ProviderURL string `json:"provider_url"`
+					APIKey      string `json:"api_key"`
+					Model       string `json:"model"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Prompt == "" {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": "prompt is required"})
+					return
+				}
+				if req.ProviderURL == "" {
+					req.ProviderURL = "http://127.0.0.1:11434/v1"
+				}
+				if req.Model == "" {
+					req.Model = "qwen2.5:7b"
+				}
+				answer, err := copilot.Ask(ai.CoPilotConfig{
+					ProviderURL: req.ProviderURL,
+					APIKey:      req.APIKey,
+					Model:       req.Model,
+				}, req.Prompt)
+				if err != nil {
+					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+					return
+				}
+				writeJSON(w, http.StatusOK, map[string]string{"answer": answer})
+			})
+		})
+	})
+
+	// Serve embedded React UI for all non-API routes
+	r.Handle("/*", vxpanel.SPAHandler())
+
+	addr := ":" + a.Port
+	if getEnv("VXPANEL_INSECURE_HTTP", "false") == "true" {
+		log.Printf("VXPanel v%s starting on http://%s (OS: %s)", Version, addr, a.OSDriver.Info().ID)
+		if err := http.ListenAndServe(addr, r); err != nil {
+			log.Fatalf("Server failed: %v", err)
+		}
+		return
+	}
+
+	certPath := getEnv("VXPANEL_TLS_CERT", "/etc/vxpanel/certs/vxpanel.crt")
+	keyPath := getEnv("VXPANEL_TLS_KEY", "/etc/vxpanel/certs/vxpanel.key")
+	if err := security.EnsureSelfSignedTLS(certPath, keyPath); err != nil {
+		log.Fatalf("TLS setup failed: %v", err)
+	}
+	log.Printf("VXPanel v%s starting on https://%s (OS: %s)", Version, addr, a.OSDriver.Info().ID)
+	if err := http.ListenAndServeTLS(addr, certPath, keyPath, r); err != nil {
+		log.Fatalf("TLS server failed: %v", err)
+	}
+}
+
+// --- Handlers ---
+
+func (a *App) handleHealth(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":  "ok",
+		"version": Version,
+		"os":      a.OSDriver.Info(),
+	})
+}
+
+func (a *App) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
+	caddyStatus, _ := a.OSDriver.ServiceStatus("caddy")
+	nginxStatus, _ := a.OSDriver.ServiceStatus("nginx")
+	dockerStatus, _ := a.OSDriver.ServiceStatus("docker")
+	crowdsecStatus, _ := a.OSDriver.ServiceStatus("crowdsec")
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"os":       a.OSDriver.Info(),
+		"cpu_arch": runtime.GOARCH,
+		"metrics":  monitor.SampleHost(),
+		"services": map[string]string{
+			"caddy":    caddyStatus,
+			"nginx":    nginxStatus,
+			"docker":   dockerStatus,
+			"crowdsec": crowdsecStatus,
+		},
+	})
+}
+
+func (a *App) handleListSites(w http.ResponseWriter, r *http.Request) {
+	rows, err := a.DB.Query(`SELECT id, domain, proxy_engine, upstream_target, ssl_enabled, waf_enabled, status, created_at FROM sites ORDER BY id DESC`)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	defer rows.Close()
+
+	type siteRow struct {
+		ID             int    `json:"id"`
+		Domain         string `json:"domain"`
+		ProxyEngine    string `json:"proxy_engine"`
+		UpstreamTarget string `json:"upstream_target"`
+		SSLEnabled     bool   `json:"ssl_enabled"`
+		WAFEnabled     bool   `json:"waf_enabled"`
+		Status         string `json:"status"`
+		CreatedAt      string `json:"created_at"`
+	}
+	var sites []siteRow
+	for rows.Next() {
+		var s siteRow
+		if err := rows.Scan(&s.ID, &s.Domain, &s.ProxyEngine, &s.UpstreamTarget, &s.SSLEnabled, &s.WAFEnabled, &s.Status, &s.CreatedAt); err == nil {
+			sites = append(sites, s)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sites": sites})
+}
+
+func (a *App) handleCreateSite(w http.ResponseWriter, r *http.Request) {
+	var cfg proxy.SiteConfig
+	if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid site payload"})
+		return
+	}
+	if cfg.Engine == "" {
+		cfg.Engine = proxy.EngineCaddy
+	}
+	if err := a.Proxy.UpsertSite(cfg); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+
+	_, err := a.DB.Exec(`
+		INSERT INTO sites (domain, proxy_engine, upstream_target, ssl_enabled, waf_enabled)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(domain) DO UPDATE SET
+			proxy_engine = excluded.proxy_engine,
+			upstream_target = excluded.upstream_target,
+			ssl_enabled = excluded.ssl_enabled,
+			waf_enabled = excluded.waf_enabled
+	`, cfg.Domain, string(cfg.Engine), cfg.UpstreamTarget, cfg.SSLEnabled, cfg.WAFEnabled)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "site.upsert", cfg.Domain, string(cfg.Engine))
+	writeJSON(w, http.StatusOK, map[string]any{"status": "configured", "site": cfg})
+}
+
+func (a *App) handleDeleteSite(w http.ResponseWriter, r *http.Request) {
+	domain := chi.URLParam(r, "domain")
+	var engine string
+	_ = a.DB.QueryRow(`SELECT proxy_engine FROM sites WHERE domain = ?`, domain).Scan(&engine)
+
+	if err := a.Proxy.RemoveSite(domain, proxy.EngineType(engine)); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+
+	_, _ = a.DB.Exec(`DELETE FROM sites WHERE domain = ?`, domain)
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "site.delete", domain, engine)
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted", "domain": domain})
+}
+
+func (a *App) handleToggleSiteWAF(w http.ResponseWriter, r *http.Request) {
+	domain := chi.URLParam(r, "domain")
+	var req struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
+		return
+	}
+	if err := security.SetSiteWAF(a.DB, domain, req.Enabled); err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "site.waf", domain, fmt.Sprintf("enabled=%v", req.Enabled))
+	writeJSON(w, http.StatusOK, map[string]any{"domain": domain, "waf_enabled": req.Enabled})
+}
+
+func (a *App) handleListStacks(w http.ResponseWriter, r *http.Request) {
+	stacks, err := a.Docker.ListStacks()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"stacks": stacks})
+}
+
+func (a *App) handleDeployStack(w http.ResponseWriter, r *http.Request) {
+	var req docker.DeployRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid deploy payload"})
+		return
+	}
+	composePath, err := a.Docker.Deploy(req)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "stack.deploy", req.Name, string(req.Template))
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deployed", "compose_path": composePath})
+}
+
+func (a *App) handleControlStack(w http.ResponseWriter, r *http.Request) {
+	name := chi.URLParam(r, "name")
+	action := chi.URLParam(r, "action")
+	if err := a.Docker.ControlStack(name, action); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "stack."+action, name, "")
+	writeJSON(w, http.StatusOK, map[string]string{"stack": name, "action": action})
+}
+
+func (a *App) handleFirewallAllow(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Port  int    `json:"port"`
+		Proto string `json:"proto"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Port <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid port"})
+		return
+	}
+	if req.Proto == "" {
+		req.Proto = "tcp"
+	}
+	if err := a.OSDriver.AllowPort(req.Port, req.Proto); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "firewall.allow", fmt.Sprintf("%d/%s", req.Port, req.Proto), "")
+	writeJSON(w, http.StatusOK, map[string]string{"status": "allowed"})
+}
+
+func (a *App) handleFirewallBlockIP(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		IP     string `json:"ip"`
+		Reason string `json:"reason"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.IP == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "ip is required"})
+		return
+	}
+	if req.Reason == "" {
+		req.Reason = "Blocked via VXPanel"
+	}
+	if err := a.OSDriver.BlockIP(req.IP, req.Reason); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "firewall.block", req.IP, req.Reason)
+	writeJSON(w, http.StatusOK, map[string]string{"status": "blocked", "ip": req.IP})
+}
+
+func (a *App) handleServiceAction(w http.ResponseWriter, r *http.Request) {
+	name := chi.URLParam(r, "name")
+	action := chi.URLParam(r, "action")
+
+	if err := a.OSDriver.ManageService(name, action); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "service."+action, name, "")
+	writeJSON(w, http.StatusOK, map[string]string{"service": name, "action": action})
+}
+
+func (a *App) handleListDecisions(w http.ResponseWriter, r *http.Request) {
+	decisions, err := security.ListDecisions()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"decisions": decisions})
+}
+
+func (a *App) handleUnbanIP(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		IP string `json:"ip"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.IP == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "ip is required"})
+		return
+	}
+	if err := security.UnbanIP(req.IP); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "security.unban", req.IP, "")
+	writeJSON(w, http.StatusOK, map[string]string{"status": "unbanned", "ip": req.IP})
+}
+
+func (a *App) handleGetSSHStatus(w http.ResponseWriter, r *http.Request) {
+	st, err := security.GetSSHStatus()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (a *App) handleUpdateSSH(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		DisablePasswordAuth bool `json:"disable_password_auth"`
+		Port                int  `json:"port"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
+		return
+	}
+	if err := security.HardenSSH(req.DisablePasswordAuth, req.Port); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "security.ssh", "sshd_config", fmt.Sprintf("disable_pw=%v port=%d", req.DisablePasswordAuth, req.Port))
+	writeJSON(w, http.StatusOK, map[string]string{"status": "updated"})
+}
+
+func (a *App) handleGetBackupConfig(w http.ResponseWriter, r *http.Request) {
+	cfg, err := a.Backup.LoadConfig()
+	if err != nil {
+		writeJSON(w, http.StatusOK, backup.S3Config{IntervalHours: 24, Region: "us-east-1"})
+		return
+	}
+	cfg.SecretAccessKey = ""
+	cfg.EncryptionSecret = ""
+	writeJSON(w, http.StatusOK, cfg)
+}
+
+func (a *App) handleSaveBackupConfig(w http.ResponseWriter, r *http.Request) {
+	var cfg backup.S3Config
+	if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid backup config"})
+		return
+	}
+	if err := a.Backup.SaveConfig(cfg); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "saved"})
+}
+
+func (a *App) handleRunBackup(w http.ResponseWriter, r *http.Request) {
+	var cfg backup.S3Config
+	if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid backup config"})
+		return
+	}
+	if cfg.SecretAccessKey == "" {
+		if saved, err := a.Backup.LoadConfig(); err == nil {
+			cfg = saved
+		}
+	}
+	key, err := a.Backup.RunNow(r.Context(), cfg)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "backup.run", key, cfg.Bucket)
+	writeJSON(w, http.StatusOK, map[string]string{"status": "uploaded", "object_key": key})
+}
+
+func (a *App) handleSSLStatus(w http.ResponseWriter, r *http.Request) {
+	results, err := a.SSL.CheckAll(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"certificates": results})
+}
+
+func (a *App) handleListEvents(w http.ResponseWriter, r *http.Request) {
+	evts, err := a.Events.ListRecentEvents(50)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"events": evts})
+}
+
+func (a *App) handleEventStream(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+
+	ch := a.Events.Subscribe()
+	defer a.Events.Unsubscribe(ch)
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case evt, open := <-ch:
+			if !open {
+				return
+			}
+			b, _ := json.Marshal(evt)
+			fmt.Fprintf(w, "data: %s\n\n", b)
+			flusher.Flush()
+		}
+	}
+}
+
+func (a *App) handleListWebhooks(w http.ResponseWriter, r *http.Request) {
+	hooks, err := a.Events.ListWebhooks()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"webhooks": hooks})
+}
+
+func (a *App) handleRegisterWebhook(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name string `json:"name"`
+		URL  string `json:"url"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.URL == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "url is required"})
+		return
+	}
+	if err := a.Events.RegisterWebhook(req.Name, req.URL); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "registered", "url": req.URL})
+}
+
+func (a *App) handleDeleteWebhook(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.Atoi(chi.URLParam(r, "id"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid webhook id"})
+		return
+	}
+	if err := a.Events.RemoveWebhook(id); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+// --- Helpers ---
+
+func ensureAdminSeeded(database *sql.DB) {
+	var count int
+	if err := database.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&count); err == nil && count > 0 {
+		return
+	}
+	pass := getEnv("VXPANEL_ADMIN_PASS", "")
+	if pass == "" {
+		b := make([]byte, 8)
+		_, _ = rand.Read(b)
+		pass = hex.EncodeToString(b)
+		log.Printf("[VXPanel] First-boot admin password generated: %s", pass)
+	}
+	if err := setAdminPassword(database, pass); err != nil {
+		log.Printf("[VXPanel] Failed to seed admin user: %v", err)
+	}
+}
+
+func setAdminPassword(database *sql.DB, plain string) error {
+	hash, err := bcrypt.GenerateFromPassword([]byte(plain), bcrypt.DefaultCost)
+	if err != nil {
+		return err
+	}
+	_, err = database.Exec(`
+		INSERT INTO users (username, password_hash, role)
+		VALUES ('admin', ?, 'admin')
+		ON CONFLICT(username) DO UPDATE SET password_hash = excluded.password_hash
+	`, string(hash))
+	return err
+}
+
+func selfUpgrade() error {
+	arch := runtime.GOARCH
+	if arch != "amd64" && arch != "arm64" {
+		return fmt.Errorf("unsupported architecture: %s", arch)
+	}
+
+	binName := fmt.Sprintf("vxpanel-linux-%s", arch)
+	baseURL := "https://github.com/muraliwebworld/vxpanel-web-panel/releases/latest/download"
+
+	tmpBin := "/usr/local/bin/vxpanel.new"
+	resp, err := http.Get(baseURL + "/" + binName)
+	if err != nil {
+		return fmt.Errorf("download binary: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("release asset returned HTTP %d", resp.StatusCode)
+	}
+
+	outFile, err := os.OpenFile(tmpBin, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0755)
+	if err != nil {
+		return fmt.Errorf("create temp binary: %w", err)
+	}
+	if _, err := io.Copy(outFile, resp.Body); err != nil {
+		outFile.Close()
+		return fmt.Errorf("write temp binary: %w", err)
+	}
+	outFile.Close()
+
+	if err := os.Rename(tmpBin, "/usr/local/bin/vxpanel"); err != nil {
+		return fmt.Errorf("replace binary: %w", err)
+	}
+	return nil
+}
+
+func writeJSON(w http.ResponseWriter, status int, data any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(data)
+}
+
+func getEnv(key, fallback string) string {
+	if val := os.Getenv(key); val != "" {
+		return val
+	}
+	return fallback
+}

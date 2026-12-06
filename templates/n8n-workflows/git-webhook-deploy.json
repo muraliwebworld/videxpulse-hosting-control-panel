@@ -1,0 +1,41 @@
+{
+  "name": "VXPanel - Git Webhook Zero-Downtime Deploy",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "vxpanel-git-deploy",
+        "responseMode": "onReceived"
+      },
+      "name": "Git Push Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://host.docker.internal:8443/api/v1/stacks/app/restart",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "Bearer {{ $env.VXPANEL_API_TOKEN }}"
+            }
+          ]
+        }
+      },
+      "name": "Restart Target Stack",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [520, 300]
+    }
+  ],
+  "connections": {
+    "Git Push Webhook": {
+      "main": [[{ "node": "Restart Target Stack", "type": "main", "index": 0 }]]
+    }
+  },
+  "active": false
+}

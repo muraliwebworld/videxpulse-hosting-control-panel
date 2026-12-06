@@ -1,0 +1,160 @@
+package terminal
+
+import (
+	"encoding/json"
+	"errors"
+	"log"
+	"net/http"
+	"os"
+	"os/exec"
+	"sync"
+	"time"
+
+	"github.com/creack/pty"
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/gorilla/websocket"
+	"github.com/muraliwebworld/vxpanel-web-panel/internal/auth"
+)
+
+type Handler struct {
+	JWTSecret []byte
+	Upgrader  websocket.Upgrader
+}
+
+func NewHandler(jwtSecret string) *Handler {
+	return &Handler{
+		JWTSecret: []byte(jwtSecret),
+		Upgrader: websocket.Upgrader{
+			ReadBufferSize:  4096,
+			WriteBufferSize: 4096,
+			CheckOrigin: func(r *http.Request) bool {
+				// In production, restrict to your panel's Origin host if desired
+				return true
+			},
+		},
+	}
+}
+
+type controlMessage struct {
+	Type string `json:"type"`
+	Cols uint16 `json:"cols"`
+	Rows uint16 `json:"rows"`
+}
+
+// ServeWS authenticates the ?token= JWT, spawns a login shell inside a Linux PTY,
+// and bridges bidirectional I/O over WebSocket.
+func (h *Handler) ServeWS(w http.ResponseWriter, r *http.Request) {
+	rawToken := r.URL.Query().Get("token")
+	if rawToken == "" {
+		http.Error(w, "missing token query param", http.StatusUnauthorized)
+		return
+	}
+
+	claims := &auth.Claims{}
+	parsed, err := jwt.ParseWithClaims(rawToken, claims, func(t *jwt.Token) (any, error) {
+		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
+			return nil, errors.New("unexpected signing method")
+		}
+		return h.JWTSecret, nil
+	})
+	if err != nil || !parsed.Valid || claims.Role != "admin" {
+		http.Error(w, "unauthorized terminal session", http.StatusUnauthorized)
+		return
+	}
+
+	conn, err := h.Upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		log.Printf("[Terminal] WebSocket upgrade failed: %v", err)
+		return
+	}
+	defer conn.Close()
+
+	shell := "/bin/bash"
+	if _, err := os.Stat(shell); err != nil {
+		shell = "/bin/sh"
+	}
+
+	cmd := exec.Command(shell, "-l")
+	cmd.Env = append(os.Environ(),
+		"TERM=xterm-256color",
+		"COLORTERM=truecolor",
+		"LANG=C.UTF-8",
+	)
+
+	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: 24, Cols: 80})
+	if err != nil {
+		_ = conn.WriteMessage(websocket.TextMessage, []byte("\r\nFailed to allocate PTY: "+err.Error()+"\r\n"))
+		return
+	}
+
+	var closeOnce sync.Once
+	cleanup := func() {
+		closeOnce.Do(func() {
+			_ = ptmx.Close()
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+				_, _ = cmd.Process.Wait()
+			}
+		})
+	}
+	defer cleanup()
+
+	var writeMu sync.Mutex
+	safeWrite := func(msgType int, data []byte) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		return conn.WriteMessage(msgType, data)
+	}
+
+	// 1. PTY stdout/stderr -> WebSocket Binary Frame
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		buf := make([]byte, 4096)
+		for {
+			n, readErr := ptmx.Read(buf)
+			if n > 0 {
+				if err := safeWrite(websocket.BinaryMessage, buf[:n]); err != nil {
+					return
+				}
+			}
+			if readErr != nil {
+				return
+			}
+		}
+	}()
+
+	// 2. WebSocket -> PTY stdin or Resize Control Frame
+	go func() {
+		defer cleanup()
+		for {
+			msgType, payload, readErr := conn.ReadMessage()
+			if readErr != nil {
+				return
+			}
+
+			// Text frames carry JSON control messages (e.g. terminal resize)
+			if msgType == websocket.TextMessage {
+				var ctrl controlMessage
+				if err := json.Unmarshal(payload, &ctrl); err == nil && ctrl.Type == "resize" {
+					if ctrl.Cols > 0 && ctrl.Rows > 0 {
+						_ = pty.Setsize(ptmx, &pty.Winsize{
+							Rows: ctrl.Rows,
+							Cols: ctrl.Cols,
+						})
+					}
+					continue
+				}
+			}
+
+			// Binary (or raw keystroke) frames write directly to PTY stdin
+			if _, writeErr := ptmx.Write(payload); writeErr != nil {
+				return
+			}
+		}
+	}()
+
+	<-done
+	cleanup()
+}

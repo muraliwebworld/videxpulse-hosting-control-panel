@@ -1,0 +1,62 @@
+# .goreleaser.yaml
+version: 2
+
+project_name: vxpanel
+
+before:
+  hooks:
+    - go mod tidy
+    - sh -c "cd web && npm ci && npm run build"
+
+builds:
+  - id: vxpanel
+    main: ./cmd/vxpanel
+    binary: vxpanel
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w
+      - -X main.Version={{.Version}}
+      - -X main.Commit={{.ShortCommit}}
+      - -X main.BuildDate={{.Date}}
+
+archives:
+  # Publish raw uncompressed binaries (vxpanel-linux-amd64 / vxpanel-linux-arm64)
+  # so scripts/install.sh can curl and chmod +x directly without tar extraction
+  - id: raw-binaries
+    formats:
+      - binary
+    name_template: "{{ .ProjectName }}-{{ .Os }}-{{ .Arch }}"
+
+checksum:
+  name_template: "checksums.txt"
+  algorithm: sha256
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-next"
+
+changelog:
+  sort: asc
+  use: github
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"
+      - "Merge pull request"
+      - "Merge branch"
+
+release:
+  github:
+    owner: muraliwebworld
+    name: vxpanel-web-panel
+  draft: false
+  prerelease: auto
+  name_template: "VXPanel v{{.Version}}"
+  extra_files:
+    - glob: ./scripts/install.sh

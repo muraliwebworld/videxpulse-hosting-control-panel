@@ -1,0 +1,39 @@
+{
+  "name": "VXPanel - Backup Status Notification",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "vxpanel-backup-events",
+        "responseMode": "onReceived"
+      },
+      "name": "VXPanel Backup Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json.body.type }}",
+              "operation": "startsWith",
+              "value2": "backup."
+            }
+          ]
+        }
+      },
+      "name": "Is Backup Event?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [460, 300]
+    }
+  ],
+  "connections": {
+    "VXPanel Backup Webhook": {
+      "main": [[{ "node": "Is Backup Event?", "type": "main", "index": 0 }]]
+    }
+  },
+  "active": false
+}

@@ -1,0 +1,77 @@
+{
+  "name": "VXPanel - 502 Spike AI Diagnostics & Auto-Heal",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "vxpanel-events",
+        "responseMode": "onReceived"
+      },
+      "name": "VXPanel Event Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json.body.type }}",
+              "operation": "equals",
+              "value2": "proxy.502.spike"
+            }
+          ]
+        }
+      },
+      "name": "Is 502 Spike?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://vxpanel_ollama:11434/api/generate",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: 'qwen2.5:7b', stream: false, prompt: 'Summarize root cause for 502 spike: ' + JSON.stringify($json.body.data) }) }}"
+      },
+      "name": "Ollama Root-Cause Summary",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [700, 220]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'http://host.docker.internal:8443/api/v1/services/' + $node['VXPanel Event Webhook'].json.body.data.service + '/restart' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "Bearer {{ $env.VXPANEL_API_TOKEN }}"
+            }
+          ]
+        }
+      },
+      "name": "VXPanel Auto-Restart Service",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [940, 220]
+    }
+  ],
+  "connections": {
+    "VXPanel Event Webhook": {
+      "main": [[{ "node": "Is 502 Spike?", "type": "main", "index": 0 }]]
+    },
+    "Is 502 Spike?": {
+      "main": [[{ "node": "Ollama Root-Cause Summary", "type": "main", "index": 0 }]]
+    },
+    "Ollama Root-Cause Summary": {
+      "main": [[{ "node": "VXPanel Auto-Restart Service", "type": "main", "index": 0 }]]
+    }
+  },
+  "active": true
+}
