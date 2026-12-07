@@ -158,6 +158,7 @@ func (a *App) StartServer(jwtSecret string) {
 	defer cancel()
 
 	// Background workers
+	go a.syncCaddyRoutes()
 	go a.SSL.StartBackgroundLoop(ctx)
 	go monitor.NewWatcher(a.Events).Start(ctx)
 	if cfg, err := a.Backup.LoadConfig(); err == nil && cfg.Enabled {
@@ -250,11 +251,26 @@ func (a *App) StartServer(jwtSecret string) {
 					writeJSON(w, http.StatusBadRequest, map[string]string{"error": "prompt is required"})
 					return
 				}
+				if req.APIKey == "" {
+					req.APIKey = getEnv("VXPANEL_AI_API_KEY", "")
+				}
 				if req.ProviderURL == "" {
-					req.ProviderURL = "http://127.0.0.1:11434/v1"
+					if envURL := getEnv("VXPANEL_AI_PROVIDER_URL", ""); envURL != "" {
+						req.ProviderURL = envURL
+					} else if req.APIKey != "" {
+						req.ProviderURL = "https://openrouter.ai/api/v1"
+					} else {
+						req.ProviderURL = "http://127.0.0.1:11434/v1"
+					}
 				}
 				if req.Model == "" {
-					req.Model = "qwen2.5:7b"
+					if envModel := getEnv("VXPANEL_AI_MODEL", ""); envModel != "" {
+						req.Model = envModel
+					} else if req.APIKey != "" {
+						req.Model = "google/gemini-2.5-flash"
+					} else {
+						req.Model = "qwen2.5:7b"
+					}
 				}
 				answer, err := copilot.Ask(ai.CoPilotConfig{
 					ProviderURL: req.ProviderURL,
@@ -320,6 +336,26 @@ func (a *App) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 			"crowdsec": crowdsecStatus,
 		},
 	})
+}
+
+func (a *App) syncCaddyRoutes() {
+	// Wait briefly for caddy.service if both are booting together
+	time.Sleep(2 * time.Second)
+	rows, err := a.DB.Query(`SELECT domain, upstream_target, ssl_enabled, waf_enabled FROM sites WHERE proxy_engine = 'caddy' AND status = 'active'`)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var cfg proxy.SiteConfig
+		cfg.Engine = proxy.EngineCaddy
+		if err := rows.Scan(&cfg.Domain, &cfg.UpstreamTarget, &cfg.SSLEnabled, &cfg.WAFEnabled); err == nil {
+			if err := a.Proxy.UpsertSite(cfg); err != nil {
+				log.Printf("[Proxy] Failed to restore Caddy route for %s: %v", cfg.Domain, err)
+			}
+		}
+	}
 }
 
 func (a *App) handleListSites(w http.ResponseWriter, r *http.Request) {

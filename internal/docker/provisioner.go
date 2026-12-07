@@ -16,17 +16,22 @@ import (
 type StackTemplate string
 
 const (
+	TemplateN8NLite   StackTemplate = "n8n-lite"
 	TemplateN8NQueue  StackTemplate = "n8n-queue"
 	TemplateOllama    StackTemplate = "ollama"
 	TemplateQdrant    StackTemplate = "qdrant"
 	TemplateWordPress StackTemplate = "wordpress"
+	TemplateCustom    StackTemplate = "custom"
 )
 
 type DeployRequest struct {
 	Name          string            `json:"name"`
 	Template      StackTemplate     `json:"template"`
 	Domain        string            `json:"domain"`
-	HostPort      int               `json:"host_port"`      // For WordPress
+	HostPort      int               `json:"host_port"`      // For WordPress & custom image
+	ContainerPort int               `json:"container_port"` // For custom image
+	Image         string            `json:"image"`          // For custom image
+	CustomCompose string            `json:"custom_compose"` // Raw docker-compose.yml
 	WorkerCount   int               `json:"worker_count"`   // For n8n-queue
 	WorkerConc    int               `json:"worker_conc"`    // N8N_WORKER_CONCURRENCY
 	OllamaThreads int               `json:"ollama_threads"` // OLLAMA_NUM_THREADS
@@ -65,6 +70,9 @@ func (p *Provisioner) Deploy(req DeployRequest) (string, error) {
 	if req.HostPort <= 0 {
 		req.HostPort = 8081
 	}
+	if req.ContainerPort <= 0 {
+		req.ContainerPort = 3000
+	}
 
 	stackDir := filepath.Join(p.BaseDir, sanitizeName(req.Name))
 	if err := os.MkdirAll(stackDir, 0700); err != nil {
@@ -72,36 +80,64 @@ func (p *Provisioner) Deploy(req DeployRequest) (string, error) {
 	}
 
 	composePath := filepath.Join(stackDir, "docker-compose.yml")
-	tmplStr, err := getComposeTemplate(req.Template)
-	if err != nil {
-		return "", err
-	}
 
-	data := map[string]any{
-		"Name":          sanitizeName(req.Name),
-		"Domain":        req.Domain,
-		"HostPort":      req.HostPort,
-		"EncryptionKey": randomHex(24),
-		"DBPassword":    randomHex(16),
-		"WorkerCount":   req.WorkerCount,
-		"WorkerConc":    req.WorkerConc,
-		"OllamaThreads": req.OllamaThreads,
-	}
+	if req.Template == TemplateCustom {
+		if strings.TrimSpace(req.CustomCompose) != "" {
+			if err := os.WriteFile(composePath, []byte(req.CustomCompose), 0600); err != nil {
+				return "", fmt.Errorf("write custom docker-compose.yml: %w", err)
+			}
+		} else if strings.TrimSpace(req.Image) != "" {
+			tmpl, err := template.New("custom_compose").Parse(customImageComposeTemplate)
+			if err != nil {
+				return "", fmt.Errorf("parse custom compose template: %w", err)
+			}
+			var rendered bytes.Buffer
+			if err := tmpl.Execute(&rendered, map[string]any{
+				"Name":          sanitizeName(req.Name),
+				"Image":         strings.TrimSpace(req.Image),
+				"HostPort":      req.HostPort,
+				"ContainerPort": req.ContainerPort,
+			}); err != nil {
+				return "", fmt.Errorf("render custom compose: %w", err)
+			}
+			if err := os.WriteFile(composePath, rendered.Bytes(), 0600); err != nil {
+				return "", fmt.Errorf("write custom docker-compose.yml: %w", err)
+			}
+		} else {
+			return "", fmt.Errorf("custom_compose or image is required for custom stack")
+		}
+	} else {
+		tmplStr, err := getComposeTemplate(req.Template)
+		if err != nil {
+			return "", err
+		}
 
-	tmpl, err := template.New("compose").Parse(tmplStr)
-	if err != nil {
-		return "", fmt.Errorf("parse compose template: %w", err)
-	}
+		data := map[string]any{
+			"Name":          sanitizeName(req.Name),
+			"Domain":        req.Domain,
+			"HostPort":      req.HostPort,
+			"EncryptionKey": randomHex(24),
+			"DBPassword":    randomHex(16),
+			"WorkerCount":   req.WorkerCount,
+			"WorkerConc":    req.WorkerConc,
+			"OllamaThreads": req.OllamaThreads,
+		}
 
-	var rendered bytes.Buffer
-	if err := tmpl.Execute(&rendered, data); err != nil {
-		return "", fmt.Errorf("render compose template: %w", err)
-	}
+		tmpl, err := template.New("compose").Parse(tmplStr)
+		if err != nil {
+			return "", fmt.Errorf("parse compose template: %w", err)
+		}
 
-	// Preserve existing compose secrets if redeploying
-	if _, err := os.Stat(composePath); os.IsNotExist(err) {
-		if err := os.WriteFile(composePath, rendered.Bytes(), 0600); err != nil {
-			return "", fmt.Errorf("write docker-compose.yml: %w", err)
+		var rendered bytes.Buffer
+		if err := tmpl.Execute(&rendered, data); err != nil {
+			return "", fmt.Errorf("render compose template: %w", err)
+		}
+
+		// Preserve existing compose secrets if redeploying
+		if _, err := os.Stat(composePath); os.IsNotExist(err) {
+			if err := os.WriteFile(composePath, rendered.Bytes(), 0600); err != nil {
+				return "", fmt.Errorf("write docker-compose.yml: %w", err)
+			}
 		}
 	}
 
@@ -110,7 +146,7 @@ func (p *Provisioner) Deploy(req DeployRequest) (string, error) {
 		return "", fmt.Errorf("docker compose up failed: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
 
-	_, err = p.DB.Exec(`
+	_, err := p.DB.Exec(`
 		INSERT INTO stacks (name, template, compose_path, status)
 		VALUES (?, ?, ?, 'running')
 		ON CONFLICT(name) DO UPDATE SET status = 'running', compose_path = excluded.compose_path
@@ -168,6 +204,8 @@ func (p *Provisioner) ListStacks() ([]StackRecord, error) {
 
 func getComposeTemplate(t StackTemplate) (string, error) {
 	switch t {
+	case TemplateN8NLite:
+		return n8nLiteComposeTemplate, nil
 	case TemplateN8NQueue:
 		return n8nQueueComposeTemplate, nil
 	case TemplateOllama:
@@ -180,6 +218,43 @@ func getComposeTemplate(t StackTemplate) (string, error) {
 		return "", fmt.Errorf("unknown stack template: %s", t)
 	}
 }
+
+const n8nLiteComposeTemplate = `# Managed by VXPanel - Lightweight Single-Container n8n (SQLite) for 1GB-2GB RAM VPS
+services:
+  n8n:
+    image: n8nio/n8n:latest
+    container_name: vxpanel_{{ .Name }}
+    restart: unless-stopped
+    mem_limit: 900m
+    ports:
+      - "127.0.0.1:5678:5678"
+    environment:
+      DB_TYPE: sqlite
+      DB_SQLITE_POOL_SIZE: "2"
+      EXECUTIONS_MODE: regular
+      N8N_ENCRYPTION_KEY: {{ .EncryptionKey }}
+      {{- if .Domain }}
+      WEBHOOK_URL: https://{{ .Domain }}/
+      N8N_HOST: {{ .Domain }}
+      N8N_PROTOCOL: https
+      {{- else }}
+      N8N_SECURE_COOKIE: "false"
+      {{- end }}
+      NODE_OPTIONS: "--max-old-space-size=768"
+      EXECUTIONS_DATA_PRUNE: "true"
+      EXECUTIONS_DATA_MAX_AGE: "72"
+      N8N_DIAGNOSTICS_ENABLED: "false"
+      N8N_PERSONALIZATION_ENABLED: "false"
+      N8N_RUNNERS_ENABLED: "true"
+    volumes:
+      - ./n8n_data:/home/node/.n8n
+    networks:
+      - vxpanel_net
+
+networks:
+  vxpanel_net:
+    external: true
+`
 
 const n8nQueueComposeTemplate = `# Managed by VXPanel - n8n Production Queue Mode Stack
 services:
@@ -369,6 +444,23 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+    networks:
+      - vxpanel_net
+
+networks:
+  vxpanel_net:
+    external: true
+`
+
+const customImageComposeTemplate = `# Managed by VXPanel - Custom Docker Image Stack
+services:
+  app:
+    image: {{ .Image }}
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:{{ .HostPort }}:{{ .ContainerPort }}"
+    volumes:
+      - ./data:/app/data
     networks:
       - vxpanel_net
 

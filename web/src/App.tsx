@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   Activity,
+  BookOpen,
   Bot,
   FolderOpen,
   Globe,
@@ -21,6 +22,7 @@ import { SSLStatusView } from './components/SSLStatusView';
 import { TerminalView } from './components/TerminalView';
 import { BackupsView } from './components/BackupsView';
 import { EventsView } from './components/EventsView';
+import { HelpView } from './components/HelpView';
 import { AICopilotDrawer } from './components/AICopilotDrawer';
 
 interface SystemInfo {
@@ -29,7 +31,7 @@ interface SystemInfo {
   services: Record<string, string>;
 }
 
-type TabKey = 'sites' | 'stacks' | 'files' | 'ssl' | 'security' | 'backups' | 'events' | 'terminal';
+type TabKey = 'sites' | 'stacks' | 'files' | 'ssl' | 'security' | 'backups' | 'events' | 'terminal' | 'help';
 
 export function App() {
   const [token, setToken] = useState<string | null>(() => localStorage.getItem('vxpanel_token'));
@@ -142,6 +144,7 @@ export function App() {
           <NavBtn active={tab === 'backups'} onClick={() => setTab('backups')} icon={<HardDriveUpload className="w-4 h-4" />} label="Backups" />
           <NavBtn active={tab === 'events'} onClick={() => setTab('events')} icon={<Activity className="w-4 h-4" />} label="Events & n8n" />
           <NavBtn active={tab === 'terminal'} onClick={() => setTab('terminal')} icon={<Terminal className="w-4 h-4" />} label="Browser Terminal" />
+          <NavBtn active={tab === 'help'} onClick={() => setTab('help')} icon={<BookOpen className="w-4 h-4" />} label="Help & Docs" />
         </aside>
 
         <main className="flex-1 p-6 max-w-6xl">
@@ -153,6 +156,7 @@ export function App() {
           {tab === 'backups' && <BackupsView />}
           {tab === 'events' && <EventsView />}
           {tab === 'terminal' && <TerminalView />}
+          {tab === 'help' && <HelpView />}
         </main>
       </div>
 

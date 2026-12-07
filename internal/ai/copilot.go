@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -84,10 +85,20 @@ func (c *CoPilot) Ask(cfg CoPilotConfig, userPrompt string) (string, error) {
 		if cfg.APIKey != "" {
 			req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
 		}
+		if strings.Contains(endpoint, "openrouter.ai") {
+			req.Header.Set("HTTP-Referer", "https://github.com/muraliwebworld/vxpanel-web-panel")
+			req.Header.Set("X-Title", "VXPanel AI Ops Co-Pilot")
+		}
 
 		resp, err := c.Client.Do(req)
 		if err != nil {
 			return "", fmt.Errorf("LLM request failed: %w", err)
+		}
+
+		if resp.StatusCode >= 300 {
+			errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			return "", fmt.Errorf("LLM provider returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
 		}
 
 		var completion struct {

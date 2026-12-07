@@ -2,6 +2,8 @@
 
 **VXPanel (Videxpulse Web Panel)** is a lightweight, single-binary **Go** server control panel built for **Ubuntu (22.04 / 24.04 LTS)** and **AlmaLinux / Rocky / RHEL (8 & 9)**.
 
+> 📖 **Full Step-by-Step Guide & Project Recipes:** See [docs/GUIDE.md](docs/GUIDE.md) (also built into the panel's **Help & Docs** menu) for deploying custom Docker images, Node.js/Next.js, Python/FastAPI, PHP/Laravel, WordPress + Redis, static SPAs, and n8n workflow integrations.
+
 ---
 
 ## Core Capabilities

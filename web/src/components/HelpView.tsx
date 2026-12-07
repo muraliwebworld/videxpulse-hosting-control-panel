@@ -1,0 +1,324 @@
+import React, { useState } from 'react';
+import {
+  BookOpen,
+  Bot,
+  Box,
+  Copy,
+  Check,
+  Globe,
+  HardDriveUpload,
+  Lock,
+  ShieldCheck,
+  Terminal,
+  Workflow,
+} from 'lucide-react';
+
+type SectionKey = 'projects' | 'features' | 'workflows' | 'cli';
+
+interface Recipe {
+  id: string;
+  title: string;
+  badge: string;
+  summary: string;
+  steps: string[];
+  codeLabel: string;
+  code: string;
+}
+
+const RECIPES: Recipe[] = [
+  {
+    id: 'docker',
+    title: 'Any Custom Docker Image (Go, Rust, Ghost, PocketBase, Umami)',
+    badge: 'Container',
+    summary: 'Run any Docker Hub or GHCR image on vxpanel_net bound to 127.0.0.1 and expose it via Caddy Auto-SSL.',
+    steps: [
+      'Open File Manager → navigate to /var/lib/vxpanel/stacks and create a folder (e.g. myapp) with docker-compose.yml.',
+      'Open Browser Terminal → run: cd /var/lib/vxpanel/stacks/myapp && docker compose up -d',
+      'Open Websites & Proxy → add your domain pointing to 127.0.0.1:3001 using Caddy.',
+    ],
+    codeLabel: '/var/lib/vxpanel/stacks/myapp/docker-compose.yml',
+    code: `services:
+  app:
+    image: ghcr.io/your-org/your-app:latest
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3001:3000"
+    volumes:
+      - ./data:/app/data
+    networks:
+      - vxpanel_net
+
+networks:
+  vxpanel_net:
+    external: true`,
+  },
+  {
+    id: 'node',
+    title: 'Node.js / Next.js / Express App',
+    badge: 'Node.js',
+    summary: 'Containerize your Node.js or Next.js SSR app with zero host Node version conflicts.',
+    steps: [
+      'Clone or upload your project to /var/lib/vxpanel/stacks/node-app.',
+      'Add the Dockerfile and docker-compose.yml below.',
+      'Run docker compose up -d --build in Browser Terminal, then route your domain to 127.0.0.1:3002.',
+    ],
+    codeLabel: '/var/lib/vxpanel/stacks/node-app/docker-compose.yml',
+    code: `services:
+  web:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3002:3000"
+    environment:
+      NODE_ENV: production
+    networks:
+      - vxpanel_net
+
+networks:
+  vxpanel_net:
+    external: true`,
+  },
+  {
+    id: 'python',
+    title: 'Python (FastAPI / Django) + PostgreSQL',
+    badge: 'Python',
+    summary: 'Deploy Python APIs with an isolated PostgreSQL 16 database on vxpanel_net.',
+    steps: [
+      'Place your Python app and Dockerfile in /var/lib/vxpanel/stacks/python-api.',
+      'Start the stack with docker compose up -d --build.',
+      'Route api.yourdomain.com → 127.0.0.1:8000 in Websites & Proxy.',
+    ],
+    codeLabel: '/var/lib/vxpanel/stacks/python-api/docker-compose.yml',
+    code: `services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: change_me_strong
+      POSTGRES_DB: appdb
+    volumes:
+      - ./pg_data:/var/lib/postgresql/data
+    networks:
+      - vxpanel_net
+  api:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      DATABASE_URL: postgresql://app:change_me_strong@db:5432/appdb
+    depends_on:
+      - db
+    networks:
+      - vxpanel_net
+
+networks:
+  vxpanel_net:
+    external: true`,
+  },
+  {
+    id: 'wordpress',
+    title: 'WordPress + MariaDB + Redis Object Cache',
+    badge: 'WordPress',
+    summary: 'One-click WordPress 6 (PHP 8.3) stack with MariaDB 11.4 and pre-wired Redis allkeys-lru cache.',
+    steps: [
+      'Go to AI & App Stacks → click Deploy Stack on WordPress + MariaDB + Redis Cache (listens on 127.0.0.1:8081).',
+      'Go to Websites & Proxy → add your domain pointing to 127.0.0.1:8081 via Caddy.',
+      'Complete WordPress setup, install the Redis Object Cache plugin, and enable it.',
+    ],
+    codeLabel: 'Pre-injected wp-config constants',
+    code: `define('WP_REDIS_HOST', 'wordpress-redis-1');
+define('WP_REDIS_PORT', 6379);
+define('WP_CACHE_KEY_SALT', 'yourdomain.com:');
+define('WP_REDIS_MAXTTL', 86400);`,
+  },
+  {
+    id: 'php-static',
+    title: 'PHP / Laravel or Static SPA (Vite / React)',
+    badge: 'PHP / Static',
+    summary: 'Serve static bundles from /var/www/mysite or PHP/Laravel apps using hardened containers.',
+    steps: [
+      'Upload your site files into /var/www/mysite via File Manager or scp.',
+      'Use nginx:alpine (static) or serversideup/php:8.3-fpm-nginx (Laravel) on 127.0.0.1:8085.',
+      'Point your domain to 127.0.0.1:8085 in Websites & Proxy.',
+    ],
+    codeLabel: '/var/lib/vxpanel/stacks/laravel/docker-compose.yml',
+    code: `services:
+  app:
+    image: serversideup/php:8.3-fpm-nginx
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8085:8080"
+    volumes:
+      - /var/www/laravel:/var/www/html
+    networks:
+      - vxpanel_net
+
+networks:
+  vxpanel_net:
+    external: true`,
+  },
+];
+
+const FEATURES = [
+  {
+    icon: <Globe className="w-4 h-4 text-indigo-400" />,
+    title: 'Websites & Reverse Proxy',
+    desc: 'Caddy (default) gives zero-downtime Auto-SSL + HTTP/3 via Admin API (:2019). Optional Nginx mode validates vhosts with nginx -t and auto-rolls back on errors.',
+  },
+  {
+    icon: <Box className="w-4 h-4 text-amber-400" />,
+    title: 'AI & App Stacks',
+    desc: 'One-click Docker Compose provisioning for n8n (Redis Queue Mode), Ollama, Qdrant, and WordPress + Redis on the shared vxpanel_net bridge.',
+  },
+  {
+    icon: <Lock className="w-4 h-4 text-emerald-400" />,
+    title: 'SSL Monitor',
+    desc: 'Runs live TLS 1.2+ handshakes every 6 hours across all SSL-enabled domains and fires ssl.expiring_soon (<14 days) or ssl.probe_failed events.',
+  },
+  {
+    icon: <ShieldCheck className="w-4 h-4 text-rose-400" />,
+    title: 'Security Shield',
+    desc: 'CrowdSec IPS + UFW/Firewalld + kernel sysctl hardening. Block abusive IPs in one click or automatically via n8n WAF escalation workflows.',
+  },
+  {
+    icon: <HardDriveUpload className="w-4 h-4 text-sky-400" />,
+    title: 'Encrypted S3 / Backblaze Backups',
+    desc: 'Takes a consistent SQLite VACUUM INTO snapshot + /etc/vxpanel + stacks + /var/www, encrypts locally with AES-256-GCM, and uploads to S3/B2/R2.',
+  },
+  {
+    icon: <Bot className="w-4 h-4 text-purple-400" />,
+    title: 'AI Ops Co-Pilot & MCP',
+    desc: 'Connects to OpenRouter (cloud) or local Ollama using safe MCP diagnostic tools (metrics, redacted logs, Docker status, proxy validation, IP ban with confirmation).',
+  },
+];
+
+export function HelpView() {
+  const [section, setSection] = useState<SectionKey>('projects');
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  const copyText = (id: string, text: string) => {
+    navigator.clipboard.writeText(text);
+    setCopiedId(id);
+    setTimeout(() => setCopiedId(null), 1800);
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h2 className="text-xl font-semibold text-white flex items-center gap-2">
+            <BookOpen className="w-5 h-5 text-indigo-400" />
+            <span>VXPanel Documentation &amp; Project Recipes</span>
+          </h2>
+          <p className="text-xs text-slate-400 mt-1">
+            Step-by-step guides for deploying Docker apps, Node/Python/PHP/WordPress sites, and integrating n8n workflows.
+          </p>
+        </div>
+
+        <div className="flex items-center gap-1.5 bg-slate-900 border border-slate-800 p-1 rounded-xl text-xs">
+          {(
+            [
+              ['projects', 'Project Recipes'],
+              ['features', 'All Features'],
+              ['workflows', 'n8n Workflows'],
+              ['cli', 'CLI & Recovery'],
+            ] as [SectionKey, string][]
+          ).map(([key, label]) => (
+            <button
+              key={key}
+              onClick={() => setSection(key)}
+              className={`px-3 py-1.5 rounded-lg font-medium transition ${
+                section === key ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {section === 'projects' && (
+        <div className="space-y-4">
+          {RECIPES.map((r) => (
+            <div key={r.id} className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-base font-semibold text-white">{r.title}</h3>
+                <span className="px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-indigo-500/10 text-indigo-300 border border-indigo-500/30">
+                  {r.badge}
+                </span>
+              </div>
+              <p className="text-xs text-slate-400">{r.summary}</p>
+
+              <ol className="list-decimal list-inside space-y-1 text-xs text-slate-300">
+                {r.steps.map((s, i) => (
+                  <li key={i}>{s}</li>
+                ))}
+              </ol>
+
+              <div className="rounded-lg border border-slate-800 bg-slate-950 overflow-hidden">
+                <div className="px-3 py-1.5 border-b border-slate-800 flex items-center justify-between text-[11px] text-slate-400">
+                  <span className="font-mono">{r.codeLabel}</span>
+                  <button
+                    onClick={() => copyText(r.id, r.code)}
+                    className="flex items-center gap-1 text-slate-300 hover:text-white"
+                  >
+                    {copiedId === r.id ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                    <span>{copiedId === r.id ? 'Copied' : 'Copy'}</span>
+                  </button>
+                </div>
+                <pre className="p-3 text-xs font-mono text-slate-200 overflow-x-auto">{r.code}</pre>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {section === 'features' && (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          {FEATURES.map((f, i) => (
+            <div key={i} className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-2">
+              <div className="flex items-center gap-2 text-white font-semibold text-sm">
+                {f.icon}
+                <span>{f.title}</span>
+              </div>
+              <p className="text-xs text-slate-400 leading-relaxed">{f.desc}</p>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {section === 'workflows' && (
+        <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4 text-xs">
+          <div className="flex items-center gap-2 text-amber-400 font-semibold text-sm">
+            <Workflow className="w-4 h-4" />
+            <span>Integrating Apps &amp; Server Events with n8n</span>
+          </div>
+          <ol className="list-decimal list-inside space-y-2 text-slate-300">
+            <li>Deploy <strong>n8n Automation (Redis Queue Mode)</strong> from <strong>AI &amp; App Stacks</strong> and route it in <strong>Websites &amp; Proxy</strong> to <code className="text-indigo-400">127.0.0.1:5678</code>.</li>
+            <li>Import ready-to-use JSON templates from <code className="text-indigo-400">templates/n8n-workflows/</code> in the GitHub repo (502 Auto-Heal, WAF Auto-Ban, SSL Expiry, Backup Notify, Resource Spike, Git Deploy).</li>
+            <li>Copy your n8n Webhook URL and register it in <strong>Events &amp; n8n</strong>. Outbound payloads are signed with <code className="text-indigo-400">X-VXPanel-Signature</code> (HMAC-SHA256).</li>
+            <li>For n8n → VXPanel callbacks (restart stack/service or block IP), read <code className="text-indigo-400">VXPANEL_API_TOKEN</code> from <code className="text-indigo-400">/etc/vxpanel/config.env</code> and pass <code className="text-indigo-400">Authorization: Bearer &lt;token&gt;</code>.</li>
+          </ol>
+          <pre className="p-3 rounded-lg bg-slate-950 border border-slate-800 font-mono text-slate-200 overflow-x-auto">{`POST http://host.docker.internal:8443/api/v1/stacks/myapp/restart
+Authorization: Bearer <VXPANEL_API_TOKEN>`}</pre>
+        </div>
+      )}
+
+      {section === 'cli' && (
+        <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-3 text-xs">
+          <div className="flex items-center gap-2 text-indigo-400 font-semibold text-sm">
+            <Terminal className="w-4 h-4" />
+            <span>CLI Commands &amp; Disaster Recovery</span>
+          </div>
+          <pre className="p-3 rounded-lg bg-slate-950 border border-slate-800 font-mono text-slate-200 overflow-x-auto">{`vxpanel version                                  # Print version & Go OS/Arch
+vxpanel reset-password <new-password>            # Reset admin UI password
+vxpanel mcp                                      # Run MCP server over stdio
+vxpanel upgrade                                  # Self-update binary from GitHub Releases
+vxpanel decrypt-backup <file.tar.gz.enc> <pass>  # Decrypt AES-256-GCM backup archive`}</pre>
+        </div>
+      )}
+    </div>
+  );
+}

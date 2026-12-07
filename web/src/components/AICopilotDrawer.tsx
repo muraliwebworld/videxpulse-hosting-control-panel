@@ -2,9 +2,13 @@ import React, { useState } from 'react';
 import { Bot, Send, X } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 
+type ProviderMode = 'openrouter' | 'ollama';
+
 export function AICopilotDrawer({ open, onClose }: { open: boolean; onClose: () => void }) {
   const [prompt, setPrompt] = useState('');
-  const [model, setModel] = useState('qwen2.5:7b');
+  const [provider, setProvider] = useState<ProviderMode>('openrouter');
+  const [model, setModel] = useState('google/gemini-2.5-flash');
+  const [apiKey, setApiKey] = useState(() => localStorage.getItem('vxpanel_openrouter_key') || '');
   const [messages, setMessages] = useState<{ role: 'user' | 'ai'; text: string }[]>([
     {
       role: 'ai',
@@ -15,6 +19,24 @@ export function AICopilotDrawer({ open, onClose }: { open: boolean; onClose: () 
 
   if (!open) return null;
 
+  const handleProviderChange = (next: ProviderMode) => {
+    setProvider(next);
+    if (next === 'openrouter') {
+      setModel('google/gemini-2.5-flash');
+    } else {
+      setModel('qwen2.5:7b');
+    }
+  };
+
+  const handleKeyChange = (val: string) => {
+    setApiKey(val);
+    if (val) {
+      localStorage.setItem('vxpanel_openrouter_key', val);
+    } else {
+      localStorage.removeItem('vxpanel_openrouter_key');
+    }
+  };
+
   const askAI = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!prompt.trim() || busy) return;
@@ -24,10 +46,18 @@ export function AICopilotDrawer({ open, onClose }: { open: boolean; onClose: () 
     setMessages((prev) => [...prev, { role: 'user', text: q }]);
     setBusy(true);
 
+    const providerURL =
+      provider === 'openrouter' ? 'https://openrouter.ai/api/v1' : 'http://127.0.0.1:11434/v1';
+
     try {
       const res = await apiFetch('/api/v1/ai/ask', {
         method: 'POST',
-        body: JSON.stringify({ prompt: q, model }),
+        body: JSON.stringify({
+          prompt: q,
+          provider_url: providerURL,
+          api_key: provider === 'openrouter' ? apiKey : 'ollama',
+          model,
+        }),
       });
       const data = await res.json();
       setMessages((prev) => [
@@ -46,7 +76,7 @@ export function AICopilotDrawer({ open, onClose }: { open: boolean; onClose: () 
           <Bot className="w-5 h-5 text-indigo-400" />
           <div>
             <h3 className="text-sm font-semibold text-white">VXPanel AI Ops Co-Pilot</h3>
-            <p className="text-[11px] text-slate-400">Powered by Local MCP Tool Bridge</p>
+            <p className="text-[11px] text-slate-400">Powered by MCP Tool Bridge</p>
           </div>
         </div>
         <button onClick={onClose} className="p-1 text-slate-400 hover:text-white">
@@ -54,13 +84,40 @@ export function AICopilotDrawer({ open, onClose }: { open: boolean; onClose: () 
         </button>
       </div>
 
-      <div className="px-4 py-2 border-b border-slate-800 bg-slate-950/60 flex items-center justify-between text-xs">
-        <span className="text-slate-400">Inference Model:</span>
-        <input
-          value={model}
-          onChange={(e) => setModel(e.target.value)}
-          className="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-slate-200 w-44 text-right"
-        />
+      <div className="px-4 py-2.5 border-b border-slate-800 bg-slate-950/60 space-y-2 text-xs">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-slate-400">Provider:</span>
+          <select
+            value={provider}
+            onChange={(e) => handleProviderChange(e.target.value as ProviderMode)}
+            className="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-slate-200 w-52"
+          >
+            <option value="openrouter">OpenRouter (Cloud)</option>
+            <option value="ollama">Local Ollama</option>
+          </select>
+        </div>
+
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-slate-400">Model:</span>
+          <input
+            value={model}
+            onChange={(e) => setModel(e.target.value)}
+            className="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-slate-200 w-52"
+          />
+        </div>
+
+        {provider === 'openrouter' && (
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-slate-400">API Key:</span>
+            <input
+              type="password"
+              placeholder="sk-or-... (or server env)"
+              value={apiKey}
+              onChange={(e) => handleKeyChange(e.target.value)}
+              className="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-slate-200 w-52"
+            />
+          </div>
+        )}
       </div>
 
       <div className="flex-1 overflow-y-auto p-4 space-y-3">
