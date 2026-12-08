@@ -36,7 +36,7 @@ const CATEGORY_META: Record<
   },
   ollama: {
     title: 'Ollama Local AI Runtime',
-    desc: 'Self-hosted LLM inference engine on vxpanel_net (recommended 8 GB+ RAM).',
+    desc: 'Self-hosted LLM inference engine on videxpulse_net (recommended 8 GB+ RAM).',
     templates: ['ollama'],
     cards: [
       {
@@ -99,7 +99,7 @@ export function StackDetailView({ category }: { category: StackCategory }) {
   const [hostPort, setHostPort] = useState(3001);
   const [containerPort, setContainerPort] = useState(3000);
   const [customCompose, setCustomCompose] = useState(
-    `services:\n  app:\n    image: nginx:alpine\n    restart: unless-stopped\n    ports:\n      - "127.0.0.1:3001:80"\n    networks:\n      - vxpanel_net\n\nnetworks:\n  vxpanel_net:\n    external: true\n`
+    `services:\n  app:\n    image: nginx:alpine\n    restart: unless-stopped\n    ports:\n      - "127.0.0.1:3001:80"\n    networks:\n      - videxpulse_net\n\nnetworks:\n  videxpulse_net:\n    external: true\n`
   );
 
   const loadStacks = async () => {
@@ -135,7 +135,7 @@ export function StackDetailView({ category }: { category: StackCategory }) {
         }),
       });
       const data = await res.json();
-      setFeedback(res.ok ? `Stack '${templateId}' deployed on vxpanel_net.` : `Deploy failed: ${data.error}`);
+      setFeedback(res.ok ? `Stack '${templateId}' deployed on videxpulse_net.` : `Deploy failed: ${data.error}`);
       if (res.ok) await loadStacks();
     } finally {
       setDeploying(null);

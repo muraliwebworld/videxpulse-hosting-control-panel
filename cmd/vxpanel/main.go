@@ -174,6 +174,7 @@ func (a *App) StartServer(jwtSecret string) {
 	defer cancel()
 
 	// Background workers
+	go a.ensureDockerNetwork()
 	go a.syncCaddyRoutes()
 	go a.SSL.StartBackgroundLoop(ctx)
 	go monitor.NewWatcher(a.Events).Start(ctx)
@@ -263,6 +264,9 @@ func (a *App) StartServer(jwtSecret string) {
 			r.Post("/backups/config", a.handleSaveBackupConfig)
 			r.Post("/backups/run", a.handleRunBackup)
 			r.Get("/ssl/status", a.handleSSLStatus)
+			r.Get("/ssl/custom", a.handleListCustomCerts)
+			r.Post("/ssl/custom", a.handleUploadCustomCert)
+			r.Delete("/ssl/custom/{domain}", a.handleDeleteCustomCert)
 
 			// Event Bus, SSE & n8n Webhooks
 			r.Get("/events", a.handleListEvents)
@@ -371,9 +375,16 @@ func (a *App) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (a *App) ensureDockerNetwork() {
+	if err := exec.Command("docker", "network", "inspect", "videxpulse_net").Run(); err != nil {
+		_ = exec.Command("docker", "network", "create", "videxpulse_net").Run()
+	}
+}
+
 func (a *App) syncCaddyRoutes() {
 	// Wait briefly for caddy.service if both are booting together
 	time.Sleep(2 * time.Second)
+	a.importCaddyfileSites()
 	rows, err := a.DB.Query(`SELECT domain, upstream_target, ssl_enabled, waf_enabled FROM sites WHERE proxy_engine = 'caddy' AND status = 'active'`)
 	if err != nil {
 		return
@@ -391,7 +402,40 @@ func (a *App) syncCaddyRoutes() {
 	}
 }
 
+func (a *App) importCaddyfileSites() {
+	raw, err := os.ReadFile("/etc/caddy/Caddyfile")
+	if err != nil {
+		return
+	}
+	var currentDomain string
+	for _, line := range strings.Split(string(raw), "\n") {
+		t := strings.TrimSpace(line)
+		if t == "" || strings.HasPrefix(t, "#") {
+			continue
+		}
+		if strings.HasSuffix(t, "{") {
+			candidate := strings.TrimSpace(strings.TrimSuffix(t, "{"))
+			if strings.Contains(candidate, ".") && !strings.HasPrefix(candidate, ":") {
+				currentDomain = candidate
+			}
+		} else if currentDomain != "" && strings.HasPrefix(t, "reverse_proxy") {
+			fields := strings.Fields(t)
+			if len(fields) >= 2 {
+				upstream := fields[1]
+				_, _ = a.DB.Exec(
+					`INSERT OR IGNORE INTO sites (domain, proxy_engine, upstream_target, ssl_enabled, waf_enabled) VALUES (?, 'caddy', ?, 1, 1)`,
+					currentDomain, upstream,
+				)
+			}
+			currentDomain = ""
+		} else if t == "}" {
+			currentDomain = ""
+		}
+	}
+}
+
 func (a *App) handleListSites(w http.ResponseWriter, r *http.Request) {
+	a.importCaddyfileSites()
 	rows, err := a.DB.Query(`SELECT id, domain, proxy_engine, upstream_target, ssl_enabled, waf_enabled, status, created_at FROM sites ORDER BY id DESC`)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -409,7 +453,7 @@ func (a *App) handleListSites(w http.ResponseWriter, r *http.Request) {
 		Status         string `json:"status"`
 		CreatedAt      string `json:"created_at"`
 	}
-	var sites []siteRow
+	sites := make([]siteRow, 0)
 	for rows.Next() {
 		var s siteRow
 		if err := rows.Scan(&s.ID, &s.Domain, &s.ProxyEngine, &s.UpstreamTarget, &s.SSLEnabled, &s.WAFEnabled, &s.Status, &s.CreatedAt); err == nil {
@@ -672,6 +716,68 @@ func (a *App) handleSSLStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"certificates": results})
+}
+
+func (a *App) handleListCustomCerts(w http.ResponseWriter, r *http.Request) {
+	certs, err := ssl.ListCustomCerts(a.DB)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"custom_certs": certs})
+}
+
+func (a *App) handleUploadCustomCert(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Domain  string `json:"domain"`
+		CertPEM string `json:"cert_pem"`
+		KeyPEM  string `json:"key_pem"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
+		return
+	}
+	rec, err := ssl.SaveCustomCert(a.DB, "/etc/vxpanel/certs/custom", req.Domain, req.CertPEM, req.KeyPEM)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+
+	// Map certificate onto active proxy for this domain
+	var engine, upstream string
+	var sslEnabled, wafEnabled bool
+	err = a.DB.QueryRow(
+		`SELECT proxy_engine, upstream_target, ssl_enabled, waf_enabled FROM sites WHERE domain = ?`,
+		rec.Domain,
+	).Scan(&engine, &upstream, &sslEnabled, &wafEnabled)
+	if err == nil {
+		if engine == string(proxy.EngineNginx) {
+			_ = a.Proxy.UpsertSite(proxy.SiteConfig{
+				Domain:         rec.Domain,
+				Engine:         proxy.EngineNginx,
+				UpstreamTarget: upstream,
+				SSLEnabled:     true,
+				WAFEnabled:     wafEnabled,
+				CustomCertPath: rec.CertPath,
+				CustomKeyPath:  rec.KeyPath,
+			})
+		} else {
+			_ = a.Proxy.Caddy.ApplyCustomCert(rec.Domain, rec.CertPath, rec.KeyPath)
+		}
+	}
+
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "ssl.custom.upload", rec.Domain, rec.Issuer)
+	writeJSON(w, http.StatusOK, map[string]any{"status": "mapped", "cert": rec})
+}
+
+func (a *App) handleDeleteCustomCert(w http.ResponseWriter, r *http.Request) {
+	domain := chi.URLParam(r, "domain")
+	if err := ssl.DeleteCustomCert(a.DB, domain); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "ssl.custom.delete", domain, "")
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }
 
 func (a *App) handleListEvents(w http.ResponseWriter, r *http.Request) {

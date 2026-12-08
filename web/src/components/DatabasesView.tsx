@@ -75,7 +75,7 @@ export function DatabasesView() {
             <span>MariaDB Databases &amp; phpMyAdmin</span>
           </h2>
           <p className="text-xs text-slate-400">
-            Inspect MariaDB/MySQL databases across running stacks and launch phpMyAdmin on <code className="text-indigo-400">vxpanel_net</code>.
+            Inspect MariaDB/MySQL databases across running stacks and launch phpMyAdmin on <code className="text-indigo-400">videxpulse_net</code>.
           </p>
         </div>
 

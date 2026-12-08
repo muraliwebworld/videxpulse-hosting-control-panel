@@ -19,10 +19,16 @@ func NewNginxDriver(sitesDir string) *NginxDriver {
 	return &NginxDriver{SitesDir: sitesDir}
 }
 
-const nginxVhostTemplate = `# Managed by VXPanel - Do not edit manually
+const nginxVhostTemplate = `# Managed by VidexPulse - Do not edit manually
 server {
     listen 80;
     listen [::]:80;
+    {{- if .CustomCertPath }}
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    ssl_certificate {{ .CustomCertPath }};
+    ssl_certificate_key {{ .CustomKeyPath }};
+    {{- end }}
     server_name {{ .Domain }};
 
     client_max_body_size {{ .ClientMaxBody }};
@@ -81,10 +87,12 @@ func (n *NginxDriver) UpsertSite(cfg SiteConfig) error {
 	}
 
 	data := map[string]any{
-		"Domain":        cfg.Domain,
-		"SafeName":      safeName,
-		"UpstreamURL":   normalizeHTTPURL(cfg.UpstreamTarget),
-		"ClientMaxBody": cfg.ClientMaxBody,
+		"Domain":         cfg.Domain,
+		"SafeName":       safeName,
+		"UpstreamURL":    normalizeHTTPURL(cfg.UpstreamTarget),
+		"ClientMaxBody":  cfg.ClientMaxBody,
+		"CustomCertPath": cfg.CustomCertPath,
+		"CustomKeyPath":  cfg.CustomKeyPath,
 	}
 
 	var rendered bytes.Buffer

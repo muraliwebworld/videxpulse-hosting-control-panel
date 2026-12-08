@@ -16,14 +16,26 @@ type SSHConfigStatus struct {
 
 const sshdConfigPath = "/etc/ssh/sshd_config"
 
-// GetSSHStatus reads current SSH daemon settings from /etc/ssh/sshd_config.
+// GetSSHStatus reads effective SSH daemon settings via `sshd -T` (including sshd_config.d drop-ins),
+// falling back to /etc/ssh/sshd_config if `sshd -T` is unavailable.
 func GetSSHStatus() (SSHConfigStatus, error) {
 	status := SSHConfigStatus{PasswordAuth: true, Port: 22}
+
+	if out, err := exec.Command("sshd", "-T").CombinedOutput(); err == nil {
+		parseSSHConfigLines(string(out), &status)
+		return status, nil
+	}
+
 	raw, err := os.ReadFile(sshdConfigPath)
 	if err != nil {
 		return status, err
 	}
-	for _, line := range strings.Split(string(raw), "\n") {
+	parseSSHConfigLines(string(raw), &status)
+	return status, nil
+}
+
+func parseSSHConfigLines(content string, status *SSHConfigStatus) {
+	for _, line := range strings.Split(content, "\n") {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
@@ -41,7 +53,6 @@ func GetSSHStatus() (SSHConfigStatus, error) {
 			status.PasswordAuth = strings.EqualFold(fields[1], "yes")
 		}
 	}
-	return status, nil
 }
 
 // HardenSSH updates PasswordAuthentication and/or Port in sshd_config, validates with sshd -t, and reloads sshd.

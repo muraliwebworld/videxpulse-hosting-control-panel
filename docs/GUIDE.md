@@ -33,7 +33,7 @@ VXPanel is a single-binary Go control panel that bridges **traditional hosting**
 - **Dual Reverse Proxy**:
   - **Caddy (Default on `:80` / `:443`)**: Zero-downtime live routing via Caddy's Admin API (`127.0.0.1:2019`), automatic Let's Encrypt HTTPS, and HTTP/3 QUIC.
   - **Nginx (Optional `--with-nginx`)**: Template-generated vhosts in `/etc/vxpanel/nginx/sites-enabled/` validated with `nginx -t` before atomic swap & reload.
-- **Shared Docker Network (`vxpanel_net`)**: All one-click stacks and custom Docker Compose apps join `vxpanel_net` so containers can communicate by service/container name while binding only `127.0.0.1:<port>` to the host.
+- **Shared Docker Network (`videxpulse_net`)**: All one-click stacks and custom Docker Compose apps join `videxpulse_net` so containers can communicate by service/container name while binding only `127.0.0.1:<port>` to the host.
 - **Allowed File Manager Roots**:
   - `/var/www` — Static sites, PHP/Laravel/WordPress web roots
   - `/var/lib/vxpanel/stacks` — Docker Compose stacks and `.env` files
@@ -110,10 +110,10 @@ Use this pattern for **any Docker image** (Go, Rust, Ghost, Umami, PocketBase, U
        volumes:
          - ./data:/app/data
        networks:
-         - vxpanel_net
+         - videxpulse_net
 
    networks:
-     vxpanel_net:
+     videxpulse_net:
        external: true
    ```
    > **Important**: Always bind to `127.0.0.1:<host_port>:<container_port>` so the app isn't exposed directly bypassing Caddy/Nginx & CrowdSec.
@@ -160,10 +160,10 @@ Use this pattern for **any Docker image** (Go, Rust, Ghost, Umami, PocketBase, U
        environment:
          NODE_ENV: production
        networks:
-         - vxpanel_net
+         - videxpulse_net
 
    networks:
-     vxpanel_net:
+     videxpulse_net:
        external: true
    ```
 4. Run `cd /var/lib/vxpanel/stacks/node-app && docker compose up -d --build` in **Browser Terminal**.
@@ -194,7 +194,7 @@ Use this pattern for **any Docker image** (Go, Rust, Ghost, Umami, PocketBase, U
        volumes:
          - ./pg_data:/var/lib/postgresql/data
        networks:
-         - vxpanel_net
+         - videxpulse_net
 
      api:
        build: .
@@ -206,10 +206,10 @@ Use this pattern for **any Docker image** (Go, Rust, Ghost, Umami, PocketBase, U
        depends_on:
          - db
        networks:
-         - vxpanel_net
+         - videxpulse_net
 
    networks:
-     vxpanel_net:
+     videxpulse_net:
        external: true
    ```
 3. Run `docker compose up -d --build`, then route `api.yourdomain.com` → `127.0.0.1:8000`.
@@ -229,9 +229,9 @@ Use this pattern for **any Docker image** (Go, Rust, Ghost, Umami, PocketBase, U
        volumes:
          - /var/www/mysite/dist:/usr/share/nginx/html:ro
        networks:
-         - vxpanel_net
+         - videxpulse_net
    networks:
-     vxpanel_net:
+     videxpulse_net:
        external: true
    ```
 3. Start with `docker compose up -d` and route `mysite.com` → `127.0.0.1:8090` in **Websites & Proxy**.
@@ -253,9 +253,9 @@ Use this pattern for **any Docker image** (Go, Rust, Ghost, Umami, PocketBase, U
        environment:
          PHP_OPCACHE_ENABLE: "1"
        networks:
-         - vxpanel_net
+         - videxpulse_net
    networks:
-     vxpanel_net:
+     videxpulse_net:
        external: true
    ```
 3. Start with `docker compose up -d` and route `laravel.yourdomain.com` → `127.0.0.1:8085` in **Websites & Proxy**.

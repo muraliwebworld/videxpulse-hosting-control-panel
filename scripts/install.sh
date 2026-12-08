@@ -158,8 +158,8 @@ install_docker() {
 EOF
 
   systemctl enable --now docker
-  docker network inspect vxpanel_net >/dev/null 2>&1 || docker network create vxpanel_net
-  log_ok "Docker Engine ready with 'vxpanel_net' bridge network."
+  docker network inspect videxpulse_net >/dev/null 2>&1 || docker network create videxpulse_net
+  log_ok "Docker Engine ready with 'videxpulse_net' bridge network."
 }
 
 # --- 5. Reverse Proxy Layer (Caddy Default + Optional Nginx) ---
@@ -346,9 +346,7 @@ Restart=always
 RestartSec=3
 LimitNOFILE=1048576
 
-# Systemd Sandboxing (while retaining root capability for OS/Docker/Proxy control)
-ProtectSystem=full
-ReadWritePaths=${DATA_DIR} ${CONFIG_DIR} ${LOG_DIR} /etc/caddy /etc/nginx /etc/systemd/system
+# Allow full host administration & Browser Terminal apt/dnf upgrades
 NoNewPrivileges=false
 
 StandardOutput=append:${LOG_DIR}/vxpanel.log

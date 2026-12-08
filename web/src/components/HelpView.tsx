@@ -30,7 +30,7 @@ const RECIPES: Recipe[] = [
     id: 'docker',
     title: 'Any Custom Docker Image (Go, Rust, Ghost, PocketBase, Umami)',
     badge: 'Container',
-    summary: 'Run any Docker Hub or GHCR image on vxpanel_net bound to 127.0.0.1 and expose it via Caddy Auto-SSL.',
+    summary: 'Run any Docker Hub or GHCR image on videxpulse_net bound to 127.0.0.1 and expose it via Caddy Auto-SSL.',
     steps: [
       'Open File Manager → navigate to /var/lib/vxpanel/stacks and create a folder (e.g. myapp) with docker-compose.yml.',
       'Open Browser Terminal → run: cd /var/lib/vxpanel/stacks/myapp && docker compose up -d',
@@ -46,10 +46,10 @@ const RECIPES: Recipe[] = [
     volumes:
       - ./data:/app/data
     networks:
-      - vxpanel_net
+      - videxpulse_net
 
 networks:
-  vxpanel_net:
+  videxpulse_net:
     external: true`,
   },
   {
@@ -72,17 +72,17 @@ networks:
     environment:
       NODE_ENV: production
     networks:
-      - vxpanel_net
+      - videxpulse_net
 
 networks:
-  vxpanel_net:
+  videxpulse_net:
     external: true`,
   },
   {
     id: 'python',
     title: 'Python (FastAPI / Django) + PostgreSQL',
     badge: 'Python',
-    summary: 'Deploy Python APIs with an isolated PostgreSQL 16 database on vxpanel_net.',
+    summary: 'Deploy Python APIs with an isolated PostgreSQL 16 database on videxpulse_net.',
     steps: [
       'Place your Python app and Dockerfile in /var/lib/vxpanel/stacks/python-api.',
       'Start the stack with docker compose up -d --build.',
@@ -100,7 +100,7 @@ networks:
     volumes:
       - ./pg_data:/var/lib/postgresql/data
     networks:
-      - vxpanel_net
+      - videxpulse_net
   api:
     build: .
     restart: unless-stopped
@@ -111,10 +111,10 @@ networks:
     depends_on:
       - db
     networks:
-      - vxpanel_net
+      - videxpulse_net
 
 networks:
-  vxpanel_net:
+  videxpulse_net:
     external: true`,
   },
   {
@@ -153,10 +153,10 @@ define('WP_REDIS_MAXTTL', 86400);`,
     volumes:
       - /var/www/laravel:/var/www/html
     networks:
-      - vxpanel_net
+      - videxpulse_net
 
 networks:
-  vxpanel_net:
+  videxpulse_net:
     external: true`,
   },
 ];
@@ -170,7 +170,7 @@ const FEATURES = [
   {
     icon: <Box className="w-4 h-4 text-amber-400" />,
     title: 'AI & App Stacks',
-    desc: 'One-click Docker Compose provisioning for n8n (Redis Queue Mode), Ollama, Qdrant, and WordPress + Redis on the shared vxpanel_net bridge.',
+    desc: 'One-click Docker Compose provisioning for n8n (Redis Queue Mode), Ollama, Qdrant, and WordPress + Redis on the shared videxpulse_net bridge.',
   },
   {
     icon: <Lock className="w-4 h-4 text-emerald-400" />,

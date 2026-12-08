@@ -47,7 +47,7 @@ export function StacksView({ onSelectCategory }: { onSelectCategory: (cat: Stack
         <h2 className="text-xl font-semibold text-white">AI &amp; App Stacks</h2>
         <p className="text-sm text-slate-400">
           Select an application category to deploy and manage isolated containers on{' '}
-          <code className="text-indigo-400">vxpanel_net</code>.
+          <code className="text-indigo-400">videxpulse_net</code>.
         </p>
       </div>
 

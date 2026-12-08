@@ -19,6 +19,8 @@ type SiteConfig struct {
 	SSLEnabled     bool       `json:"ssl_enabled"`
 	WAFEnabled     bool       `json:"waf_enabled"`
 	ClientMaxBody  string     `json:"client_max_body"` // e.g. "100M" for n8n/AI
+	CustomCertPath string     `json:"custom_cert_path,omitempty"`
+	CustomKeyPath  string     `json:"custom_key_path,omitempty"`
 }
 
 type Driver interface {

@@ -13,7 +13,7 @@
 * **Dual Reverse Proxy Engine:**
   * **Caddy (Default):** Zero-downtime live routing via Caddy's local Admin API (`:2019`) with automatic HTTPS & HTTP/3.
   * **Nginx (Atomic Vhosts):** Template-generated configs verified with `nginx -t` prior to atomic swap & reload.
-* **One-Click AI & Workflow Stacks:** Pre-hardened Docker Compose deployments isolated on `vxpanel_net`:
+* **One-Click AI & Workflow Stacks:** Pre-hardened Docker Compose deployments isolated on `videxpulse_net`:
   * **n8n (Redis Queue Mode):** Main webhook node + scalable `n8n-worker` replicas + PostgreSQL + Redis AOF.
   * **Ollama:** Local LLM inference runtime wired directly to VXPanel diagnostics.
   * **Qdrant:** Vector database for local RAG pipelines.

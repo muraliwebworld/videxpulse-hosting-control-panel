@@ -119,11 +119,11 @@ export function App() {
       <header className="border-b border-slate-800 bg-slate-900/80 backdrop-blur px-6 py-3 flex items-center justify-between">
         <div className="flex items-center gap-3">
           <div className="h-9 w-9 rounded-lg bg-indigo-600 flex items-center justify-center font-bold text-white">
-            VX
+            VP
           </div>
           <div>
             <h1 className="font-semibold text-base tracking-tight text-white">
-              VXPANEL <span className="text-xs font-normal text-slate-400">Videxpulse</span>
+              VidexPulse <span className="text-xs font-normal text-slate-400">Control Panel</span>
             </h1>
             <p className="text-xs text-slate-400">
               {sysInfo ? `${sysInfo.os.pretty_name} • ${sysInfo.cpu_arch}` : 'Connecting to daemon...'}

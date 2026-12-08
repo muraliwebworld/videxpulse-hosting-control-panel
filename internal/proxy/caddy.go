@@ -155,6 +155,32 @@ func (c *CaddyDriver) Reload() error {
 	return nil
 }
 
+// ApplyCustomCert loads a custom non-Let's Encrypt certificate pair into Caddy's TLS app.
+func (c *CaddyDriver) ApplyCustomCert(domain, certPath, keyPath string) error {
+	payload := map[string]any{
+		"@id":         "vxpanel_cert_" + strings.ReplaceAll(domain, ".", "_"),
+		"certificate": certPath,
+		"key":         keyPath,
+		"tags":        []string{domain},
+	}
+	// Ensure tls.certificates.load_files exists
+	_, _ = c.Client.Post(c.AdminURL+"/config/apps/tls", "application/json", bytes.NewReader([]byte(`{"certificates":{"load_files":[]}}`)))
+
+	body, _ := json.Marshal(payload)
+	req, _ := http.NewRequest(http.MethodPost, c.AdminURL+"/config/apps/tls/certificates/load_files", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	res, err := c.Client.Do(req)
+	if err != nil {
+		return fmt.Errorf("caddy tls load_files failed: %w", err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode >= 300 {
+		errBytes, _ := io.ReadAll(res.Body)
+		return fmt.Errorf("caddy rejected custom cert (%d): %s", res.StatusCode, string(errBytes))
+	}
+	return nil
+}
+
 func siteRouteID(domain string) string {
 	clean := strings.ReplaceAll(domain, ".", "_")
 	return "vxpanel_site_" + clean

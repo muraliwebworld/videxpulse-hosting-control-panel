@@ -92,9 +92,9 @@ export function LoginView({ onSuccess }: LoginViewProps) {
       <div className="w-full max-w-sm bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-6 shadow-xl">
         <div className="flex flex-col items-center text-center space-y-1.5">
           <div className="h-12 w-12 rounded-xl bg-indigo-600 flex items-center justify-center font-bold text-white text-lg mb-1">
-            VX
+            VP
           </div>
-          <h1 className="text-xl font-bold text-white tracking-wider">VXPANEL</h1>
+          <h1 className="text-xl font-bold text-white tracking-wider">VidexPulse</h1>
           <p className="text-xs text-slate-400">Web hosting control panel</p>
         </div>
 

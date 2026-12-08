@@ -269,10 +269,10 @@ services:
     volumes:
       - ./n8n_data:/home/node/.n8n
     networks:
-      - vxpanel_net
+      - videxpulse_net
 
 networks:
-  vxpanel_net:
+  videxpulse_net:
     external: true
 `
 
@@ -288,7 +288,7 @@ services:
     volumes:
       - ./pg_data:/var/lib/postgresql/data
     networks:
-      - vxpanel_net
+      - videxpulse_net
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U n8n"]
       interval: 5s
@@ -302,7 +302,7 @@ services:
     volumes:
       - ./redis_data:/data
     networks:
-      - vxpanel_net
+      - videxpulse_net
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -340,7 +340,7 @@ services:
       redis:
         condition: service_healthy
     networks:
-      - vxpanel_net
+      - videxpulse_net
 
   n8n-worker:
     image: n8nio/n8n:latest
@@ -357,10 +357,10 @@ services:
       redis:
         condition: service_healthy
     networks:
-      - vxpanel_net
+      - videxpulse_net
 
 networks:
-  vxpanel_net:
+  videxpulse_net:
     external: true
 `
 
@@ -381,10 +381,10 @@ services:
     volumes:
       - ./ollama_models:/root/.ollama
     networks:
-      - vxpanel_net
+      - videxpulse_net
 
 networks:
-  vxpanel_net:
+  videxpulse_net:
     external: true
 `
 
@@ -400,10 +400,10 @@ services:
     volumes:
       - ./qdrant_storage:/qdrant/storage
     networks:
-      - vxpanel_net
+      - videxpulse_net
 
 networks:
-  vxpanel_net:
+  videxpulse_net:
     external: true
 `
 
@@ -421,7 +421,7 @@ services:
     volumes:
       - ./db_data:/var/lib/mysql
     networks:
-      - vxpanel_net
+      - videxpulse_net
     healthcheck:
       test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
       interval: 5s
@@ -434,7 +434,7 @@ services:
     # Ephemeral object cache configuration: 256MB cap + LRU eviction (no disk persistence)
     command: redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru --save ""
     networks:
-      - vxpanel_net
+      - videxpulse_net
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -465,10 +465,10 @@ services:
       redis:
         condition: service_healthy
     networks:
-      - vxpanel_net
+      - videxpulse_net
 
 networks:
-  vxpanel_net:
+  videxpulse_net:
     external: true
 `
 
@@ -483,10 +483,10 @@ services:
     environment:
       PMA_ARBITRARY: "1"
     networks:
-      - vxpanel_net
+      - videxpulse_net
 
 networks:
-  vxpanel_net:
+  videxpulse_net:
     external: true
 `
 
@@ -500,10 +500,10 @@ services:
     volumes:
       - ./data:/app/data
     networks:
-      - vxpanel_net
+      - videxpulse_net
 
 networks:
-  vxpanel_net:
+  videxpulse_net:
     external: true
 `
 
