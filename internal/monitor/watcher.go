@@ -3,7 +3,9 @@ package monitor
 import (
 	"bufio"
 	"context"
+	"fmt"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -13,9 +15,15 @@ import (
 )
 
 type ResourceSnapshot struct {
+	MemTotalMB      int64   `json:"mem_total_mb"`
+	MemUsedMB       int64   `json:"mem_used_mb"`
 	MemUsedPercent  float64 `json:"mem_used_percent"`
+	DiskTotalGB     float64 `json:"disk_total_gb"`
+	DiskFreeGB      float64 `json:"disk_free_gb"`
 	DiskUsedPercent float64 `json:"disk_used_percent"`
 	LoadAvg1m       string  `json:"load_avg_1m"`
+	CPUCores        int     `json:"cpu_cores"`
+	Uptime          string  `json:"uptime"`
 }
 
 type Watcher struct {
@@ -63,36 +71,40 @@ func (w *Watcher) Start(ctx context.Context) {
 	}
 }
 
-// SampleHost collects memory, root disk, and 1-minute load average on Linux/Unix hosts.
+// SampleHost collects memory, root disk, uptime, CPU cores, and 1-minute load average.
 func SampleHost() ResourceSnapshot {
 	var snap ResourceSnapshot
-	snap.MemUsedPercent = readMemUsedPercent()
-	snap.DiskUsedPercent = readDiskUsedPercent("/")
+	snap.MemTotalMB, snap.MemUsedMB, snap.MemUsedPercent = readMemStats()
+	snap.DiskTotalGB, snap.DiskFreeGB, snap.DiskUsedPercent = readDiskStats("/")
 	snap.LoadAvg1m = readLoadAvg()
+	snap.CPUCores = runtime.NumCPU()
+	snap.Uptime = readUptime()
 	return snap
 }
 
-func readMemUsedPercent() float64 {
+func readMemStats() (int64, int64, float64) {
 	f, err := os.Open("/proc/meminfo")
 	if err != nil {
-		return 0
+		return 0, 0, 0
 	}
 	defer f.Close()
 
-	var total, avail float64
+	var totalKB, availKB float64
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
 		line := scanner.Text()
 		if strings.HasPrefix(line, "MemTotal:") {
-			total = parseKB(line)
+			totalKB = parseKB(line)
 		} else if strings.HasPrefix(line, "MemAvailable:") {
-			avail = parseKB(line)
+			availKB = parseKB(line)
 		}
 	}
-	if total <= 0 {
-		return 0
+	if totalKB <= 0 {
+		return 0, 0, 0
 	}
-	return float64(int(((total-avail)/total)*1000)) / 10.0
+	usedKB := totalKB - availKB
+	pct := float64(int((usedKB/totalKB)*1000)) / 10.0
+	return int64(totalKB / 1024), int64(usedKB / 1024), pct
 }
 
 func parseKB(line string) float64 {
@@ -104,14 +116,21 @@ func parseKB(line string) float64 {
 	return v
 }
 
-func readDiskUsedPercent(path string) float64 {
+func readDiskStats(path string) (float64, float64, float64) {
 	var stat syscall.Statfs_t
 	if err := syscall.Statfs(path, &stat); err != nil || stat.Blocks == 0 {
-		return 0
+		return 0, 0, 0
 	}
-	used := float64(stat.Blocks - stat.Bfree)
-	total := float64(stat.Blocks)
-	return float64(int((used/total)*1000)) / 10.0
+	bsize := float64(stat.Bsize)
+	totalBytes := float64(stat.Blocks) * bsize
+	freeBytes := float64(stat.Bavail) * bsize
+	usedBytes := float64(stat.Blocks-stat.Bfree) * bsize
+
+	gb := 1024.0 * 1024.0 * 1024.0
+	totalGB := float64(int((totalBytes/gb)*10)) / 10.0
+	freeGB := float64(int((freeBytes/gb)*10)) / 10.0
+	pct := float64(int((usedBytes/totalBytes)*1000)) / 10.0
+	return totalGB, freeGB, pct
 }
 
 func readLoadAvg() string {
@@ -124,4 +143,27 @@ func readLoadAvg() string {
 		return fields[0]
 	}
 	return "0.00"
+}
+
+func readUptime() string {
+	raw, err := os.ReadFile("/proc/uptime")
+	if err != nil {
+		return "unknown"
+	}
+	fields := strings.Fields(string(raw))
+	if len(fields) == 0 {
+		return "unknown"
+	}
+	secs, err := strconv.ParseFloat(fields[0], 64)
+	if err != nil {
+		return "unknown"
+	}
+	d := time.Duration(secs) * time.Second
+	days := int(d.Hours()) / 24
+	hours := int(d.Hours()) % 24
+	mins := int(d.Minutes()) % 60
+	if days > 0 {
+		return fmt.Sprintf("%dd %dh %dm", days, hours, mins)
+	}
+	return fmt.Sprintf("%dh %dm", hours, mins)
 }

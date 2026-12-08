@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/muraliwebworld/vxpanel-web-panel/internal/events"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -20,64 +21,164 @@ type contextKey string
 
 const UserContextKey contextKey = "vxpanel_user"
 
+const (
+	MaxFailedAttempts = 5
+	LockoutDuration   = 15 * time.Minute
+)
+
 type Claims struct {
-	UserID   int    `json:"uid"`
-	Username string `json:"sub"`
-	Role     string `json:"role"`
+	UserID    int    `json:"uid"`
+	Username  string `json:"sub"`
+	Role      string `json:"role"`
+	TokenType string `json:"typ,omitempty"` // "access", "2fa-setup", "2fa-verify"
 	jwt.RegisteredClaims
 }
 
-type loginAttempt struct {
-	count       int
-	windowStart time.Time
+type lockoutState struct {
+	failures    int
+	lockedUntil time.Time
 }
 
 type Manager struct {
 	DB        *sql.DB
 	JWTSecret []byte
-	APIToken  string // Optional long-lived token for n8n / MCP automation
+	APIToken  string
+	EventBus  *events.Bus
 
 	rateMu   sync.Mutex
-	attempts map[string]*loginAttempt
+	attempts map[string]*lockoutState
 }
 
-func NewManager(db *sql.DB, jwtSecret, apiToken string) *Manager {
+func NewManager(db *sql.DB, jwtSecret, apiToken string, bus *events.Bus) *Manager {
 	return &Manager{
 		DB:        db,
 		JWTSecret: []byte(jwtSecret),
 		APIToken:  strings.TrimSpace(apiToken),
-		attempts:  make(map[string]*loginAttempt),
+		EventBus:  bus,
+		attempts:  make(map[string]*lockoutState),
 	}
 }
 
-func (m *Manager) checkRateLimit(ip string) bool {
+func (m *Manager) isLocked(ip string) (bool, time.Duration) {
 	m.rateMu.Lock()
 	defer m.rateMu.Unlock()
 
-	now := time.Now()
-	att, ok := m.attempts[ip]
-	if !ok || now.Sub(att.windowStart) > time.Minute {
-		m.attempts[ip] = &loginAttempt{count: 1, windowStart: now}
+	st, ok := m.attempts[ip]
+	if !ok {
+		return false, 0
+	}
+	if !st.lockedUntil.IsZero() {
+		if time.Now().Before(st.lockedUntil) {
+			return true, time.Until(st.lockedUntil)
+		}
+		delete(m.attempts, ip)
+	}
+	return false, 0
+}
+
+func (m *Manager) recordFailure(ip, username string) bool {
+	m.rateMu.Lock()
+	defer m.rateMu.Unlock()
+
+	st, ok := m.attempts[ip]
+	if !ok {
+		st = &lockoutState{}
+		m.attempts[ip] = st
+	}
+	st.failures++
+	if st.failures >= MaxFailedAttempts {
+		st.lockedUntil = time.Now().Add(LockoutDuration)
+		if m.EventBus != nil {
+			m.EventBus.Publish(events.Event{
+				Type:     "auth.login.locked",
+				Severity: events.SeverityCritical,
+				Source:   "auth",
+				Data: map[string]any{
+					"ip":       ip,
+					"username": username,
+					"attempts": st.failures,
+				},
+			})
+		}
 		return true
 	}
-	if att.count >= 10 {
-		return false
+	return false
+}
+
+func (m *Manager) clearFailures(ip string) {
+	m.rateMu.Lock()
+	defer m.rateMu.Unlock()
+	delete(m.attempts, ip)
+}
+
+func (m *Manager) logLogin(username, ip, ua string, success bool, reason string) {
+	if m.DB == nil {
+		return
 	}
-	att.count++
-	return true
+	_, _ = m.DB.Exec(
+		`INSERT INTO login_logs (username, ip, user_agent, success, reason) VALUES (?, ?, ?, ?, ?)`,
+		username, ip, ua, success, reason,
+	)
 }
 
 func clientIP(r *http.Request) string {
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		parts := strings.Split(xff, ",")
+		if len(parts) > 0 && strings.TrimSpace(parts[0]) != "" {
+			return strings.TrimSpace(parts[0])
+		}
+	}
+	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+		return xri
+	}
 	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
 		return host
 	}
 	return r.RemoteAddr
 }
 
-// HandleLogin validates username/password against SQLite and returns a signed HS256 JWT.
+func (m *Manager) signToken(userID int, username, role, tokenType string, ttl time.Duration) (string, error) {
+	now := time.Now().UTC()
+	claims := Claims{
+		UserID:    userID,
+		Username:  username,
+		Role:      role,
+		TokenType: tokenType,
+		RegisteredClaims: jwt.RegisteredClaims{
+			Issuer:    "vxpanel",
+			Subject:   username,
+			IssuedAt:  jwt.NewNumericDate(now),
+			ExpiresAt: jwt.NewNumericDate(now.Add(ttl)),
+		},
+	}
+	return jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(m.JWTSecret)
+}
+
+func (m *Manager) parseToken(raw string) (*Claims, error) {
+	claims := &Claims{}
+	parsed, err := jwt.ParseWithClaims(raw, claims, func(t *jwt.Token) (any, error) {
+		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
+			return nil, errors.New("unexpected signing method")
+		}
+		return m.JWTSecret, nil
+	})
+	if err != nil || !parsed.Valid {
+		return nil, errors.New("invalid or expired token")
+	}
+	return claims, nil
+}
+
+// HandleLogin validates credentials, enforces 5-attempt lockout, and initiates mandatory TOTP 2FA.
 func (m *Manager) HandleLogin(w http.ResponseWriter, r *http.Request) {
-	if !m.checkRateLimit(clientIP(r)) {
-		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many login attempts, try again in 1 minute"})
+	ip := clientIP(r)
+	ua := r.UserAgent()
+
+	if locked, rem := m.isLocked(ip); locked {
+		m.logLogin("unknown", ip, ua, false, "ip_locked")
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{
+			"error":               "too many failed login attempts; IP locked for 15 minutes",
+			"retry_after_seconds": int(rem.Seconds()),
+		})
 		return
 	}
 
@@ -97,53 +198,176 @@ func (m *Manager) HandleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var userID int
-	var passwordHash, role string
+	var passwordHash, role, totpSecret string
+	var totpEnabled bool
 	err := m.DB.QueryRow(
-		`SELECT id, password_hash, role FROM users WHERE username = ?`,
+		`SELECT id, password_hash, role, totp_secret, totp_enabled FROM users WHERE username = ?`,
 		req.Username,
-	).Scan(&userID, &passwordHash, &role)
+	).Scan(&userID, &passwordHash, &role, &totpSecret, &totpEnabled)
 
 	if err != nil {
-		// Constant-time dummy comparison to prevent username enumeration timing attacks
 		_ = bcrypt.CompareHashAndPassword([]byte("$2a$10$dummyhashfortimingdefense0000000000000000000000000000"), []byte(req.Password))
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid credentials"})
+		locked := m.recordFailure(ip, req.Username)
+		m.logLogin(req.Username, ip, ua, false, "invalid_user")
+		msg := "invalid credentials"
+		if locked {
+			msg = "5 failed attempts reached; IP locked for 15 minutes"
+		}
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": msg})
 		return
 	}
 
 	if err := bcrypt.CompareHashAndPassword([]byte(passwordHash), []byte(req.Password)); err != nil {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid credentials"})
+		locked := m.recordFailure(ip, req.Username)
+		m.logLogin(req.Username, ip, ua, false, "invalid_password")
+		msg := "invalid credentials"
+		if locked {
+			msg = "5 failed attempts reached; IP locked for 15 minutes"
+		}
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": msg})
 		return
 	}
 
-	now := time.Now().UTC()
-	claims := Claims{
-		UserID:   userID,
-		Username: req.Username,
-		Role:     role,
-		RegisteredClaims: jwt.RegisteredClaims{
-			Issuer:    "vxpanel",
-			Subject:   req.Username,
-			IssuedAt:  jwt.NewNumericDate(now),
-			ExpiresAt: jwt.NewNumericDate(now.Add(24 * time.Hour)),
-		},
+	// Mandatory 2FA enrollment if not yet enabled
+	if !totpEnabled {
+		if totpSecret == "" {
+			secret, err := GenerateTOTPSecret()
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to generate 2FA secret"})
+				return
+			}
+			totpSecret = secret
+			_, _ = m.DB.Exec(`UPDATE users SET totp_secret = ? WHERE id = ?`, totpSecret, userID)
+		}
+		tempToken, err := m.signToken(userID, req.Username, role, "2fa-setup", 10*time.Minute)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to sign setup token"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"requires_2fa_setup": true,
+			"temp_token":         tempToken,
+			"secret":             totpSecret,
+			"otpauth_url":        BuildOTPAuthURI("VXPanel", req.Username, totpSecret),
+		})
+		return
 	}
 
-	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-	signed, err := token.SignedString(m.JWTSecret)
+	// Require 2FA code verification
+	tempToken, err := m.signToken(userID, req.Username, role, "2fa-verify", 5*time.Minute)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to sign token"})
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to sign 2FA token"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"requires_2fa": true,
+		"temp_token":   tempToken,
+	})
+}
+
+// Handle2FAVerify completes login or initial 2FA enrollment by verifying a 6-digit TOTP code.
+func (m *Manager) Handle2FAVerify(w http.ResponseWriter, r *http.Request) {
+	ip := clientIP(r)
+	ua := r.UserAgent()
+
+	if locked, _ := m.isLocked(ip); locked {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "IP locked for 15 minutes due to failed attempts"})
+		return
+	}
+
+	var req struct {
+		TempToken string `json:"temp_token"`
+		Code      string `json:"code"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
+		return
+	}
+
+	claims, err := m.parseToken(req.TempToken)
+	if err != nil || (claims.TokenType != "2fa-setup" && claims.TokenType != "2fa-verify") {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid or expired 2FA session"})
+		return
+	}
+
+	var totpSecret string
+	var totpEnabled bool
+	err = m.DB.QueryRow(`SELECT totp_secret, totp_enabled FROM users WHERE id = ?`, claims.UserID).Scan(&totpSecret, &totpEnabled)
+	if err != nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "user not found"})
+		return
+	}
+
+	if !VerifyTOTP(totpSecret, req.Code) {
+		m.recordFailure(ip, claims.Username)
+		m.logLogin(claims.Username, ip, ua, false, "invalid_totp")
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid 2FA code"})
+		return
+	}
+
+	if !totpEnabled {
+		_, _ = m.DB.Exec(`UPDATE users SET totp_enabled = 1 WHERE id = ?`, claims.UserID)
+	}
+
+	m.clearFailures(ip)
+	m.logLogin(claims.Username, ip, ua, true, "login_2fa_ok")
+
+	accessToken, err := m.signToken(claims.UserID, claims.Username, claims.Role, "access", 24*time.Hour)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to sign access token"})
 		return
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"token":      signed,
+		"token":      accessToken,
 		"expires_in": 86400,
 		"user": map[string]any{
-			"id":       userID,
-			"username": req.Username,
-			"role":     role,
+			"id":           claims.UserID,
+			"username":     claims.Username,
+			"role":         claims.Role,
+			"totp_enabled": true,
 		},
 	})
+}
+
+// HandleChangePassword lets an authenticated user change their own password.
+func (m *Manager) HandleChangePassword(w http.ResponseWriter, r *http.Request) {
+	claims, ok := r.Context().Value(UserContextKey).(*Claims)
+	if !ok || claims.UserID == 0 {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return
+	}
+
+	var req struct {
+		CurrentPassword string `json:"current_password"`
+		NewPassword     string `json:"new_password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.NewPassword) < 8 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "new_password must be at least 8 characters"})
+		return
+	}
+
+	var existingHash string
+	if err := m.DB.QueryRow(`SELECT password_hash FROM users WHERE id = ?`, claims.UserID).Scan(&existingHash); err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "user not found"})
+		return
+	}
+	if err := bcrypt.CompareHashAndPassword([]byte(existingHash), []byte(req.CurrentPassword)); err != nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "current password is incorrect"})
+		return
+	}
+
+	newHash, err := bcrypt.GenerateFromPassword([]byte(req.NewPassword), bcrypt.DefaultCost)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "hash failed"})
+		return
+	}
+	if _, err := m.DB.Exec(`UPDATE users SET password_hash = ? WHERE id = ?`, string(newHash), claims.UserID); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]string{"status": "password updated"})
 }
 
 // HandleMe verifies the active session and returns current user info.
@@ -153,9 +377,13 @@ func (m *Manager) HandleMe(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 		return
 	}
+	var totpEnabled bool
+	_ = m.DB.QueryRow(`SELECT totp_enabled FROM users WHERE id = ?`, claims.UserID).Scan(&totpEnabled)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"username": claims.Username,
-		"role":     claims.Role,
+		"id":           claims.UserID,
+		"username":     claims.Username,
+		"role":         claims.Role,
+		"totp_enabled": totpEnabled,
 	})
 }
 
@@ -177,24 +405,19 @@ func (m *Manager) RequireAuth(next http.Handler) http.Handler {
 		// 1. Check static n8n / MCP automation API token (constant-time comparison)
 		if m.APIToken != "" && subtle.ConstantTimeCompare([]byte(rawToken), []byte(m.APIToken)) == 1 {
 			sysClaims := &Claims{
-				UserID:   0,
-				Username: "automation-service",
-				Role:     "admin",
+				UserID:    0,
+				Username:  "automation-service",
+				Role:      "admin",
+				TokenType: "access",
 			}
 			ctx := context.WithValue(r.Context(), UserContextKey, sysClaims)
 			next.ServeHTTP(w, r.WithContext(ctx))
 			return
 		}
 
-		// 2. Validate signed user JWT
-		claims := &Claims{}
-		parsed, err := jwt.ParseWithClaims(rawToken, claims, func(t *jwt.Token) (any, error) {
-			if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
-				return nil, errors.New("unexpected signing method")
-			}
-			return m.JWTSecret, nil
-		})
-		if err != nil || !parsed.Valid {
+		// 2. Validate signed user access JWT (reject 2fa-setup / 2fa-verify temp tokens)
+		claims, err := m.parseToken(rawToken)
+		if err != nil || (claims.TokenType != "" && claims.TokenType != "access") {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid or expired token"})
 			return
 		}

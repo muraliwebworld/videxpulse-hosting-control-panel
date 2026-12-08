@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Globe, Plus, CheckCircle2, Trash2 } from 'lucide-react';
+import { Globe, Plus, CheckCircle2, Trash2, FileText, X } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 
 interface SiteRecord {
@@ -19,6 +19,7 @@ export function SitesView() {
   const [sites, setSites] = useState<SiteRecord[]>([]);
   const [status, setStatus] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [logModal, setLogModal] = useState<{ domain: string; type: 'access' | 'error'; text: string } | null>(null);
 
   const loadSites = async () => {
     try {
@@ -70,6 +71,17 @@ export function SitesView() {
       setStatus(`Removed route for ${targetDomain}`);
       await loadSites();
     }
+  };
+
+  const openSiteLog = async (targetDomain: string, logType: 'access' | 'error') => {
+    setLogModal({ domain: targetDomain, type: logType, text: 'Loading logs...' });
+    const res = await apiFetch(`/api/v1/sites/${encodeURIComponent(targetDomain)}/logs?type=${logType}&lines=120`);
+    const data = await res.json();
+    setLogModal({
+      domain: targetDomain,
+      type: logType,
+      text: res.ok ? data.logs || '(empty)' : `Error: ${data.error}`,
+    });
   };
 
   return (
@@ -161,13 +173,31 @@ export function SitesView() {
                   <td className="py-3 px-4 uppercase text-slate-300">{s.proxy_engine}</td>
                   <td className="py-3 px-4 font-mono text-slate-400">{s.upstream_target}</td>
                   <td className="py-3 px-4 text-right">
-                    <button
-                      onClick={() => handleDelete(s.domain)}
-                      className="p-1.5 text-slate-400 hover:text-rose-400 rounded hover:bg-slate-800"
-                      title="Delete route"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                    <div className="inline-flex items-center gap-1.5">
+                      <button
+                        onClick={() => openSiteLog(s.domain, 'access')}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200"
+                        title="Access Log"
+                      >
+                        <FileText className="w-3 h-3" />
+                        <span>Access</span>
+                      </button>
+                      <button
+                        onClick={() => openSiteLog(s.domain, 'error')}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-amber-300"
+                        title="Error Log"
+                      >
+                        <FileText className="w-3 h-3" />
+                        <span>Error</span>
+                      </button>
+                      <button
+                        onClick={() => handleDelete(s.domain)}
+                        className="p-1.5 text-slate-400 hover:text-rose-400 rounded hover:bg-slate-800"
+                        title="Delete route"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </td>
                 </tr>
               ))
@@ -175,6 +205,24 @@ export function SitesView() {
           </tbody>
         </table>
       </div>
+
+      {logModal && (
+        <div className="fixed inset-0 bg-black/70 flex items-center justify-center p-4 z-50">
+          <div className="bg-slate-900 border border-slate-800 rounded-xl w-full max-w-4xl flex flex-col max-h-[80vh]">
+            <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between">
+              <span className="font-mono text-xs text-white font-semibold">
+                {logModal.domain} — {logModal.type.toUpperCase()} LOG
+              </span>
+              <button onClick={() => setLogModal(null)} className="text-slate-400 hover:text-white">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <pre className="p-4 text-[11px] font-mono text-slate-200 bg-slate-950 overflow-auto flex-1 whitespace-pre-wrap">
+              {logModal.text}
+            </pre>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

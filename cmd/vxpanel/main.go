@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"runtime"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -81,6 +82,21 @@ func main() {
 			log.Fatalf("Failed to update password: %v", err)
 		}
 		fmt.Println("Admin password updated successfully.")
+		return
+
+	case "reset-2fa":
+		if len(os.Args) < 3 {
+			log.Fatal("Usage: vxpanel reset-2fa <username>")
+		}
+		database, err := db.InitSQLite(dbPath)
+		if err != nil {
+			log.Fatalf("DB init failed: %v", err)
+		}
+		defer database.Close()
+		if _, err := database.Exec(`UPDATE users SET totp_enabled = 0, totp_secret = '' WHERE username = ?`, os.Args[2]); err != nil {
+			log.Fatalf("Failed to reset 2FA: %v", err)
+		}
+		fmt.Printf("2FA reset for user %s. They will re-enroll on next login.\n", os.Args[2])
 		return
 
 	case "mcp":
@@ -166,7 +182,7 @@ func (a *App) StartServer(jwtSecret string) {
 	}
 
 	apiToken := getEnv("VXPANEL_API_TOKEN", "")
-	authMgr := auth.NewManager(a.DB, jwtSecret, apiToken)
+	authMgr := auth.NewManager(a.DB, jwtSecret, apiToken, a.Events)
 	mcpSrv := ai.NewMCPServer(a.OSDriver)
 	copilot := ai.NewCoPilot(mcpSrv)
 	termHandler := terminal.NewHandler(jwtSecret)
@@ -190,6 +206,7 @@ func (a *App) StartServer(jwtSecret string) {
 		// Public routes
 		r.Get("/health", a.handleHealth)
 		r.Post("/auth/login", authMgr.HandleLogin)
+		r.Post("/auth/2fa/verify", authMgr.Handle2FAVerify)
 		r.Get("/terminal/ws", termHandler.ServeWS) // Authenticates via ?token= query param
 
 		// Protected routes (JWT or VXPANEL_API_TOKEN required)
@@ -197,6 +214,7 @@ func (a *App) StartServer(jwtSecret string) {
 			r.Use(authMgr.RequireAuth)
 
 			r.Get("/auth/me", authMgr.HandleMe)
+			r.Post("/auth/change-password", authMgr.HandleChangePassword)
 			r.Get("/system/info", a.handleSystemInfo)
 
 			// Sites & Dual Proxy
@@ -204,20 +222,35 @@ func (a *App) StartServer(jwtSecret string) {
 			r.Post("/sites", a.handleCreateSite)
 			r.Delete("/sites/{domain}", a.handleDeleteSite)
 			r.Post("/sites/{domain}/waf", a.handleToggleSiteWAF)
+			r.Get("/sites/{domain}/logs", a.handleSiteLogs)
 
 			// Docker Stacks
 			r.Get("/stacks", a.handleListStacks)
 			r.Post("/stacks/deploy", a.handleDeployStack)
 			r.Post("/stacks/{name}/{action}", a.handleControlStack)
+			r.Get("/stacks/{name}/logs", a.handleStackLogs)
 
 			// Firewall, CrowdSec, Services & SSH Hardening
+			r.Get("/firewall/rules", a.handleFirewallRules)
 			r.Post("/firewall/allow", a.handleFirewallAllow)
+			r.Post("/firewall/deny", a.handleFirewallDeny)
 			r.Post("/firewall/block-ip", a.handleFirewallBlockIP)
 			r.Post("/services/{name}/{action}", a.handleServiceAction)
 			r.Get("/security/decisions", a.handleListDecisions)
 			r.Post("/security/unban", a.handleUnbanIP)
 			r.Get("/security/ssh", a.handleGetSSHStatus)
 			r.Post("/security/ssh", a.handleUpdateSSH)
+			r.Post("/security/scan", a.handleSecurityScan)
+
+			// Users, Databases & Visitors
+			r.Get("/users", a.handleListUsers)
+			r.Post("/users", a.handleCreateUser)
+			r.Delete("/users/{id}", a.handleDeleteUser)
+			r.Post("/users/{id}/reset-password", a.handleResetUserPassword)
+			r.Post("/users/{id}/reset-2fa", a.handleResetUser2FA)
+			r.Get("/databases", a.handleListDatabases)
+			r.Post("/databases", a.handleCreateDatabase)
+			r.Get("/visitors", a.handleVisitors)
 
 			// Chrooted File Manager
 			r.Get("/files/list", fileMgr.HandleList)
@@ -714,6 +747,231 @@ func (a *App) handleDeleteWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+func (a *App) handleSiteLogs(w http.ResponseWriter, r *http.Request) {
+	domain := chi.URLParam(r, "domain")
+	logType := r.URL.Query().Get("type")
+	lines, _ := strconv.Atoi(r.URL.Query().Get("lines"))
+	var engine string
+	_ = a.DB.QueryRow(`SELECT proxy_engine FROM sites WHERE domain = ?`, domain).Scan(&engine)
+	logs, err := proxy.ReadSiteLogs(domain, engine, logType, lines)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"logs": logs})
+}
+
+func (a *App) handleStackLogs(w http.ResponseWriter, r *http.Request) {
+	name := chi.URLParam(r, "name")
+	tail, _ := strconv.Atoi(r.URL.Query().Get("tail"))
+	logs, err := a.Docker.StackLogs(name, tail)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"logs": logs})
+}
+
+func (a *App) handleFirewallRules(w http.ResponseWriter, r *http.Request) {
+	rules, err := osdriver.FirewallStatus(a.OSDriver.Info().Family)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error(), "rules": rules})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"rules": rules})
+}
+
+func (a *App) handleFirewallDeny(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Port  int    `json:"port"`
+		Proto string `json:"proto"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Port <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid port"})
+		return
+	}
+	if req.Proto == "" {
+		req.Proto = "tcp"
+	}
+	if err := a.OSDriver.DenyPort(req.Port, req.Proto); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "firewall.deny", fmt.Sprintf("%d/%s", req.Port, req.Proto), "")
+	writeJSON(w, http.StatusOK, map[string]string{"status": "denied"})
+}
+
+func (a *App) handleListUsers(w http.ResponseWriter, r *http.Request) {
+	rows, err := a.DB.Query(`SELECT id, username, role, totp_enabled, created_at FROM users ORDER BY id ASC`)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	defer rows.Close()
+	type userRow struct {
+		ID          int    `json:"id"`
+		Username    string `json:"username"`
+		Role        string `json:"role"`
+		TOTPEnabled bool   `json:"totp_enabled"`
+		CreatedAt   string `json:"created_at"`
+	}
+	var users []userRow
+	for rows.Next() {
+		var u userRow
+		if err := rows.Scan(&u.ID, &u.Username, &u.Role, &u.TOTPEnabled, &u.CreatedAt); err == nil {
+			users = append(users, u)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"users": users})
+}
+
+func (a *App) handleCreateUser(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+		Role     string `json:"role"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Username) == "" || len(req.Password) < 8 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "username and password (min 8 chars) required"})
+		return
+	}
+	if req.Role == "" {
+		req.Role = "admin"
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if _, err := a.DB.Exec(`INSERT INTO users (username, password_hash, role) VALUES (?, ?, ?)`, strings.TrimSpace(req.Username), string(hash), req.Role); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "user.create", req.Username, req.Role)
+	writeJSON(w, http.StatusOK, map[string]string{"status": "created"})
+}
+
+func (a *App) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.Atoi(chi.URLParam(r, "id"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid id"})
+		return
+	}
+	if claims, ok := r.Context().Value(auth.UserContextKey).(*auth.Claims); ok && claims.UserID == id {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "cannot delete currently logged-in user"})
+		return
+	}
+	_, _ = a.DB.Exec(`DELETE FROM users WHERE id = ?`, id)
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+func (a *App) handleResetUserPassword(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.Atoi(chi.URLParam(r, "id"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid id"})
+		return
+	}
+	var req struct {
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Password) < 8 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "password must be at least 8 characters"})
+		return
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	_, _ = a.DB.Exec(`UPDATE users SET password_hash = ? WHERE id = ?`, string(hash), id)
+	writeJSON(w, http.StatusOK, map[string]string{"status": "password reset"})
+}
+
+func (a *App) handleResetUser2FA(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.Atoi(chi.URLParam(r, "id"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid id"})
+		return
+	}
+	_, _ = a.DB.Exec(`UPDATE users SET totp_enabled = 0, totp_secret = '' WHERE id = ?`, id)
+	writeJSON(w, http.StatusOK, map[string]string{"status": "2fa reset"})
+}
+
+func (a *App) handleListDatabases(w http.ResponseWriter, r *http.Request) {
+	out, _ := exec.Command("docker", "ps", "--format", "{{.Names}}").CombinedOutput()
+	var containers []string
+	pmaRunning := false
+	type dbItem struct {
+		Container string `json:"container"`
+		Database  string `json:"database"`
+	}
+	var dbs []dbItem
+	for _, name := range strings.Split(string(out), "\n") {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		if strings.Contains(name, "phpmyadmin") {
+			pmaRunning = true
+		}
+		if strings.Contains(name, "db") || strings.Contains(name, "mariadb") || strings.Contains(name, "mysql") {
+			containers = append(containers, name)
+			qOut, err := exec.Command("docker", "exec", name, "sh", "-c", `mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" -Nse "SHOW DATABASES;" 2>/dev/null || mysql -uroot -p"$MYSQL_ROOT_PASSWORD" -Nse "SHOW DATABASES;" 2>/dev/null`).CombinedOutput()
+			if err == nil {
+				for _, dbName := range strings.Split(string(qOut), "\n") {
+					dbName = strings.TrimSpace(dbName)
+					if dbName != "" && dbName != "information_schema" && dbName != "performance_schema" && dbName != "mysql" && dbName != "sys" {
+						dbs = append(dbs, dbItem{Container: name, Database: dbName})
+					}
+				}
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"containers":         containers,
+		"databases":          dbs,
+		"phpmyadmin_running": pmaRunning,
+	})
+}
+
+func (a *App) handleCreateDatabase(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Container string `json:"container"`
+		Database  string `json:"database"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Container == "" || req.Database == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "container and database are required"})
+		return
+	}
+	cleanDB := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' {
+			return r
+		}
+		return -1
+	}, req.Database)
+	sqlStmt := "CREATE DATABASE IF NOT EXISTS `" + cleanDB + "`;"
+	cmd := exec.Command("docker", "exec", req.Container, "sh", "-c", fmt.Sprintf(`mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" -e %q`, sqlStmt))
+	if out, err := cmd.CombinedOutput(); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": string(out)})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "created", "database": cleanDB})
+}
+
+func (a *App) handleVisitors(w http.ResponseWriter, r *http.Request) {
+	days, _ := strconv.Atoi(r.URL.Query().Get("days"))
+	if days <= 0 {
+		days = 10
+	}
+	report := monitor.GetVisitorReport(a.DB, days)
+	writeJSON(w, http.StatusOK, report)
+}
+
+func (a *App) handleSecurityScan(w http.ResponseWriter, r *http.Request) {
+	report := security.RunVulnerabilityScan(a.DB, a.OSDriver.Info().Family)
+	writeJSON(w, http.StatusOK, report)
 }
 
 // --- Helpers ---

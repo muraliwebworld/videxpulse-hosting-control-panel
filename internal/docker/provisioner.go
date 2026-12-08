@@ -20,8 +20,9 @@ const (
 	TemplateN8NQueue  StackTemplate = "n8n-queue"
 	TemplateOllama    StackTemplate = "ollama"
 	TemplateQdrant    StackTemplate = "qdrant"
-	TemplateWordPress StackTemplate = "wordpress"
-	TemplateCustom    StackTemplate = "custom"
+	TemplateWordPress  StackTemplate = "wordpress"
+	TemplatePhpMyAdmin StackTemplate = "phpmyadmin"
+	TemplateCustom     StackTemplate = "custom"
 )
 
 type DeployRequest struct {
@@ -185,6 +186,23 @@ func (p *Provisioner) ControlStack(name, action string) error {
 	return nil
 }
 
+// StackLogs returns the recent container stdout/stderr logs for a deployed stack.
+func (p *Provisioner) StackLogs(name string, tail int) (string, error) {
+	if tail <= 0 || tail > 500 {
+		tail = 120
+	}
+	composePath := filepath.Join(p.BaseDir, sanitizeName(name), "docker-compose.yml")
+	if _, err := os.Stat(composePath); err != nil {
+		return "", fmt.Errorf("stack not found: %s", name)
+	}
+	cmd := exec.Command("docker", "compose", "-f", composePath, "logs", fmt.Sprintf("--tail=%d", tail), "--timestamps", "--no-color")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("docker logs failed: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return string(out), nil
+}
+
 func (p *Provisioner) ListStacks() ([]StackRecord, error) {
 	rows, err := p.DB.Query(`SELECT id, name, template, compose_path, status, created_at FROM stacks ORDER BY created_at DESC`)
 	if err != nil {
@@ -214,6 +232,8 @@ func getComposeTemplate(t StackTemplate) (string, error) {
 		return qdrantComposeTemplate, nil
 	case TemplateWordPress:
 		return wordPressComposeTemplate, nil
+	case TemplatePhpMyAdmin:
+		return phpMyAdminComposeTemplate, nil
 	default:
 		return "", fmt.Errorf("unknown stack template: %s", t)
 	}
@@ -444,6 +464,24 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+    networks:
+      - vxpanel_net
+
+networks:
+  vxpanel_net:
+    external: true
+`
+
+const phpMyAdminComposeTemplate = `# Managed by VXPanel - phpMyAdmin Utility
+services:
+  phpmyadmin:
+    image: phpmyadmin:latest
+    container_name: vxpanel_phpmyadmin
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8088:80"
+    environment:
+      PMA_ARBITRARY: "1"
     networks:
       - vxpanel_net
 

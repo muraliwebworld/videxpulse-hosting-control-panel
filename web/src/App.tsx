@@ -3,6 +3,10 @@ import {
   Activity,
   BookOpen,
   Bot,
+  ChevronDown,
+  ChevronRight,
+  Database,
+  Eye,
   FolderOpen,
   Globe,
   HardDriveUpload,
@@ -10,19 +14,29 @@ import {
   Lock,
   LogOut,
   RefreshCw,
-  ShieldCheck,
+  ScanSearch,
+  Settings,
   Terminal,
+  UserCircle,
+  Users,
 } from 'lucide-react';
 import { apiFetch } from './lib/api';
 import { LoginView } from './components/LoginView';
 import { SitesView } from './components/SitesView';
 import { StacksView } from './components/StacksView';
+import { StackDetailView, type StackCategory } from './components/StackDetailView';
 import { FileManagerView } from './components/FileManagerView';
 import { SSLStatusView } from './components/SSLStatusView';
 import { TerminalView } from './components/TerminalView';
 import { BackupsView } from './components/BackupsView';
 import { EventsView } from './components/EventsView';
 import { HelpView } from './components/HelpView';
+import { SettingsView, type SettingsSubPage } from './components/SettingsView';
+import { UsersView } from './components/UsersView';
+import { ProfileView } from './components/ProfileView';
+import { DatabasesView } from './components/DatabasesView';
+import { VisitorsView } from './components/VisitorsView';
+import { ScannerView } from './components/ScannerView';
 import { AICopilotDrawer } from './components/AICopilotDrawer';
 
 interface SystemInfo {
@@ -31,11 +45,35 @@ interface SystemInfo {
   services: Record<string, string>;
 }
 
-type TabKey = 'sites' | 'stacks' | 'files' | 'ssl' | 'security' | 'backups' | 'events' | 'terminal' | 'help';
+type TabKey =
+  | 'sites'
+  | 'stacks'
+  | 'stack:n8n'
+  | 'stack:ollama'
+  | 'stack:qdrant'
+  | 'stack:wordpress'
+  | 'stack:custom'
+  | 'databases'
+  | 'files'
+  | 'ssl'
+  | 'visitors'
+  | 'scanner'
+  | 'backups'
+  | 'events'
+  | 'users'
+  | 'profile'
+  | 'settings:status'
+  | 'settings:firewall'
+  | 'settings:banned'
+  | 'settings:shield'
+  | 'terminal'
+  | 'help';
 
 export function App() {
   const [token, setToken] = useState<string | null>(() => localStorage.getItem('vxpanel_token'));
   const [tab, setTab] = useState<TabKey>('sites');
+  const [stacksExpanded, setStacksExpanded] = useState(true);
+  const [settingsExpanded, setSettingsExpanded] = useState(false);
   const [sysInfo, setSysInfo] = useState<SystemInfo | null>(null);
   const [copilotOpen, setCopilotOpen] = useState(false);
 
@@ -71,6 +109,11 @@ export function App() {
     setToken(null);
   };
 
+  const selectStackCategory = (cat: StackCategory) => {
+    setStacksExpanded(true);
+    setTab(`stack:${cat}` as TabKey);
+  };
+
   return (
     <div className="min-h-screen flex flex-col">
       <header className="border-b border-slate-800 bg-slate-900/80 backdrop-blur px-6 py-3 flex items-center justify-between">
@@ -80,7 +123,7 @@ export function App() {
           </div>
           <div>
             <h1 className="font-semibold text-base tracking-tight text-white">
-              VXPanel <span className="text-xs font-normal text-slate-400">Videxpulse</span>
+              VXPANEL <span className="text-xs font-normal text-slate-400">Videxpulse</span>
             </h1>
             <p className="text-xs text-slate-400">
               {sysInfo ? `${sysInfo.os.pretty_name} • ${sysInfo.cpu_arch}` : 'Connecting to daemon...'}
@@ -135,26 +178,96 @@ export function App() {
       </header>
 
       <div className="flex flex-1">
-        <aside className="w-56 border-r border-slate-800 bg-slate-900/40 p-4 space-y-1">
+        <aside className="w-60 border-r border-slate-800 bg-slate-900/40 p-3 space-y-1">
           <NavBtn active={tab === 'sites'} onClick={() => setTab('sites')} icon={<Globe className="w-4 h-4" />} label="Websites & Proxy" />
-          <NavBtn active={tab === 'stacks'} onClick={() => setTab('stacks')} icon={<Layers className="w-4 h-4" />} label="AI & App Stacks" />
+
+          {/* Expand/Collapse AI & App Stacks */}
+          <div>
+            <button
+              onClick={() => {
+                setTab('stacks');
+                setStacksExpanded((v) => !v);
+              }}
+              className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-sm font-medium transition ${
+                tab === 'stacks' || tab.startsWith('stack:')
+                  ? 'bg-indigo-600/15 text-indigo-300 border border-indigo-500/30'
+                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
+              }`}
+            >
+              <span className="flex items-center gap-2.5">
+                <Layers className="w-4 h-4" />
+                <span>AI &amp; App Stacks</span>
+              </span>
+              {stacksExpanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+            </button>
+            {stacksExpanded && (
+              <div className="mt-1 ml-4 pl-2 border-l border-slate-800 space-y-0.5">
+                <SubNavBtn active={tab === 'stack:n8n'} onClick={() => setTab('stack:n8n')} label="n8n Automation" />
+                <SubNavBtn active={tab === 'stack:ollama'} onClick={() => setTab('stack:ollama')} label="Ollama AI" />
+                <SubNavBtn active={tab === 'stack:qdrant'} onClick={() => setTab('stack:qdrant')} label="Qdrant Vector DB" />
+                <SubNavBtn active={tab === 'stack:wordpress'} onClick={() => setTab('stack:wordpress')} label="WordPress + Redis" />
+                <SubNavBtn active={tab === 'stack:custom'} onClick={() => setTab('stack:custom')} label="Custom Docker Apps" />
+              </div>
+            )}
+          </div>
+
+          <NavBtn active={tab === 'databases'} onClick={() => setTab('databases')} icon={<Database className="w-4 h-4" />} label="Databases" />
           <NavBtn active={tab === 'files'} onClick={() => setTab('files')} icon={<FolderOpen className="w-4 h-4" />} label="File Manager" />
           <NavBtn active={tab === 'ssl'} onClick={() => setTab('ssl')} icon={<Lock className="w-4 h-4" />} label="SSL Monitor" />
-          <NavBtn active={tab === 'security'} onClick={() => setTab('security')} icon={<ShieldCheck className="w-4 h-4" />} label="Security Shield" />
+          <NavBtn active={tab === 'visitors'} onClick={() => setTab('visitors')} icon={<Eye className="w-4 h-4" />} label="Visitors (10d)" />
+          <NavBtn active={tab === 'scanner'} onClick={() => setTab('scanner')} icon={<ScanSearch className="w-4 h-4" />} label="Vuln Scanner" />
           <NavBtn active={tab === 'backups'} onClick={() => setTab('backups')} icon={<HardDriveUpload className="w-4 h-4" />} label="Backups" />
           <NavBtn active={tab === 'events'} onClick={() => setTab('events')} icon={<Activity className="w-4 h-4" />} label="Events & n8n" />
+          <NavBtn active={tab === 'users'} onClick={() => setTab('users')} icon={<Users className="w-4 h-4" />} label="Users" />
+          <NavBtn active={tab === 'profile'} onClick={() => setTab('profile')} icon={<UserCircle className="w-4 h-4" />} label="My Profile" />
+
+          {/* Expand/Collapse Settings */}
+          <div>
+            <button
+              onClick={() => {
+                setSettingsExpanded((v) => !v);
+                if (!tab.startsWith('settings:')) setTab('settings:status');
+              }}
+              className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-sm font-medium transition ${
+                tab.startsWith('settings:')
+                  ? 'bg-indigo-600/15 text-indigo-300 border border-indigo-500/30'
+                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
+              }`}
+            >
+              <span className="flex items-center gap-2.5">
+                <Settings className="w-4 h-4" />
+                <span>Settings</span>
+              </span>
+              {settingsExpanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+            </button>
+            {settingsExpanded && (
+              <div className="mt-1 ml-4 pl-2 border-l border-slate-800 space-y-0.5">
+                <SubNavBtn active={tab === 'settings:status'} onClick={() => setTab('settings:status')} label="Server Status" />
+                <SubNavBtn active={tab === 'settings:firewall'} onClick={() => setTab('settings:firewall')} label="Firewall Rules" />
+                <SubNavBtn active={tab === 'settings:banned'} onClick={() => setTab('settings:banned')} label="Banned IPs" />
+                <SubNavBtn active={tab === 'settings:shield'} onClick={() => setTab('settings:shield')} label="Security Shield" />
+              </div>
+            )}
+          </div>
+
           <NavBtn active={tab === 'terminal'} onClick={() => setTab('terminal')} icon={<Terminal className="w-4 h-4" />} label="Browser Terminal" />
           <NavBtn active={tab === 'help'} onClick={() => setTab('help')} icon={<BookOpen className="w-4 h-4" />} label="Help & Docs" />
         </aside>
 
         <main className="flex-1 p-6 max-w-6xl">
           {tab === 'sites' && <SitesView />}
-          {tab === 'stacks' && <StacksView />}
+          {tab === 'stacks' && <StacksView onSelectCategory={selectStackCategory} />}
+          {tab.startsWith('stack:') && <StackDetailView category={tab.replace('stack:', '') as StackCategory} />}
+          {tab === 'databases' && <DatabasesView />}
           {tab === 'files' && <FileManagerView />}
           {tab === 'ssl' && <SSLStatusView />}
-          {tab === 'security' && <SecurityQuickCard />}
+          {tab === 'visitors' && <VisitorsView />}
+          {tab === 'scanner' && <ScannerView />}
           {tab === 'backups' && <BackupsView />}
           {tab === 'events' && <EventsView />}
+          {tab === 'users' && <UsersView />}
+          {tab === 'profile' && <ProfileView />}
+          {tab.startsWith('settings:') && <SettingsView subPage={tab.replace('settings:', '') as SettingsSubPage} />}
           {tab === 'terminal' && <TerminalView />}
           {tab === 'help' && <HelpView />}
         </main>
@@ -191,51 +304,15 @@ function NavBtn({
   );
 }
 
-function SecurityQuickCard() {
-  const [ip, setIp] = useState('');
-  const [reason, setReason] = useState('Manual block from VXPanel');
-  const [msg, setMsg] = useState('');
-
-  const blockIP = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const res = await apiFetch('/api/v1/firewall/block-ip', {
-      method: 'POST',
-      body: JSON.stringify({ ip, reason }),
-    });
-    const data = await res.json();
-    setMsg(res.ok ? `Blocked ${ip} via CrowdSec / Host Firewall.` : data.error);
-    setIp('');
-  };
-
+function SubNavBtn({ active, onClick, label }: { active: boolean; onClick: () => void; label: string }) {
   return (
-    <div className="bg-slate-900 border border-slate-800 rounded-xl p-6 max-w-xl space-y-4">
-      <div className="flex items-center gap-2 text-emerald-400">
-        <ShieldCheck className="w-5 h-5" />
-        <h2 className="text-lg font-semibold text-white">CrowdSec &amp; Host Firewall Shield</h2>
-      </div>
-      <p className="text-sm text-slate-400">
-        Immediately ban abusive IPs across UFW / Firewalld and CrowdSec bouncers.
-      </p>
-      <form onSubmit={blockIP} className="space-y-3">
-        <input
-          type="text"
-          required
-          placeholder="e.g. 203.0.113.42"
-          value={ip}
-          onChange={(e) => setIp(e.target.value)}
-          className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm text-white"
-        />
-        <input
-          type="text"
-          value={reason}
-          onChange={(e) => setReason(e.target.value)}
-          className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm text-white"
-        />
-        <button className="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-sm font-medium text-white">
-          Ban IP Immediately
-        </button>
-      </form>
-      {msg && <p className="text-xs text-emerald-400">{msg}</p>}
-    </div>
+    <button
+      onClick={onClick}
+      className={`w-full text-left px-2.5 py-1.5 rounded-md text-xs transition ${
+        active ? 'bg-indigo-600/20 text-indigo-300 font-medium' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/50'
+      }`}
+    >
+      {label}
+    </button>
   );
 }
