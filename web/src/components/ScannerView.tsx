@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { AlertTriangle, CheckCircle2, ScanSearch, ShieldAlert } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Download, ScanSearch, ShieldAlert } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 
 interface ScanFinding {
@@ -21,9 +21,12 @@ interface ScanReport {
 export function ScannerView() {
   const [report, setReport] = useState<ScanReport | null>(null);
   const [scanning, setScanning] = useState(false);
+  const [installingTrivy, setInstallingTrivy] = useState(false);
+  const [msg, setMsg] = useState('');
 
   const runScan = async () => {
     setScanning(true);
+    setMsg('');
     try {
       const res = await apiFetch('/api/v1/security/scan', { method: 'POST' });
       if (res.ok) setReport(await res.json());
@@ -32,9 +35,26 @@ export function ScannerView() {
     }
   };
 
+  const installTrivy = async () => {
+    setInstallingTrivy(true);
+    setMsg('');
+    try {
+      const res = await apiFetch('/api/v1/security/install-trivy', { method: 'POST' });
+      const data = await res.json();
+      if (res.ok) {
+        setMsg('Trivy installed! Re-running scan...');
+        await runScan();
+      } else {
+        setMsg(`Trivy install failed: ${data.error}`);
+      }
+    } finally {
+      setInstallingTrivy(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-xl font-semibold text-white flex items-center gap-2">
             <ScanSearch className="w-5 h-5 text-indigo-400" />
@@ -45,15 +65,29 @@ export function ScannerView() {
           </p>
         </div>
 
-        <button
-          onClick={runScan}
-          disabled={scanning}
-          className="flex items-center gap-2 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-xs font-medium text-white"
-        >
-          <ScanSearch className="w-4 h-4" />
-          <span>{scanning ? 'Scanning Server...' : 'Run Security & Update Scan'}</span>
-        </button>
+        <div className="flex items-center gap-2">
+          {(!report || !report.trivy_available) && (
+            <button
+              onClick={installTrivy}
+              disabled={installingTrivy}
+              className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-xs font-medium text-white"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>{installingTrivy ? 'Installing Trivy...' : 'Install Trivy'}</span>
+            </button>
+          )}
+          <button
+            onClick={runScan}
+            disabled={scanning}
+            className="flex items-center gap-2 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-xs font-medium text-white"
+          >
+            <ScanSearch className="w-4 h-4" />
+            <span>{scanning ? 'Scanning Server...' : 'Run Security & Update Scan'}</span>
+          </button>
+        </div>
       </div>
+
+      {msg && <p className="text-xs text-indigo-300">{msg}</p>}
 
       {!report && !scanning && (
         <div className="bg-slate-900 border border-slate-800 rounded-xl p-8 text-center text-xs text-slate-400">

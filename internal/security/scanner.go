@@ -138,3 +138,15 @@ func truncate(s string, max int) string {
 	}
 	return s[:max] + "..."
 }
+
+// InstallTrivy installs the official Aqua Security Trivy binary into /usr/local/bin.
+func InstallTrivy() error {
+	if _, err := exec.LookPath("trivy"); err == nil {
+		return nil
+	}
+	cmd := exec.Command("sh", "-c", "curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("install trivy failed: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}

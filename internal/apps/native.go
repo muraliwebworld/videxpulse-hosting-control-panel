@@ -1,0 +1,221 @@
+package apps
+
+import (
+	"database/sql"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+
+	"github.com/muraliwebworld/vxpanel-web-panel/internal/osdriver"
+)
+
+type NativeAppRequest struct {
+	Name        string `json:"name"`
+	Runtime     string `json:"runtime"`      // "nodejs", "php", "joomla", "static"
+	Port        int    `json:"port"`         // Localhost port (e.g. 3100, 8100)
+	RepoURL     string `json:"repo_url"`     // Optional git repo URL
+	StartCmd    string `json:"start_cmd"`    // Optional override (e.g. "npm start")
+	InstallDeps bool   `json:"install_deps"` // Auto-install nodejs/php/unzip if missing
+}
+
+type NativeAppRecord struct {
+	ID        int    `json:"id"`
+	Name      string `json:"name"`
+	Runtime   string `json:"runtime"`
+	RootDir   string `json:"root_dir"`
+	Port      int    `json:"port"`
+	StartCmd  string `json:"start_cmd"`
+	Status    string `json:"status"`
+	CreatedAt string `json:"created_at"`
+}
+
+// DeployNativeApp provisions a non-Docker web app (Node.js, PHP/Joomla, or Static) under /var/www/<name>
+// and manages it via a dedicated systemd unit bound to 127.0.0.1:<port>.
+func DeployNativeApp(db *sql.DB, driver osdriver.OSDriver, req NativeAppRequest) (NativeAppRecord, error) {
+	safeName := sanitizeAppName(req.Name)
+	if safeName == "" {
+		return NativeAppRecord{}, fmt.Errorf("valid app name is required")
+	}
+	if req.Port <= 0 {
+		req.Port = 3100
+	}
+
+	rootDir := filepath.Join("/var/www", safeName)
+	if err := os.MkdirAll(rootDir, 0755); err != nil {
+		return NativeAppRecord{}, fmt.Errorf("create app dir: %w", err)
+	}
+
+	// Optional Git clone
+	if strings.TrimSpace(req.RepoURL) != "" {
+		if _, err := os.Stat(filepath.Join(rootDir, ".git")); os.IsNotExist(err) {
+			if out, err := exec.Command("git", "clone", strings.TrimSpace(req.RepoURL), rootDir).CombinedOutput(); err != nil {
+				return NativeAppRecord{}, fmt.Errorf("git clone failed: %w (%s)", err, strings.TrimSpace(string(out)))
+			}
+		}
+	}
+
+	startCmd := strings.TrimSpace(req.StartCmd)
+
+	switch req.Runtime {
+	case "nodejs":
+		if _, err := exec.LookPath("node"); err != nil && req.InstallDeps {
+			_ = driver.InstallPackages("nodejs", "npm")
+		}
+		if _, err := os.Stat(filepath.Join(rootDir, "package.json")); err == nil {
+			_ = exec.Command("sh", "-c", fmt.Sprintf("cd %q && npm install --omit=dev", rootDir)).Run()
+		} else {
+			// Create a starter Node.js HTTP server if directory is empty
+			starter := fmt.Sprintf("const http = require('http');\nconst port = process.env.PORT || %d;\nhttp.createServer((req, res) => { res.end('VidexPulse Node.js App (%s) running!'); }).listen(port, '127.0.0.1');\n", req.Port, safeName)
+			_ = os.WriteFile(filepath.Join(rootDir, "server.js"), []byte(starter), 0644)
+			if startCmd == "" {
+				startCmd = "node server.js"
+			}
+		}
+		if startCmd == "" {
+			startCmd = "npm start"
+		}
+
+	case "joomla":
+		if _, err := exec.LookPath("php"); err != nil && req.InstallDeps {
+			_ = driver.InstallPackages("php-cli", "php-mysql", "php-xml", "php-mbstring", "php-curl", "php-zip", "unzip")
+		}
+		indexFile := filepath.Join(rootDir, "index.php")
+		if _, err := os.Stat(indexFile); os.IsNotExist(err) {
+			zipPath := filepath.Join(rootDir, "joomla.zip")
+			dlCmd := exec.Command("sh", "-c", fmt.Sprintf("curl -fsSL -L 'https://downloads.joomla.org/cms/joomla5/5-2-2/Joomla_5-2-2-Stable-Full_Package.zip?format=zip' -o %q && unzip -oq %q -d %q && rm -f %q", zipPath, zipPath, rootDir, zipPath))
+			if out, err := dlCmd.CombinedOutput(); err != nil {
+				return NativeAppRecord{}, fmt.Errorf("joomla download/extract failed: %w (%s)", err, strings.TrimSpace(string(out)))
+			}
+		}
+		if startCmd == "" {
+			startCmd = fmt.Sprintf("php -S 127.0.0.1:%d -t %s", req.Port, rootDir)
+		}
+
+	case "php":
+		if _, err := exec.LookPath("php"); err != nil && req.InstallDeps {
+			_ = driver.InstallPackages("php-cli", "php-mysql", "php-xml", "php-mbstring", "php-curl")
+		}
+		indexFile := filepath.Join(rootDir, "index.php")
+		if _, err := os.Stat(indexFile); os.IsNotExist(err) {
+			_ = os.WriteFile(indexFile, []byte("<?php echo 'VidexPulse PHP App ("+safeName+") running on PHP ' . phpversion(); ?>\n"), 0644)
+		}
+		if startCmd == "" {
+			startCmd = fmt.Sprintf("php -S 127.0.0.1:%d -t %s", req.Port, rootDir)
+		}
+
+	case "static":
+		indexFile := filepath.Join(rootDir, "index.html")
+		if _, err := os.Stat(indexFile); os.IsNotExist(err) {
+			_ = os.WriteFile(indexFile, []byte("<!doctype html><html><body><h1>VidexPulse Static Site: "+safeName+"</h1></body></html>\n"), 0644)
+		}
+		if startCmd == "" {
+			startCmd = fmt.Sprintf("python3 -m http.server %d --bind 127.0.0.1 --directory %s", req.Port, rootDir)
+		}
+
+	default:
+		return NativeAppRecord{}, fmt.Errorf("unsupported runtime: %s", req.Runtime)
+	}
+
+	unitName := "videxpulse-app-" + safeName + ".service"
+	unitContent := fmt.Sprintf(`[Unit]
+Description=VidexPulse Native App (%s)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=%s
+Environment=PORT=%d
+Environment=NODE_ENV=production
+ExecStart=/bin/sh -c %q
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+`, safeName, rootDir, req.Port, startCmd)
+
+	if err := os.WriteFile(filepath.Join("/etc/systemd/system", unitName), []byte(unitContent), 0644); err != nil {
+		return NativeAppRecord{}, fmt.Errorf("write systemd unit: %w", err)
+	}
+	_ = exec.Command("systemctl", "daemon-reload").Run()
+	if out, err := exec.Command("systemctl", "enable", "--now", unitName).CombinedOutput(); err != nil {
+		return NativeAppRecord{}, fmt.Errorf("start %s failed: %w (%s)", unitName, err, strings.TrimSpace(string(out)))
+	}
+
+	_, err := db.Exec(`
+		INSERT INTO native_apps (name, runtime, root_dir, port, start_cmd, status)
+		VALUES (?, ?, ?, ?, ?, 'running')
+		ON CONFLICT(name) DO UPDATE SET
+			runtime = excluded.runtime,
+			root_dir = excluded.root_dir,
+			port = excluded.port,
+			start_cmd = excluded.start_cmd,
+			status = 'running'
+	`, safeName, req.Runtime, rootDir, req.Port, startCmd)
+	if err != nil {
+		return NativeAppRecord{}, err
+	}
+
+	return NativeAppRecord{
+		Name:     safeName,
+		Runtime:  req.Runtime,
+		RootDir:  rootDir,
+		Port:     req.Port,
+		StartCmd: startCmd,
+		Status:   "running",
+	}, nil
+}
+
+func ListNativeApps(db *sql.DB) ([]NativeAppRecord, error) {
+	rows, err := db.Query(`SELECT id, name, runtime, root_dir, port, start_cmd, status, created_at FROM native_apps ORDER BY id DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	res := make([]NativeAppRecord, 0)
+	for rows.Next() {
+		var a NativeAppRecord
+		if err := rows.Scan(&a.ID, &a.Name, &a.Runtime, &a.RootDir, &a.Port, &a.StartCmd, &a.Status, &a.CreatedAt); err == nil {
+			res = append(res, a)
+		}
+	}
+	return res, nil
+}
+
+func ControlNativeApp(db *sql.DB, name, action string) error {
+	unitName := "videxpulse-app-" + sanitizeAppName(name) + ".service"
+	switch action {
+	case "start", "stop", "restart":
+		if out, err := exec.Command("systemctl", action, unitName).CombinedOutput(); err != nil {
+			return fmt.Errorf("systemctl %s %s failed: %w (%s)", action, unitName, err, strings.TrimSpace(string(out)))
+		}
+		newStatus := "running"
+		if action == "stop" {
+			newStatus = "stopped"
+		}
+		_, _ = db.Exec(`UPDATE native_apps SET status = ? WHERE name = ?`, newStatus, sanitizeAppName(name))
+		return nil
+	default:
+		return fmt.Errorf("unsupported action: %s", action)
+	}
+}
+
+func NativeAppLogs(name string, lines int) (string, error) {
+	if lines <= 0 || lines > 500 {
+		lines = 100
+	}
+	unitName := "videxpulse-app-" + sanitizeAppName(name) + ".service"
+	out, err := exec.Command("journalctl", "-u", unitName, "-n", fmt.Sprintf("%d", lines), "--no-pager").CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("journalctl failed: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return string(out), nil
+}
+
+func sanitizeAppName(name string) string {
+	r := strings.NewReplacer(" ", "-", "/", "-", "..", "-", "_", "-")
+	return strings.ToLower(strings.TrimSpace(r.Replace(name)))
+}

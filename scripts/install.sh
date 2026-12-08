@@ -212,6 +212,12 @@ harden_system() {
   fi
   log_ok "CrowdSec IPS active."
 
+  # A2. Install Trivy Container & OS Vulnerability Scanner
+  if ! command -v trivy &>/dev/null; then
+    log_info "Installing Trivy vulnerability scanner..."
+    curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin || log_warn "Trivy install skipped (can be installed from Vuln Scanner UI)."
+  fi
+
   # B. Kernel Network Hardening
   cat <<'EOF' > /etc/sysctl.d/99-vxpanel-hardening.conf
 # Anti-spoofing & SYN flood protection

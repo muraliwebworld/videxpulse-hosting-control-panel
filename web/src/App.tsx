@@ -5,6 +5,7 @@ import {
   Bot,
   ChevronDown,
   ChevronRight,
+  Code2,
   Database,
   Eye,
   FolderOpen,
@@ -25,6 +26,7 @@ import { LoginView } from './components/LoginView';
 import { SitesView } from './components/SitesView';
 import { StacksView } from './components/StacksView';
 import { StackDetailView, type StackCategory } from './components/StackDetailView';
+import { NativeAppsView } from './components/NativeAppsView';
 import { FileManagerView } from './components/FileManagerView';
 import { SSLStatusView } from './components/SSLStatusView';
 import { TerminalView } from './components/TerminalView';
@@ -48,11 +50,12 @@ interface SystemInfo {
 type TabKey =
   | 'sites'
   | 'stacks'
+  | 'stack:custom'
+  | 'stack:wordpress'
   | 'stack:n8n'
   | 'stack:ollama'
   | 'stack:qdrant'
-  | 'stack:wordpress'
-  | 'stack:custom'
+  | 'native-apps'
   | 'databases'
   | 'files'
   | 'ssl'
@@ -69,13 +72,70 @@ type TabKey =
   | 'terminal'
   | 'help';
 
+const TAB_TO_PATH: Record<TabKey, string> = {
+  sites: '/sites',
+  stacks: '/stacks',
+  'stack:custom': '/stacks/custom',
+  'stack:wordpress': '/stacks/wordpress',
+  'stack:n8n': '/stacks/n8n',
+  'stack:ollama': '/stacks/ollama',
+  'stack:qdrant': '/stacks/qdrant',
+  'native-apps': '/apps/native',
+  databases: '/databases',
+  files: '/files',
+  ssl: '/ssl',
+  visitors: '/visitors',
+  scanner: '/scanner',
+  backups: '/backups',
+  events: '/events',
+  users: '/users',
+  profile: '/profile',
+  'settings:status': '/settings/status',
+  'settings:firewall': '/settings/firewall',
+  'settings:banned': '/settings/banned',
+  'settings:shield': '/settings/shield',
+  terminal: '/terminal',
+  help: '/help',
+};
+
+const PATH_TO_TAB: Record<string, TabKey> = Object.fromEntries(
+  Object.entries(TAB_TO_PATH).map(([k, v]) => [v, k as TabKey])
+);
+
+function tabFromPath(pathname: string): TabKey {
+  const clean = pathname.replace(/\/+$/, '') || '/';
+  if (clean === '/') return 'sites';
+  return PATH_TO_TAB[clean] || 'sites';
+}
+
 export function App() {
   const [token, setToken] = useState<string | null>(() => localStorage.getItem('vxpanel_token'));
-  const [tab, setTab] = useState<TabKey>('sites');
+  const [tab, setTab] = useState<TabKey>(() => tabFromPath(window.location.pathname));
   const [stacksExpanded, setStacksExpanded] = useState(true);
-  const [settingsExpanded, setSettingsExpanded] = useState(false);
+  const [settingsExpanded, setSettingsExpanded] = useState(() => window.location.pathname.startsWith('/settings'));
   const [sysInfo, setSysInfo] = useState<SystemInfo | null>(null);
   const [copilotOpen, setCopilotOpen] = useState(false);
+
+  const navigate = (nextTab: TabKey) => {
+    setTab(nextTab);
+    const targetPath = TAB_TO_PATH[nextTab] || '/sites';
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState({ tab: nextTab }, '', targetPath);
+    }
+    if (nextTab.startsWith('stack:')) setStacksExpanded(true);
+    if (nextTab.startsWith('settings:')) setSettingsExpanded(true);
+  };
+
+  useEffect(() => {
+    const onPopState = () => {
+      const next = tabFromPath(window.location.pathname);
+      setTab(next);
+      if (next.startsWith('stack:')) setStacksExpanded(true);
+      if (next.startsWith('settings:')) setSettingsExpanded(true);
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
 
   useEffect(() => {
     const onUnauth = () => setToken(null);
@@ -110,8 +170,7 @@ export function App() {
   };
 
   const selectStackCategory = (cat: StackCategory) => {
-    setStacksExpanded(true);
-    setTab(`stack:${cat}` as TabKey);
+    navigate(`stack:${cat}` as TabKey);
   };
 
   return (
@@ -165,7 +224,7 @@ export function App() {
             className="flex items-center gap-2 px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-medium text-white"
           >
             <Bot className="w-4 h-4" />
-            <span>AI Ops Co-Pilot</span>
+            <span>VidexPulse AI-Pilot</span>
           </button>
           <button
             onClick={logout}
@@ -179,13 +238,13 @@ export function App() {
 
       <div className="flex flex-1">
         <aside className="w-60 border-r border-slate-800 bg-slate-900/40 p-3 space-y-1">
-          <NavBtn active={tab === 'sites'} onClick={() => setTab('sites')} icon={<Globe className="w-4 h-4" />} label="Websites & Proxy" />
+          <NavBtn active={tab === 'sites'} onClick={() => navigate('sites')} icon={<Globe className="w-4 h-4" />} label="Websites & Proxy" />
 
-          {/* Expand/Collapse AI & App Stacks */}
+          {/* Expand/Collapse AI & App Stacks (Reordered) */}
           <div>
             <button
               onClick={() => {
-                setTab('stacks');
+                navigate('stacks');
                 setStacksExpanded((v) => !v);
               }}
               className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-sm font-medium transition ${
@@ -202,31 +261,32 @@ export function App() {
             </button>
             {stacksExpanded && (
               <div className="mt-1 ml-4 pl-2 border-l border-slate-800 space-y-0.5">
-                <SubNavBtn active={tab === 'stack:n8n'} onClick={() => setTab('stack:n8n')} label="n8n Automation" />
-                <SubNavBtn active={tab === 'stack:ollama'} onClick={() => setTab('stack:ollama')} label="Ollama AI" />
-                <SubNavBtn active={tab === 'stack:qdrant'} onClick={() => setTab('stack:qdrant')} label="Qdrant Vector DB" />
-                <SubNavBtn active={tab === 'stack:wordpress'} onClick={() => setTab('stack:wordpress')} label="WordPress + Redis" />
-                <SubNavBtn active={tab === 'stack:custom'} onClick={() => setTab('stack:custom')} label="Custom Docker Apps" />
+                <SubNavBtn active={tab === 'stack:custom'} onClick={() => navigate('stack:custom')} label="Custom Docker Apps" />
+                <SubNavBtn active={tab === 'stack:wordpress'} onClick={() => navigate('stack:wordpress')} label="WordPress + Redis" />
+                <SubNavBtn active={tab === 'stack:n8n'} onClick={() => navigate('stack:n8n')} label="n8n Automation" />
+                <SubNavBtn active={tab === 'stack:ollama'} onClick={() => navigate('stack:ollama')} label="Ollama Local AI" />
+                <SubNavBtn active={tab === 'stack:qdrant'} onClick={() => navigate('stack:qdrant')} label="Qdrant Vector DB" />
               </div>
             )}
           </div>
 
-          <NavBtn active={tab === 'databases'} onClick={() => setTab('databases')} icon={<Database className="w-4 h-4" />} label="Databases" />
-          <NavBtn active={tab === 'files'} onClick={() => setTab('files')} icon={<FolderOpen className="w-4 h-4" />} label="File Manager" />
-          <NavBtn active={tab === 'ssl'} onClick={() => setTab('ssl')} icon={<Lock className="w-4 h-4" />} label="SSL Monitor" />
-          <NavBtn active={tab === 'visitors'} onClick={() => setTab('visitors')} icon={<Eye className="w-4 h-4" />} label="Visitors (10d)" />
-          <NavBtn active={tab === 'scanner'} onClick={() => setTab('scanner')} icon={<ScanSearch className="w-4 h-4" />} label="Vuln Scanner" />
-          <NavBtn active={tab === 'backups'} onClick={() => setTab('backups')} icon={<HardDriveUpload className="w-4 h-4" />} label="Backups" />
-          <NavBtn active={tab === 'events'} onClick={() => setTab('events')} icon={<Activity className="w-4 h-4" />} label="Events & n8n" />
-          <NavBtn active={tab === 'users'} onClick={() => setTab('users')} icon={<Users className="w-4 h-4" />} label="Users" />
-          <NavBtn active={tab === 'profile'} onClick={() => setTab('profile')} icon={<UserCircle className="w-4 h-4" />} label="My Profile" />
+          <NavBtn active={tab === 'native-apps'} onClick={() => navigate('native-apps')} icon={<Code2 className="w-4 h-4" />} label="Native Apps (No Docker)" />
+          <NavBtn active={tab === 'databases'} onClick={() => navigate('databases')} icon={<Database className="w-4 h-4" />} label="Databases" />
+          <NavBtn active={tab === 'files'} onClick={() => navigate('files')} icon={<FolderOpen className="w-4 h-4" />} label="File Manager" />
+          <NavBtn active={tab === 'ssl'} onClick={() => navigate('ssl')} icon={<Lock className="w-4 h-4" />} label="SSL Monitor" />
+          <NavBtn active={tab === 'visitors'} onClick={() => navigate('visitors')} icon={<Eye className="w-4 h-4" />} label="Visitors (10d)" />
+          <NavBtn active={tab === 'scanner'} onClick={() => navigate('scanner')} icon={<ScanSearch className="w-4 h-4" />} label="Vuln Scanner" />
+          <NavBtn active={tab === 'backups'} onClick={() => navigate('backups')} icon={<HardDriveUpload className="w-4 h-4" />} label="Backups" />
+          <NavBtn active={tab === 'events'} onClick={() => navigate('events')} icon={<Activity className="w-4 h-4" />} label="Events & n8n" />
+          <NavBtn active={tab === 'users'} onClick={() => navigate('users')} icon={<Users className="w-4 h-4" />} label="Users" />
+          <NavBtn active={tab === 'profile'} onClick={() => navigate('profile')} icon={<UserCircle className="w-4 h-4" />} label="My Profile" />
 
           {/* Expand/Collapse Settings */}
           <div>
             <button
               onClick={() => {
                 setSettingsExpanded((v) => !v);
-                if (!tab.startsWith('settings:')) setTab('settings:status');
+                if (!tab.startsWith('settings:')) navigate('settings:status');
               }}
               className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-sm font-medium transition ${
                 tab.startsWith('settings:')
@@ -242,22 +302,23 @@ export function App() {
             </button>
             {settingsExpanded && (
               <div className="mt-1 ml-4 pl-2 border-l border-slate-800 space-y-0.5">
-                <SubNavBtn active={tab === 'settings:status'} onClick={() => setTab('settings:status')} label="Server Status" />
-                <SubNavBtn active={tab === 'settings:firewall'} onClick={() => setTab('settings:firewall')} label="Firewall Rules" />
-                <SubNavBtn active={tab === 'settings:banned'} onClick={() => setTab('settings:banned')} label="Banned IPs" />
-                <SubNavBtn active={tab === 'settings:shield'} onClick={() => setTab('settings:shield')} label="Security Shield" />
+                <SubNavBtn active={tab === 'settings:status'} onClick={() => navigate('settings:status')} label="Server Status" />
+                <SubNavBtn active={tab === 'settings:firewall'} onClick={() => navigate('settings:firewall')} label="Firewall Rules" />
+                <SubNavBtn active={tab === 'settings:banned'} onClick={() => navigate('settings:banned')} label="Banned IPs" />
+                <SubNavBtn active={tab === 'settings:shield'} onClick={() => navigate('settings:shield')} label="Security Shield" />
               </div>
             )}
           </div>
 
-          <NavBtn active={tab === 'terminal'} onClick={() => setTab('terminal')} icon={<Terminal className="w-4 h-4" />} label="Browser Terminal" />
-          <NavBtn active={tab === 'help'} onClick={() => setTab('help')} icon={<BookOpen className="w-4 h-4" />} label="Help & Docs" />
+          <NavBtn active={tab === 'terminal'} onClick={() => navigate('terminal')} icon={<Terminal className="w-4 h-4" />} label="Browser Terminal" />
+          <NavBtn active={tab === 'help'} onClick={() => navigate('help')} icon={<BookOpen className="w-4 h-4" />} label="Help & Docs" />
         </aside>
 
-        <main className="flex-1 p-6 max-w-6xl">
+        <main className="flex-1 p-6 max-w-6xl min-w-0">
           {tab === 'sites' && <SitesView />}
           {tab === 'stacks' && <StacksView onSelectCategory={selectStackCategory} />}
           {tab.startsWith('stack:') && <StackDetailView category={tab.replace('stack:', '') as StackCategory} />}
+          {tab === 'native-apps' && <NativeAppsView />}
           {tab === 'databases' && <DatabasesView />}
           {tab === 'files' && <FileManagerView />}
           {tab === 'ssl' && <SSLStatusView />}

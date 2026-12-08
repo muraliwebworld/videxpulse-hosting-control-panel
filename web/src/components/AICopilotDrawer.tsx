@@ -7,12 +7,12 @@ type ProviderMode = 'openrouter' | 'ollama';
 export function AICopilotDrawer({ open, onClose }: { open: boolean; onClose: () => void }) {
   const [prompt, setPrompt] = useState('');
   const [provider, setProvider] = useState<ProviderMode>('openrouter');
-  const [model, setModel] = useState('google/gemini-2.5-flash');
+  const [model, setModel] = useState('openrouter/auto');
   const [apiKey, setApiKey] = useState(() => localStorage.getItem('vxpanel_openrouter_key') || '');
   const [messages, setMessages] = useState<{ role: 'user' | 'ai'; text: string }[]>([
     {
       role: 'ai',
-      text: 'VXPanel MCP Co-Pilot ready. Ask me to check CPU/RAM, inspect Caddy/Nginx logs, or list Docker containers.',
+      text: 'VidexPulse AI-Pilot ready. Ask me to check CPU/RAM, inspect Caddy/Nginx logs, or list Docker containers.',
     },
   ]);
   const [busy, setBusy] = useState(false);
@@ -22,7 +22,7 @@ export function AICopilotDrawer({ open, onClose }: { open: boolean; onClose: () 
   const handleProviderChange = (next: ProviderMode) => {
     setProvider(next);
     if (next === 'openrouter') {
-      setModel('google/gemini-2.5-flash');
+      setModel('openrouter/auto');
     } else {
       setModel('qwen2.5:7b');
     }
@@ -75,7 +75,7 @@ export function AICopilotDrawer({ open, onClose }: { open: boolean; onClose: () 
         <div className="flex items-center gap-2">
           <Bot className="w-5 h-5 text-indigo-400" />
           <div>
-            <h3 className="text-sm font-semibold text-white">VXPanel AI Ops Co-Pilot</h3>
+            <h3 className="text-sm font-semibold text-white">VidexPulse AI-Pilot</h3>
             <p className="text-[11px] text-slate-400">Powered by MCP Tool Bridge</p>
           </div>
         </div>
@@ -120,14 +120,14 @@ export function AICopilotDrawer({ open, onClose }: { open: boolean; onClose: () 
         )}
       </div>
 
-      <div className="flex-1 overflow-y-auto p-4 space-y-3">
+      <div className="flex-1 overflow-y-auto overflow-x-hidden p-4 space-y-3 min-w-0">
         {messages.map((m, i) => (
           <div
             key={i}
-            className={`p-3 rounded-xl text-xs whitespace-pre-wrap leading-relaxed ${
+            className={`p-3 rounded-xl text-xs whitespace-pre-wrap break-words [overflow-wrap:anywhere] leading-relaxed max-w-full ${
               m.role === 'user'
                 ? 'bg-indigo-600 text-white ml-8'
-                : 'bg-slate-800 text-slate-200 mr-6 border border-slate-700'
+                : 'bg-slate-800 text-slate-200 mr-4 border border-slate-700'
             }`}
           >
             {m.text}

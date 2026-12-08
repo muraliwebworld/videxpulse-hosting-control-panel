@@ -24,6 +24,7 @@ import (
 
 	"github.com/muraliwebworld/vxpanel-web-panel"
 	"github.com/muraliwebworld/vxpanel-web-panel/internal/ai"
+	"github.com/muraliwebworld/vxpanel-web-panel/internal/apps"
 	"github.com/muraliwebworld/vxpanel-web-panel/internal/auth"
 	"github.com/muraliwebworld/vxpanel-web-panel/internal/backup"
 	"github.com/muraliwebworld/vxpanel-web-panel/internal/db"
@@ -242,6 +243,13 @@ func (a *App) StartServer(jwtSecret string) {
 			r.Get("/security/ssh", a.handleGetSSHStatus)
 			r.Post("/security/ssh", a.handleUpdateSSH)
 			r.Post("/security/scan", a.handleSecurityScan)
+			r.Post("/security/install-trivy", a.handleInstallTrivy)
+
+			// Native Apps (No Docker)
+			r.Get("/native-apps", a.handleListNativeApps)
+			r.Post("/native-apps", a.handleDeployNativeApp)
+			r.Post("/native-apps/{name}/{action}", a.handleControlNativeApp)
+			r.Get("/native-apps/{name}/logs", a.handleNativeAppLogs)
 
 			// Users, Databases & Visitors
 			r.Get("/users", a.handleListUsers)
@@ -304,7 +312,7 @@ func (a *App) StartServer(jwtSecret string) {
 					if envModel := getEnv("VXPANEL_AI_MODEL", ""); envModel != "" {
 						req.Model = envModel
 					} else if req.APIKey != "" {
-						req.Model = "google/gemini-2.5-flash"
+						req.Model = "openrouter/auto"
 					} else {
 						req.Model = "qwen2.5:7b"
 					}
@@ -1078,6 +1086,61 @@ func (a *App) handleVisitors(w http.ResponseWriter, r *http.Request) {
 func (a *App) handleSecurityScan(w http.ResponseWriter, r *http.Request) {
 	report := security.RunVulnerabilityScan(a.DB, a.OSDriver.Info().Family)
 	writeJSON(w, http.StatusOK, report)
+}
+
+func (a *App) handleInstallTrivy(w http.ResponseWriter, r *http.Request) {
+	if err := security.InstallTrivy(); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "security.install_trivy", "trivy", "")
+	writeJSON(w, http.StatusOK, map[string]string{"status": "installed"})
+}
+
+func (a *App) handleListNativeApps(w http.ResponseWriter, r *http.Request) {
+	list, err := apps.ListNativeApps(a.DB)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"apps": list})
+}
+
+func (a *App) handleDeployNativeApp(w http.ResponseWriter, r *http.Request) {
+	var req apps.NativeAppRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
+		return
+	}
+	rec, err := apps.DeployNativeApp(a.DB, a.OSDriver, req)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "native_app.deploy", rec.Name, rec.Runtime)
+	writeJSON(w, http.StatusOK, map[string]any{"status": "deployed", "app": rec})
+}
+
+func (a *App) handleControlNativeApp(w http.ResponseWriter, r *http.Request) {
+	name := chi.URLParam(r, "name")
+	action := chi.URLParam(r, "action")
+	if err := apps.ControlNativeApp(a.DB, name, action); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "native_app."+action, name, "")
+	writeJSON(w, http.StatusOK, map[string]string{"status": action})
+}
+
+func (a *App) handleNativeAppLogs(w http.ResponseWriter, r *http.Request) {
+	name := chi.URLParam(r, "name")
+	lines, _ := strconv.Atoi(r.URL.Query().Get("lines"))
+	logs, err := apps.NativeAppLogs(name, lines)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"logs": logs})
 }
 
 // --- Helpers ---

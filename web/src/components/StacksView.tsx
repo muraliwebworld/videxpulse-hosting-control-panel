@@ -9,22 +9,10 @@ const STACK_CATEGORIES: {
   icon: React.ReactNode;
 }[] = [
   {
-    id: 'n8n',
-    name: 'n8n Automation',
-    desc: 'Deploy n8n Lite (SQLite WAL for 1–2 GB VPS) or n8n Queue Mode (Postgres + Redis).',
-    icon: <Workflow className="w-5 h-5 text-emerald-400" />,
-  },
-  {
-    id: 'ollama',
-    name: 'Ollama Local AI',
-    desc: 'Self-hosted LLM inference engine wired to VXPanel MCP diagnostics and n8n.',
-    icon: <Cpu className="w-5 h-5 text-indigo-400" />,
-  },
-  {
-    id: 'qdrant',
-    name: 'Qdrant Vector DB',
-    desc: 'High-speed vector similarity engine for local RAG knowledge bases.',
-    icon: <Database className="w-5 h-5 text-amber-400" />,
+    id: 'custom',
+    name: 'Custom Docker Apps',
+    desc: 'Deploy any Docker Hub/GHCR image or paste a custom docker-compose.yml.',
+    icon: <Box className="w-5 h-5 text-purple-400" />,
   },
   {
     id: 'wordpress',
@@ -33,10 +21,22 @@ const STACK_CATEGORIES: {
     icon: <Globe className="w-5 h-5 text-sky-400" />,
   },
   {
-    id: 'custom',
-    name: 'Custom Docker Apps',
-    desc: 'Deploy any Docker Hub/GHCR image or paste a custom docker-compose.yml.',
-    icon: <Box className="w-5 h-5 text-purple-400" />,
+    id: 'n8n',
+    name: 'n8n Automation',
+    desc: 'Deploy n8n Lite (SQLite WAL for 1–2 GB VPS) or n8n Queue Mode (Postgres + Redis).',
+    icon: <Workflow className="w-5 h-5 text-emerald-400" />,
+  },
+  {
+    id: 'ollama',
+    name: 'Ollama Local AI',
+    desc: 'Self-hosted LLM inference engine wired to VidexPulse MCP diagnostics and n8n.',
+    icon: <Cpu className="w-5 h-5 text-indigo-400" />,
+  },
+  {
+    id: 'qdrant',
+    name: 'Qdrant Vector DB',
+    desc: 'High-speed vector similarity engine for local RAG knowledge bases.',
+    icon: <Database className="w-5 h-5 text-amber-400" />,
   },
 ];
 
