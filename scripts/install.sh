@@ -334,6 +334,10 @@ EOF
     chmod 0755 "${BIN_PATH}"
   fi
 
+  if [[ -d /usr/bin ]]; then
+    ln -sf "${BIN_PATH}" /usr/bin/vxpanel
+  fi
+
   if [[ -s "${BIN_PATH}" ]]; then
     "${BIN_PATH}" reset-password "${admin_pass}" >/dev/null 2>&1 || true
   fi
