@@ -1,19 +1,37 @@
 import React, { useEffect, useState } from 'react';
-import { Database, ExternalLink, Play, Plus, RefreshCw } from 'lucide-react';
+import {
+  Database,
+  ExternalLink,
+  Info,
+  KeyRound,
+  Link2,
+  Play,
+  Plus,
+  RefreshCw,
+  RotateCw,
+} from 'lucide-react';
 import { apiFetch } from '../lib/api';
 
 interface DBItem {
   container: string;
   database: string;
+  db_user?: string;
+  stack_name?: string;
 }
 
-export function DatabasesView() {
+export function DatabasesView({
+  onNavigate,
+}: {
+  onNavigate?: (tab: string) => void;
+}) {
   const [databases, setDatabases] = useState<DBItem[]>([]);
   const [pmaRunning, setPmaRunning] = useState(false);
+  const [pmaDomain, setPmaDomain] = useState('');
   const [container, setContainer] = useState('');
   const [newDB, setNewDB] = useState('');
   const [msg, setMsg] = useState('');
   const [busy, setBusy] = useState(false);
+  const [infoKey, setInfoKey] = useState<string | null>(null);
 
   const loadDatabases = async () => {
     const res = await apiFetch('/api/v1/databases');
@@ -21,6 +39,7 @@ export function DatabasesView() {
       const data = await res.json();
       setDatabases(data.databases || []);
       setPmaRunning(!!data.phpmyadmin_running);
+      setPmaDomain(data.phpmyadmin_domain || '');
       if (!container && data.containers?.length > 0) {
         setContainer(data.containers[0]);
       }
@@ -29,6 +48,7 @@ export function DatabasesView() {
 
   useEffect(() => {
     loadDatabases();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const createDB = async (e: React.FormEvent) => {
@@ -57,13 +77,33 @@ export function DatabasesView() {
       const data = await res.json();
       if (res.ok) {
         setPmaRunning(true);
-        setMsg('phpMyAdmin deployed on 127.0.0.1:8088. Route a domain (e.g. pma.yourdomain.com -> 127.0.0.1:8088) in Websites & Proxy to access it over HTTPS.');
+        setMsg(
+          'phpMyAdmin deployed on 127.0.0.1:8088. Map a domain (e.g. pma.yourdomain.com → 127.0.0.1:8088) in Websites & Proxy to open it directly over HTTPS.'
+        );
+        await loadDatabases();
       } else {
         setMsg(`Failed to start phpMyAdmin: ${data.error}`);
       }
     } finally {
       setBusy(false);
     }
+  };
+
+  const editPassword = async (dbContainer: string, dbUser: string) => {
+    const nextPass = window.prompt(
+      `Enter new password for MariaDB user '${dbUser}' in '${dbContainer}' (min 6 chars):`
+    );
+    if (!nextPass) return;
+    const res = await apiFetch('/api/v1/databases/password', {
+      method: 'POST',
+      body: JSON.stringify({
+        container: dbContainer,
+        username: dbUser,
+        password: nextPass,
+      }),
+    });
+    const data = await res.json();
+    setMsg(res.ok ? `Password updated for '${dbUser}' in ${dbContainer}.` : `Error: ${data.error}`);
   };
 
   return (
@@ -75,11 +115,11 @@ export function DatabasesView() {
             <span>MariaDB Databases &amp; phpMyAdmin</span>
           </h2>
           <p className="text-xs text-slate-400">
-            Inspect MariaDB/MySQL databases across running stacks and launch phpMyAdmin on <code className="text-indigo-400">videxpulse_net</code>.
+            Manage databases, reset DB user passwords, inspect connection settings, and open phpMyAdmin on <code className="text-indigo-400">videxpulse_net</code>.
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             onClick={loadDatabases}
             className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-white"
@@ -87,16 +127,54 @@ export function DatabasesView() {
             <RefreshCw className="w-3.5 h-3.5" />
             <span>Refresh</span>
           </button>
-          <button
-            onClick={launchPMA}
-            disabled={busy}
-            className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-medium text-white disabled:opacity-50"
-          >
-            {pmaRunning ? <ExternalLink className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-            <span>{busy ? 'Starting...' : pmaRunning ? 'phpMyAdmin Running (:8088)' : 'Deploy phpMyAdmin'}</span>
-          </button>
+
+          {pmaRunning && pmaDomain ? (
+            <a
+              href={`https://${pmaDomain}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-medium text-white"
+            >
+              <ExternalLink className="w-3.5 h-3.5" />
+              <span>Open phpMyAdmin ({pmaDomain})</span>
+            </a>
+          ) : pmaRunning && onNavigate ? (
+            <button
+              type="button"
+              onClick={() => onNavigate('sites')}
+              className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-amber-600/20 border border-amber-500/40 hover:bg-amber-600/30 text-xs font-medium text-amber-200"
+            >
+              <Link2 className="w-3.5 h-3.5" />
+              <span>phpMyAdmin Running (:8088) — Map Domain</span>
+            </button>
+          ) : (
+            <button
+              onClick={launchPMA}
+              disabled={busy}
+              className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-medium text-white disabled:opacity-50"
+            >
+              <Play className="w-3.5 h-3.5" />
+              <span>{busy ? 'Deploying phpMyAdmin...' : 'Deploy phpMyAdmin'}</span>
+            </button>
+          )}
         </div>
       </div>
+
+      {/* Progress Bar while deploying phpMyAdmin */}
+      {busy && (
+        <div className="bg-indigo-950/40 border border-indigo-500/40 rounded-xl p-4 space-y-2">
+          <div className="flex items-center justify-between text-xs text-indigo-200 font-medium">
+            <span className="flex items-center gap-2">
+              <RotateCw className="w-4 h-4 animate-spin text-indigo-400" />
+              <span>Pulling &amp; starting phpMyAdmin on 127.0.0.1:8088...</span>
+            </span>
+            <span className="text-[11px] text-indigo-400">Docker Compose</span>
+          </div>
+          <div className="w-full h-2 rounded-full bg-slate-900 overflow-hidden">
+            <div className="h-full bg-indigo-500 rounded-full animate-pulse w-2/3" />
+          </div>
+        </div>
+      )}
 
       <form onSubmit={createDB} className="bg-slate-900 border border-slate-800 rounded-xl p-4 flex flex-wrap gap-3 items-end text-xs">
         <div>
@@ -128,31 +206,113 @@ export function DatabasesView() {
 
       {msg && <p className="text-xs text-indigo-300">{msg}</p>}
 
-      <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden">
-        <table className="w-full text-left border-collapse text-xs">
-          <thead>
-            <tr className="border-b border-slate-800 bg-slate-950/60 text-slate-400 uppercase text-[11px]">
-              <th className="py-3 px-4">MariaDB Container</th>
-              <th className="py-3 px-4">Database Name</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-slate-800/70">
-            {databases.length === 0 ? (
-              <tr>
-                <td colSpan={2} className="py-6 text-center text-slate-500">
-                  No MariaDB/MySQL databases discovered yet.
-                </td>
-              </tr>
-            ) : (
-              databases.map((d, idx) => (
-                <tr key={idx} className="hover:bg-slate-800/40">
-                  <td className="py-3 px-4 font-mono text-slate-300">{d.container}</td>
-                  <td className="py-3 px-4 font-mono text-white">{d.database}</td>
-                </tr>
-              ))
-            )}
-          </tbody>
-        </table>
+      {/* Plesk-Style Database Cards */}
+      <div className="space-y-3">
+        {databases.length === 0 ? (
+          <div className="bg-slate-900 border border-slate-800 rounded-xl p-8 text-center text-xs text-slate-500">
+            No MariaDB containers running yet. Deploy WordPress + Redis to spin up a managed MariaDB instance.
+          </div>
+        ) : (
+          databases.map((d) => {
+            const key = `${d.container}:${d.database}`;
+            const dbUser = d.db_user || 'root';
+            const showInfo = infoKey === key;
+
+            return (
+              <div key={key} className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <Database className="w-4 h-4 text-indigo-400" />
+                    <span className="font-mono text-sm font-semibold text-white">{d.database}</span>
+                    <span className="px-2 py-0.5 rounded bg-slate-950 border border-slate-800 font-mono text-indigo-300">
+                      {d.container}
+                    </span>
+                    {d.stack_name && (
+                      <span className="px-2 py-0.5 rounded-full bg-slate-800 text-slate-300">
+                        Stack: {d.stack_name}
+                      </span>
+                    )}
+                    <span className="text-slate-400">
+                      User: <code className="text-slate-200">{dbUser}</code>
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {pmaRunning && pmaDomain ? (
+                      <a
+                        href={`https://${pmaDomain}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-600/20 border border-emerald-500/30 text-emerald-300 hover:bg-emerald-600/30 font-medium"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        <span>phpMyAdmin</span>
+                      </a>
+                    ) : pmaRunning && onNavigate ? (
+                      <button
+                        type="button"
+                        onClick={() => onNavigate('sites')}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-300"
+                      >
+                        <Link2 className="w-3.5 h-3.5" />
+                        <span>Map phpMyAdmin Domain</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={launchPMA}
+                        disabled={busy}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-600/20 border border-indigo-500/30 text-indigo-300 hover:bg-indigo-600/30"
+                      >
+                        <Play className="w-3.5 h-3.5" />
+                        <span>Install phpMyAdmin</span>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => editPassword(d.container, dbUser)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200"
+                    >
+                      <KeyRound className="w-3.5 h-3.5" />
+                      <span>Edit Password</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setInfoKey(showInfo ? null : key)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200"
+                    >
+                      <Info className="w-3.5 h-3.5" />
+                      <span>Connection Info</span>
+                    </button>
+                  </div>
+                </div>
+
+                {showInfo && (
+                  <div className="bg-slate-950 border border-slate-800 rounded-lg p-3 grid grid-cols-1 sm:grid-cols-4 gap-3 text-[11px]">
+                    <div>
+                      <span className="text-slate-500 block">Host (Docker Network)</span>
+                      <code className="text-indigo-300">{d.container} (or db)</code>
+                    </div>
+                    <div>
+                      <span className="text-slate-500 block">Port</span>
+                      <code className="text-slate-200">3306</code>
+                    </div>
+                    <div>
+                      <span className="text-slate-500 block">Database</span>
+                      <code className="text-slate-200">{d.database}</code>
+                    </div>
+                    <div>
+                      <span className="text-slate-500 block">Username</span>
+                      <code className="text-slate-200">{dbUser}</code>
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })
+        )}
       </div>
     </div>
   );

@@ -70,7 +70,20 @@ func migrate(db *sql.DB) error {
 		name TEXT UNIQUE NOT NULL,
 		template TEXT NOT NULL,
 		compose_path TEXT NOT NULL,
+		host_port INTEGER NOT NULL DEFAULT 0,
+		db_name TEXT NOT NULL DEFAULT '',
+		db_user TEXT NOT NULL DEFAULT '',
+		domain TEXT NOT NULL DEFAULT '',
 		status TEXT NOT NULL DEFAULT 'running',
+		created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+	);
+
+	CREATE TABLE IF NOT EXISTS ftp_users (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		username TEXT UNIQUE NOT NULL,
+		home_dir TEXT NOT NULL,
+		stack_name TEXT NOT NULL DEFAULT '',
+		status TEXT NOT NULL DEFAULT 'active',
 		created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 	);
 
@@ -133,6 +146,10 @@ func migrate(db *sql.DB) error {
 	// Safe idempotent column migrations for existing databases
 	_, _ = db.Exec(`ALTER TABLE users ADD COLUMN totp_secret TEXT NOT NULL DEFAULT ''`)
 	_, _ = db.Exec(`ALTER TABLE users ADD COLUMN totp_enabled BOOLEAN NOT NULL DEFAULT 0`)
+	_, _ = db.Exec(`ALTER TABLE stacks ADD COLUMN host_port INTEGER NOT NULL DEFAULT 0`)
+	_, _ = db.Exec(`ALTER TABLE stacks ADD COLUMN db_name TEXT NOT NULL DEFAULT ''`)
+	_, _ = db.Exec(`ALTER TABLE stacks ADD COLUMN db_user TEXT NOT NULL DEFAULT ''`)
+	_, _ = db.Exec(`ALTER TABLE stacks ADD COLUMN domain TEXT NOT NULL DEFAULT ''`)
 	return nil
 }
 

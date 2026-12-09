@@ -21,7 +21,8 @@ interface FileEntry {
 }
 
 export function FileManagerView() {
-  const [cwd, setCwd] = useState('/var/www');
+  const initialPath = new URLSearchParams(window.location.search).get('path') || '/var/www';
+  const [cwd, setCwd] = useState(initialPath);
   const [roots, setRoots] = useState<string[]>(['/var/www', '/var/lib/vxpanel/stacks', '/etc/vxpanel']);
   const [entries, setEntries] = useState<FileEntry[]>([]);
   const [selectedFile, setSelectedFile] = useState<string | null>(null);

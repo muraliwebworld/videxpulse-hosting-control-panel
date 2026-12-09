@@ -31,6 +31,7 @@ import (
 	"github.com/muraliwebworld/vxpanel-web-panel/internal/docker"
 	"github.com/muraliwebworld/vxpanel-web-panel/internal/events"
 	"github.com/muraliwebworld/vxpanel-web-panel/internal/files"
+	"github.com/muraliwebworld/vxpanel-web-panel/internal/ftp"
 	"github.com/muraliwebworld/vxpanel-web-panel/internal/monitor"
 	"github.com/muraliwebworld/vxpanel-web-panel/internal/osdriver"
 	"github.com/muraliwebworld/vxpanel-web-panel/internal/proxy"
@@ -50,6 +51,7 @@ type App struct {
 	OSDriver osdriver.OSDriver
 	Proxy    *proxy.DualProxyManager
 	Docker   *docker.Provisioner
+	FTP      *ftp.Manager
 	Events   *events.Bus
 	Backup   *backup.Scheduler
 	SSL      *ssl.Monitor
@@ -158,6 +160,7 @@ func main() {
 			OSDriver: driver,
 			Proxy:    proxy.NewDualProxyManager(),
 			Docker:   docker.NewProvisioner(dataDir+"/stacks", database),
+			FTP:      ftp.NewManager(database, driver.Info().Family),
 			Events:   eventBus,
 			Backup:   backup.NewScheduler(database, eventBus, dataDir+"/backups"),
 			SSL:      ssl.NewMonitor(database, eventBus),
@@ -259,6 +262,11 @@ func (a *App) StartServer(jwtSecret string) {
 			r.Post("/users/{id}/reset-2fa", a.handleResetUser2FA)
 			r.Get("/databases", a.handleListDatabases)
 			r.Post("/databases", a.handleCreateDatabase)
+			r.Post("/databases/password", a.handleUpdateDatabasePassword)
+			r.Get("/ftp/users", a.handleListFTPUsers)
+			r.Post("/ftp/users", a.handleCreateFTPUser)
+			r.Post("/ftp/users/{id}/password", a.handleUpdateFTPPassword)
+			r.Delete("/ftp/users/{id}", a.handleDeleteFTPUser)
 			r.Get("/visitors", a.handleVisitors)
 
 			// Chrooted File Manager
@@ -1020,8 +1028,33 @@ func (a *App) handleListDatabases(w http.ResponseWriter, r *http.Request) {
 	type dbItem struct {
 		Container string `json:"container"`
 		Database  string `json:"database"`
+		DBUser    string `json:"db_user"`
+		StackName string `json:"stack_name"`
 	}
 	var dbs []dbItem
+
+	// Load known stack db_user/db_name metadata
+	stackByDB := map[string]struct {
+		Name string
+		User string
+	}{}
+	if sRows, sErr := a.DB.Query(`SELECT name, db_name, db_user FROM stacks WHERE db_name != ''`); sErr == nil {
+		for sRows.Next() {
+			var sName, dName, dUser string
+			if sRows.Scan(&sName, &dName, &dUser) == nil {
+				stackByDB[dName] = struct {
+					Name string
+					User string
+				}{Name: sName, User: dUser}
+			}
+		}
+		sRows.Close()
+	}
+
+	// Check if phpMyAdmin (:8088) is mapped to a domain in sites
+	pmaDomain := ""
+	_ = a.DB.QueryRow(`SELECT domain FROM sites WHERE upstream_target IN ('127.0.0.1:8088', 'localhost:8088', 'http://127.0.0.1:8088') LIMIT 1`).Scan(&pmaDomain)
+
 	for _, name := range strings.Split(string(out), "\n") {
 		name = strings.TrimSpace(name)
 		if name == "" {
@@ -1037,7 +1070,17 @@ func (a *App) handleListDatabases(w http.ResponseWriter, r *http.Request) {
 				for _, dbName := range strings.Split(string(qOut), "\n") {
 					dbName = strings.TrimSpace(dbName)
 					if dbName != "" && dbName != "information_schema" && dbName != "performance_schema" && dbName != "mysql" && dbName != "sys" {
-						dbs = append(dbs, dbItem{Container: name, Database: dbName})
+						meta := stackByDB[dbName]
+						dbUser := meta.User
+						if dbUser == "" {
+							dbUser = "root"
+						}
+						dbs = append(dbs, dbItem{
+							Container: name,
+							Database:  dbName,
+							DBUser:    dbUser,
+							StackName: meta.Name,
+						})
 					}
 				}
 			}
@@ -1047,7 +1090,105 @@ func (a *App) handleListDatabases(w http.ResponseWriter, r *http.Request) {
 		"containers":         containers,
 		"databases":          dbs,
 		"phpmyadmin_running": pmaRunning,
+		"phpmyadmin_domain":  pmaDomain,
 	})
+}
+
+func (a *App) handleUpdateDatabasePassword(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Container string `json:"container"`
+		Username  string `json:"username"`
+		Password  string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Container == "" || len(req.Password) < 6 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "container and password (min 6 chars) are required"})
+		return
+	}
+	cleanUser := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' {
+			return r
+		}
+		return -1
+	}, req.Username)
+	if cleanUser == "" {
+		cleanUser = "root"
+	}
+	escapedPass := strings.ReplaceAll(req.Password, "'", "''")
+	sqlStmt := fmt.Sprintf("ALTER USER IF EXISTS '%s'@'%%' IDENTIFIED BY '%s'; ALTER USER IF EXISTS '%s'@'localhost' IDENTIFIED BY '%s'; FLUSH PRIVILEGES;", cleanUser, escapedPass, cleanUser, escapedPass)
+	cmd := exec.Command("docker", "exec", req.Container, "sh", "-c", fmt.Sprintf(`mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" -e %q 2>/dev/null || mysql -uroot -p"$MYSQL_ROOT_PASSWORD" -e %q`, sqlStmt, sqlStmt))
+	if out, err := cmd.CombinedOutput(); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": strings.TrimSpace(string(out))})
+		return
+	}
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "database.password", req.Container+"/"+cleanUser, "")
+	writeJSON(w, http.StatusOK, map[string]string{"status": "password updated", "username": cleanUser})
+}
+
+func (a *App) handleListFTPUsers(w http.ResponseWriter, r *http.Request) {
+	users, err := a.FTP.ListUsers()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"users":          users,
+		"service_status": a.FTP.ServiceStatus(),
+	})
+}
+
+func (a *App) handleCreateFTPUser(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Username  string `json:"username"`
+		Password  string `json:"password"`
+		HomeDir   string `json:"home_dir"`
+		StackName string `json:"stack_name"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
+		return
+	}
+	u, err := a.FTP.CreateUser(req.Username, req.Password, req.HomeDir, req.StackName)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "ftp.create", u.Username, u.HomeDir)
+	writeJSON(w, http.StatusCreated, map[string]any{"user": u})
+}
+
+func (a *App) handleUpdateFTPPassword(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.Atoi(chi.URLParam(r, "id"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid id"})
+		return
+	}
+	var req struct {
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
+		return
+	}
+	if err := a.FTP.UpdatePassword(id, req.Password); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "ftp.password", strconv.Itoa(id), "")
+	writeJSON(w, http.StatusOK, map[string]string{"status": "password updated"})
+}
+
+func (a *App) handleDeleteFTPUser(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.Atoi(chi.URLParam(r, "id"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid id"})
+		return
+	}
+	if err := a.FTP.DeleteUser(id); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "ftp.delete", strconv.Itoa(id), "")
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }
 
 func (a *App) handleCreateDatabase(w http.ResponseWriter, r *http.Request) {

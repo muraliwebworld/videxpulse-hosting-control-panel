@@ -1,5 +1,20 @@
 import React, { useEffect, useState } from 'react';
-import { Box, Cpu, Database, FileText, Globe, Play, RotateCw, Square, Workflow, X } from 'lucide-react';
+import {
+  Box,
+  Cpu,
+  Database,
+  FileText,
+  FolderOpen,
+  Globe,
+  Link2,
+  Lock,
+  Play,
+  RotateCw,
+  Square,
+  UserPlus,
+  Workflow,
+  X,
+} from 'lucide-react';
 import { apiFetch } from '../lib/api';
 
 export type StackCategory = 'n8n' | 'ollama' | 'qdrant' | 'wordpress' | 'custom';
@@ -8,6 +23,12 @@ interface StackRecord {
   id: number;
   name: string;
   template: string;
+  data_dir?: string;
+  host_port?: number;
+  db_name?: string;
+  db_user?: string;
+  domain?: string;
+  mapped_domain?: string;
   status: string;
 }
 
@@ -62,28 +83,28 @@ const CATEGORY_META: Record<
   },
   wordpress: {
     title: 'WordPress + MariaDB + Redis Cache',
-    desc: 'WordPress 6 (PHP 8.3) with MariaDB 11.4 and tuned allkeys-lru Redis object cache.',
+    desc: 'Deploy one or more isolated WordPress 6 (PHP 8.3) + MariaDB 11.4 + Redis stacks, each on its own localhost port.',
     templates: ['wordpress'],
-    cards: [
-      {
-        id: 'wordpress',
-        name: 'WordPress + MariaDB + Redis Cache',
-        desc: 'Isolated WordPress stack bound to 127.0.0.1:8081.',
-        icon: <Globe className="w-5 h-5 text-sky-400" />,
-      },
-    ],
+    cards: [],
   },
   custom: {
     title: 'Custom Docker Apps',
-    desc: 'Deploy any Docker Hub/GHCR image or paste a custom docker-compose.yml.',
+    desc: 'Deploy any Docker Hub/GHCR image or paste a custom docker-compose.yml with persistent storage under /var/lib/vxpanel/stacks/.',
     templates: ['custom'],
     cards: [],
   },
 };
 
-export function StackDetailView({ category }: { category: StackCategory }) {
+export function StackDetailView({
+  category,
+  onNavigate,
+}: {
+  category: StackCategory;
+  onNavigate?: (tab: string, query?: string) => void;
+}) {
   const meta = CATEGORY_META[category];
   const [deploying, setDeploying] = useState<string | null>(null);
+  const [progressText, setProgressText] = useState('');
   const [feedback, setFeedback] = useState<string | null>(null);
   const [deployed, setDeployed] = useState<StackRecord[]>([]);
 
@@ -92,6 +113,14 @@ export function StackDetailView({ category }: { category: StackCategory }) {
   const [logText, setLogText] = useState('');
   const [logLoading, setLogLoading] = useState(false);
 
+  // WordPress Multi-Stack state
+  const [wpName, setWpName] = useState('wordpress');
+  const [wpPort, setWpPort] = useState(8081);
+  const [wpDbName, setWpDbName] = useState('');
+  const [wpDbUser, setWpDbUser] = useState('');
+  const [wpDbPass, setWpDbPass] = useState('');
+  const [wpDomain, setWpDomain] = useState('');
+
   // Custom Docker state
   const [customMode, setCustomMode] = useState<'image' | 'compose'>('image');
   const [customName, setCustomName] = useState('');
@@ -99,7 +128,7 @@ export function StackDetailView({ category }: { category: StackCategory }) {
   const [hostPort, setHostPort] = useState(3001);
   const [containerPort, setContainerPort] = useState(3000);
   const [customCompose, setCustomCompose] = useState(
-    `services:\n  app:\n    image: nginx:alpine\n    restart: unless-stopped\n    ports:\n      - "127.0.0.1:3001:80"\n    networks:\n      - videxpulse_net\n\nnetworks:\n  videxpulse_net:\n    external: true\n`
+    `services:\n  app:\n    image: nginx:alpine\n    restart: unless-stopped\n    ports:\n      - "127.0.0.1:3001:80"\n    volumes:\n      - ./app_data:/usr/share/nginx/html\n    networks:\n      - videxpulse_net\n\nnetworks:\n  videxpulse_net:\n    external: true\n`
   );
 
   const loadStacks = async () => {
@@ -108,7 +137,14 @@ export function StackDetailView({ category }: { category: StackCategory }) {
       if (res.ok) {
         const data = await res.json();
         const all: StackRecord[] = data.stacks || [];
-        setDeployed(all.filter((s) => meta.templates.includes(s.template)));
+        const filtered = all.filter((s) => meta.templates.includes(s.template));
+        setDeployed(filtered);
+        if (category === 'wordpress' && filtered.length > 0) {
+          const usedPorts = filtered.map((s) => s.host_port || 8081);
+          const nextPort = Math.max(8080, ...usedPorts) + 1;
+          setWpPort(nextPort);
+          setWpName(`wp-site${filtered.length + 1}`);
+        }
       }
     } catch {
       // ignore
@@ -118,10 +154,12 @@ export function StackDetailView({ category }: { category: StackCategory }) {
   useEffect(() => {
     setFeedback(null);
     loadStacks();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [category]);
 
   const deployStack = async (templateId: string) => {
     setDeploying(templateId);
+    setProgressText(`Pulling images and starting '${templateId}' containers...`);
     setFeedback(null);
     try {
       const res = await apiFetch('/api/v1/stacks/deploy', {
@@ -139,6 +177,46 @@ export function StackDetailView({ category }: { category: StackCategory }) {
       if (res.ok) await loadStacks();
     } finally {
       setDeploying(null);
+      setProgressText('');
+    }
+  };
+
+  const deployWordPress = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanName = wpName.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '-');
+    if (!cleanName) return;
+    setDeploying('wordpress');
+    setProgressText(`Provisioning WordPress stack '${cleanName}' (MariaDB 11.4 + Redis 7 + WordPress PHP 8.3) on 127.0.0.1:${wpPort}...`);
+    setFeedback(null);
+    try {
+      const res = await apiFetch('/api/v1/stacks/deploy', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: cleanName,
+          template: 'wordpress',
+          host_port: Number(wpPort),
+          db_name: wpDbName.trim(),
+          db_user: wpDbUser.trim(),
+          db_password: wpDbPass,
+          domain: wpDomain.trim(),
+        }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        setFeedback(
+          `WordPress stack '${cleanName}' deployed on 127.0.0.1:${wpPort}. Map your domain in Websites & Proxy to 127.0.0.1:${wpPort}.`
+        );
+        setWpDbName('');
+        setWpDbUser('');
+        setWpDbPass('');
+        setWpDomain('');
+        await loadStacks();
+      } else {
+        setFeedback(`Deploy failed: ${data.error}`);
+      }
+    } finally {
+      setDeploying(null);
+      setProgressText('');
     }
   };
 
@@ -146,6 +224,7 @@ export function StackDetailView({ category }: { category: StackCategory }) {
     e.preventDefault();
     if (!customName.trim()) return;
     setDeploying('custom');
+    setProgressText(`Deploying custom Docker stack '${customName.trim()}'...`);
     setFeedback(null);
     try {
       const res = await apiFetch('/api/v1/stacks/deploy', {
@@ -161,7 +240,7 @@ export function StackDetailView({ category }: { category: StackCategory }) {
       });
       const data = await res.json();
       if (res.ok) {
-        setFeedback(`Custom app '${customName}' deployed.`);
+        setFeedback(`Custom app '${customName}' deployed to /var/lib/vxpanel/stacks/${customName.trim()}/.`);
         setCustomName('');
         await loadStacks();
       } else {
@@ -169,15 +248,16 @@ export function StackDetailView({ category }: { category: StackCategory }) {
       }
     } finally {
       setDeploying(null);
+      setProgressText('');
     }
   };
 
   const controlStack = async (name: string, action: string) => {
+    setFeedback(null);
     const res = await apiFetch(`/api/v1/stacks/${encodeURIComponent(name)}/${action}`, { method: 'POST' });
-    if (res.ok) {
-      setFeedback(`Stack '${name}' ${action} executed.`);
-      await loadStacks();
-    }
+    const data = await res.json();
+    setFeedback(res.ok ? `Stack '${name}' ${action} succeeded.` : `Action failed: ${data.error}`);
+    await loadStacks();
   };
 
   const openLogs = async (name: string) => {
@@ -197,124 +277,254 @@ export function StackDetailView({ category }: { category: StackCategory }) {
     <div className="space-y-6">
       <div>
         <h2 className="text-xl font-semibold text-white">{meta.title}</h2>
-        <p className="text-sm text-slate-400">{meta.desc}</p>
+        <p className="text-xs text-slate-400">{meta.desc}</p>
       </div>
+
+      {/* Progress Bar */}
+      {deploying && (
+        <div className="bg-indigo-950/40 border border-indigo-500/40 rounded-xl p-4 space-y-2.5">
+          <div className="flex items-center justify-between text-xs text-indigo-200 font-medium">
+            <span className="flex items-center gap-2">
+              <RotateCw className="w-4 h-4 animate-spin text-indigo-400" />
+              <span>{progressText || `Deploying ${deploying}...`}</span>
+            </span>
+            <span className="text-indigo-400 text-[11px]">Running docker compose up...</span>
+          </div>
+          <div className="w-full h-2 rounded-full bg-slate-900 overflow-hidden">
+            <div className="h-full bg-indigo-500 rounded-full animate-pulse w-2/3" />
+          </div>
+        </div>
+      )}
 
       {meta.cards.length > 0 && (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {meta.cards.map((c) => (
-            <div key={c.id} className="bg-slate-900 border border-slate-800 rounded-xl p-5 flex flex-col justify-between space-y-4">
+          {meta.cards.map((t) => (
+            <div key={t.id} className="bg-slate-900 border border-slate-800 rounded-xl p-5 flex flex-col justify-between space-y-4">
               <div className="space-y-2">
-                <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-800 w-fit">{c.icon}</div>
-                <h3 className="font-semibold text-white text-base">{c.name}</h3>
-                <p className="text-xs text-slate-400 leading-relaxed">{c.desc}</p>
+                <div className="flex items-center gap-2.5">
+                  {t.icon}
+                  <h3 className="font-semibold text-white text-sm">{t.name}</h3>
+                </div>
+                <p className="text-xs text-slate-400 leading-relaxed">{t.desc}</p>
               </div>
               <button
-                onClick={() => deployStack(c.id)}
-                disabled={deploying === c.id}
-                className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-medium text-white disabled:opacity-50"
+                onClick={() => deployStack(t.id)}
+                disabled={deploying !== null}
+                className="flex items-center justify-center gap-2 w-full py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-xs font-medium text-white transition"
               >
                 <Play className="w-3.5 h-3.5" />
-                <span>{deploying === c.id ? 'Provisioning...' : 'Deploy Stack'}</span>
+                <span>{deploying === t.id ? 'Deploying...' : 'Deploy Stack'}</span>
               </button>
             </div>
           ))}
         </div>
       )}
 
-      {category === 'custom' && (
-        <form onSubmit={deployCustom} className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
+      {/* Multi-Stack WordPress + Redis Form */}
+      {category === 'wordpress' && (
+        <form onSubmit={deployWordPress} className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
-              <Box className="w-5 h-5 text-indigo-400" />
-              <span className="font-semibold text-white text-sm">New Custom Container / Compose</span>
+              <Globe className="w-5 h-5 text-sky-400" />
+              <span className="font-semibold text-white text-sm">Deploy WordPress + MariaDB + Redis Stack</span>
             </div>
-            <div className="flex items-center gap-1 bg-slate-950 border border-slate-800 p-1 rounded-lg text-xs">
-              <button
-                type="button"
-                onClick={() => setCustomMode('image')}
-                className={`px-3 py-1 rounded-md ${customMode === 'image' ? 'bg-indigo-600 text-white' : 'text-slate-400'}`}
-              >
-                Docker Image
-              </button>
-              <button
-                type="button"
-                onClick={() => setCustomMode('compose')}
-                className={`px-3 py-1 rounded-md ${customMode === 'compose' ? 'bg-indigo-600 text-white' : 'text-slate-400'}`}
-              >
-                docker-compose.yml
-              </button>
-            </div>
+            <span className="text-[11px] text-slate-400">
+              Each stack uses its own Stack Name, Host Port, MariaDB database, and <code className="text-indigo-300">wp_content</code> folder.
+            </span>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-4 gap-3 text-xs">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
             <div>
-              <label className="block text-slate-400 mb-1">App Name</label>
+              <label className="block text-slate-400 mb-1">Stack Name (unique)</label>
               <input
                 type="text"
                 required
-                placeholder="uptime-kuma"
-                value={customName}
-                onChange={(e) => setCustomName(e.target.value)}
+                placeholder="wp-blog1"
+                value={wpName}
+                onChange={(e) => setWpName(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-white font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-slate-400 mb-1">Host Port (127.0.0.1)</label>
+              <input
+                type="number"
+                required
+                min={1024}
+                max={65535}
+                value={wpPort}
+                onChange={(e) => setWpPort(Number(e.target.value))}
+                className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-white font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-slate-400 mb-1">Site Domain (optional)</label>
+              <input
+                type="text"
+                placeholder="blog.example.com"
+                value={wpDomain}
+                onChange={(e) => setWpDomain(e.target.value)}
                 className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-white"
               />
             </div>
-            {customMode === 'image' && (
-              <>
-                <div>
-                  <label className="block text-slate-400 mb-1">Docker Image</label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="louislam/uptime-kuma:1"
-                    value={customImage}
-                    onChange={(e) => setCustomImage(e.target.value)}
-                    className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-white"
-                  />
-                </div>
-                <div>
-                  <label className="block text-slate-400 mb-1">Host Port (127.0.0.1)</label>
-                  <input
-                    type="number"
-                    required
-                    value={hostPort}
-                    onChange={(e) => setHostPort(Number(e.target.value))}
-                    className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-white"
-                  />
-                </div>
-                <div>
-                  <label className="block text-slate-400 mb-1">Container Port</label>
-                  <input
-                    type="number"
-                    required
-                    value={containerPort}
-                    onChange={(e) => setContainerPort(Number(e.target.value))}
-                    className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-white"
-                  />
-                </div>
-              </>
-            )}
+            <div>
+              <label className="block text-slate-400 mb-1">Database Name (optional)</label>
+              <input
+                type="text"
+                placeholder={`wp_${wpName || 'wordpress'}`}
+                value={wpDbName}
+                onChange={(e) => setWpDbName(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-white font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-slate-400 mb-1">Database User (optional)</label>
+              <input
+                type="text"
+                placeholder={`wp_${wpName || 'wordpress'}`}
+                value={wpDbUser}
+                onChange={(e) => setWpDbUser(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-white font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-slate-400 mb-1">Database Password (optional)</label>
+              <input
+                type="password"
+                placeholder="Auto-generated if blank"
+                value={wpDbPass}
+                onChange={(e) => setWpDbPass(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-white"
+              />
+            </div>
           </div>
-
-          {customMode === 'compose' && (
-            <textarea
-              rows={8}
-              value={customCompose}
-              onChange={(e) => setCustomCompose(e.target.value)}
-              spellCheck={false}
-              className="w-full p-3 rounded-lg bg-slate-950 border border-slate-800 font-mono text-xs text-slate-100"
-            />
-          )}
 
           <button
             type="submit"
-            disabled={deploying === 'custom'}
-            className="flex items-center gap-2 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-medium text-white disabled:opacity-50"
+            disabled={deploying !== null}
+            className="flex items-center gap-2 px-5 py-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-medium text-white disabled:opacity-50"
           >
             <Play className="w-3.5 h-3.5" />
-            <span>{deploying === 'custom' ? 'Deploying...' : 'Deploy Custom App'}</span>
+            <span>{deploying === 'wordpress' ? 'Deploying WordPress Stack...' : 'Deploy WordPress + Redis Stack'}</span>
           </button>
         </form>
+      )}
+
+      {/* Custom Docker Apps */}
+      {category === 'custom' && (
+        <>
+          <div className="bg-slate-900/70 border border-slate-800 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="space-y-1">
+              <div className="font-semibold text-white">Where Docker App Files &amp; Assets Are Stored</div>
+              <p className="text-slate-400">
+                Every Docker stack is stored under <code className="text-indigo-300">/var/lib/vxpanel/stacks/&lt;stack-name&gt;/</code> with its <code className="text-slate-200">docker-compose.yml</code> and mounted folders (e.g. <code className="text-slate-200">./app_data</code>, <code className="text-slate-200">./wp_content</code>, <code className="text-slate-200">./db_data</code>).
+              </p>
+            </div>
+            {onNavigate && (
+              <button
+                type="button"
+                onClick={() => onNavigate('files', '?path=/var/lib/vxpanel/stacks')}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-white font-medium"
+              >
+                <FolderOpen className="w-3.5 h-3.5 text-indigo-400" />
+                <span>Browse Stack Files</span>
+              </button>
+            )}
+          </div>
+
+          <form onSubmit={deployCustom} className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Box className="w-5 h-5 text-indigo-400" />
+                <span className="font-semibold text-white text-sm">New Custom Container / Compose</span>
+              </div>
+              <div className="flex items-center gap-1 bg-slate-950 border border-slate-800 p-1 rounded-lg text-xs">
+                <button
+                  type="button"
+                  onClick={() => setCustomMode('image')}
+                  className={`px-3 py-1 rounded-md ${customMode === 'image' ? 'bg-indigo-600 text-white' : 'text-slate-400'}`}
+                >
+                  Docker Image
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCustomMode('compose')}
+                  className={`px-3 py-1 rounded-md ${customMode === 'compose' ? 'bg-indigo-600 text-white' : 'text-slate-400'}`}
+                >
+                  docker-compose.yml
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-4 gap-3 text-xs">
+              <div>
+                <label className="block text-slate-400 mb-1">App Name</label>
+                <input
+                  type="text"
+                  required
+                  placeholder="uptime-kuma"
+                  value={customName}
+                  onChange={(e) => setCustomName(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-white"
+                />
+              </div>
+              {customMode === 'image' && (
+                <>
+                  <div>
+                    <label className="block text-slate-400 mb-1">Docker Image</label>
+                    <input
+                      type="text"
+                      required
+                      placeholder="louislam/uptime-kuma:1"
+                      value={customImage}
+                      onChange={(e) => setCustomImage(e.target.value)}
+                      className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-400 mb-1">Host Port (127.0.0.1)</label>
+                    <input
+                      type="number"
+                      required
+                      value={hostPort}
+                      onChange={(e) => setHostPort(Number(e.target.value))}
+                      className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-400 mb-1">Container Port</label>
+                    <input
+                      type="number"
+                      required
+                      value={containerPort}
+                      onChange={(e) => setContainerPort(Number(e.target.value))}
+                      className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-white"
+                    />
+                  </div>
+                </>
+              )}
+            </div>
+
+            {customMode === 'compose' && (
+              <textarea
+                rows={8}
+                value={customCompose}
+                onChange={(e) => setCustomCompose(e.target.value)}
+                spellCheck={false}
+                className="w-full p-3 rounded-lg bg-slate-950 border border-slate-800 font-mono text-xs text-slate-100"
+              />
+            )}
+
+            <button
+              type="submit"
+              disabled={deploying === 'custom'}
+              className="flex items-center gap-2 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-medium text-white disabled:opacity-50"
+            >
+              <Play className="w-3.5 h-3.5" />
+              <span>{deploying === 'custom' ? 'Deploying...' : 'Deploy Custom App'}</span>
+            </button>
+          </form>
+        </>
       )}
 
       {feedback && (
@@ -323,6 +533,7 @@ export function StackDetailView({ category }: { category: StackCategory }) {
         </div>
       )}
 
+      {/* Plesk-style Deployed Stacks Cards */}
       <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden">
         <div className="px-4 py-3 border-b border-slate-800 text-xs font-semibold text-slate-300">
           Deployed {meta.title} Instances
@@ -331,51 +542,130 @@ export function StackDetailView({ category }: { category: StackCategory }) {
           {deployed.length === 0 ? (
             <div className="p-6 text-center text-xs text-slate-500">No instances deployed in this category yet.</div>
           ) : (
-            deployed.map((st) => (
-              <div key={st.id} className="px-4 py-3 flex items-center justify-between text-xs">
-                <div className="flex items-center gap-3">
-                  <span className="font-mono text-white font-medium">{st.name}</span>
-                  <span className="px-2 py-0.5 rounded-full bg-slate-800 text-slate-400">{st.template}</span>
-                  <span
-                    className={`px-2 py-0.5 rounded-full ${
-                      st.status === 'running' ? 'bg-emerald-500/10 text-emerald-400' : 'bg-slate-800 text-slate-300'
-                    }`}
-                  >
-                    {st.status}
-                  </span>
+            deployed.map((st) => {
+              const stackDir = st.data_dir || `/var/lib/vxpanel/stacks/${st.name}`;
+              return (
+                <div key={st.id} className="p-4 space-y-3 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <span className="font-mono text-sm text-white font-semibold">{st.name}</span>
+                      <span className="px-2 py-0.5 rounded-full bg-slate-800 text-slate-400">{st.template}</span>
+                      <span
+                        className={`px-2 py-0.5 rounded-full ${
+                          st.status === 'running' ? 'bg-emerald-500/10 text-emerald-400' : 'bg-slate-800 text-slate-300'
+                        }`}
+                      >
+                        {st.status}
+                      </span>
+                      {st.host_port ? (
+                        <code className="px-2 py-0.5 rounded bg-slate-950 border border-slate-800 text-indigo-300">
+                          127.0.0.1:{st.host_port}
+                        </code>
+                      ) : null}
+                      {st.mapped_domain ? (
+                        <a
+                          href={`https://${st.mapped_domain}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 hover:underline"
+                        >
+                          <Globe className="w-3 h-3" />
+                          <span>{st.mapped_domain}</span>
+                        </a>
+                      ) : (
+                        <span className="text-slate-500">Domain not mapped</span>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        onClick={() => controlStack(st.name, 'start')}
+                        className="flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-emerald-600/30 text-slate-200"
+                      >
+                        <Play className="w-3 h-3" />
+                        <span>Start</span>
+                      </button>
+                      <button
+                        onClick={() => controlStack(st.name, 'restart')}
+                        className="flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200"
+                      >
+                        <RotateCw className="w-3 h-3" />
+                        <span>Restart</span>
+                      </button>
+                      <button
+                        onClick={() => controlStack(st.name, 'stop')}
+                        className="flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-rose-600/30 text-slate-200"
+                      >
+                        <Square className="w-3 h-3" />
+                        <span>Stop</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Plesk-style Quick Action Bar */}
+                  <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-800/60">
+                    {onNavigate && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => onNavigate('files', `?path=${encodeURIComponent(stackDir)}`)}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 hover:border-indigo-500/40 text-slate-200"
+                        >
+                          <FolderOpen className="w-3.5 h-3.5 text-amber-400" />
+                          <span>Files</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onNavigate('databases')}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 hover:border-indigo-500/40 text-slate-200"
+                        >
+                          <Database className="w-3.5 h-3.5 text-indigo-400" />
+                          <span>Database{st.db_name ? ` (${st.db_name})` : ''}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onNavigate(
+                              'ftp',
+                              `?stack=${encodeURIComponent(st.name)}&home=${encodeURIComponent(stackDir)}`
+                            )
+                          }
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 hover:border-indigo-500/40 text-slate-200"
+                        >
+                          <UserPlus className="w-3.5 h-3.5 text-emerald-400" />
+                          <span>FTP Users</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onNavigate('sites')}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 hover:border-indigo-500/40 text-slate-200"
+                        >
+                          <Link2 className="w-3.5 h-3.5 text-sky-400" />
+                          <span>{st.mapped_domain ? 'Proxy Settings' : 'Map Domain'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onNavigate('ssl')}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 hover:border-indigo-500/40 text-slate-200"
+                        >
+                          <Lock className="w-3.5 h-3.5 text-emerald-400" />
+                          <span>SSL Upload</span>
+                        </button>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => openLogs(st.name)}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 hover:border-indigo-500/40 text-slate-200"
+                    >
+                      <FileText className="w-3.5 h-3.5 text-slate-300" />
+                      <span>Logs</span>
+                    </button>
+                    <span className="ml-auto text-[11px] font-mono text-slate-500">{stackDir}</span>
+                  </div>
                 </div>
-                <div className="flex items-center gap-2">
-                  <button
-                    onClick={() => openLogs(st.name)}
-                    className="flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200"
-                  >
-                    <FileText className="w-3 h-3" />
-                    <span>Logs</span>
-                  </button>
-                  <button
-                    onClick={() => controlStack(st.name, 'start')}
-                    className="flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-emerald-600/30 text-slate-200"
-                  >
-                    <Play className="w-3 h-3" />
-                    <span>Start</span>
-                  </button>
-                  <button
-                    onClick={() => controlStack(st.name, 'restart')}
-                    className="flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200"
-                  >
-                    <RotateCw className="w-3 h-3" />
-                    <span>Restart</span>
-                  </button>
-                  <button
-                    onClick={() => controlStack(st.name, 'stop')}
-                    className="flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-rose-600/30 text-slate-200"
-                  >
-                    <Square className="w-3 h-3" />
-                    <span>Stop</span>
-                  </button>
-                </div>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
       </div>

@@ -33,6 +33,9 @@ type DeployRequest struct {
 	ContainerPort int               `json:"container_port"` // For custom image
 	Image         string            `json:"image"`          // For custom image
 	CustomCompose string            `json:"custom_compose"` // Raw docker-compose.yml
+	DBName        string            `json:"db_name"`        // Optional custom DB name
+	DBUser        string            `json:"db_user"`        // Optional custom DB user
+	DBPassword    string            `json:"db_password"`    // Optional custom DB password
 	WorkerCount   int               `json:"worker_count"`   // For n8n-queue
 	WorkerConc    int               `json:"worker_conc"`    // N8N_WORKER_CONCURRENCY
 	OllamaThreads int               `json:"ollama_threads"` // OLLAMA_NUM_THREADS
@@ -40,12 +43,18 @@ type DeployRequest struct {
 }
 
 type StackRecord struct {
-	ID          int    `json:"id"`
-	Name        string `json:"name"`
-	Template    string `json:"template"`
-	ComposePath string `json:"compose_path"`
-	Status      string `json:"status"`
-	CreatedAt   string `json:"created_at"`
+	ID           int    `json:"id"`
+	Name         string `json:"name"`
+	Template     string `json:"template"`
+	ComposePath  string `json:"compose_path"`
+	DataDir      string `json:"data_dir"`
+	HostPort     int    `json:"host_port"`
+	DBName       string `json:"db_name"`
+	DBUser       string `json:"db_user"`
+	Domain       string `json:"domain"`
+	MappedDomain string `json:"mapped_domain"`
+	Status       string `json:"status"`
+	CreatedAt    string `json:"created_at"`
 }
 
 type Provisioner struct {
@@ -75,7 +84,21 @@ func (p *Provisioner) Deploy(req DeployRequest) (string, error) {
 		req.ContainerPort = 3000
 	}
 
-	stackDir := filepath.Join(p.BaseDir, sanitizeName(req.Name))
+	cleanName := sanitizeName(req.Name)
+	dbName := strings.TrimSpace(req.DBName)
+	if dbName == "" {
+		dbName = "wp_" + cleanName
+	}
+	dbUser := strings.TrimSpace(req.DBUser)
+	if dbUser == "" {
+		dbUser = "wp_" + cleanName
+	}
+	dbPassword := strings.TrimSpace(req.DBPassword)
+	if dbPassword == "" {
+		dbPassword = randomHex(16)
+	}
+
+	stackDir := filepath.Join(p.BaseDir, cleanName)
 	if err := os.MkdirAll(stackDir, 0700); err != nil {
 		return "", fmt.Errorf("create stack dir: %w", err)
 	}
@@ -114,11 +137,13 @@ func (p *Provisioner) Deploy(req DeployRequest) (string, error) {
 		}
 
 		data := map[string]any{
-			"Name":          sanitizeName(req.Name),
+			"Name":          cleanName,
 			"Domain":        req.Domain,
 			"HostPort":      req.HostPort,
 			"EncryptionKey": randomHex(24),
-			"DBPassword":    randomHex(16),
+			"DBName":        dbName,
+			"DBUser":        dbUser,
+			"DBPassword":    dbPassword,
 			"WorkerCount":   req.WorkerCount,
 			"WorkerConc":    req.WorkerConc,
 			"OllamaThreads": req.OllamaThreads,
@@ -148,10 +173,16 @@ func (p *Provisioner) Deploy(req DeployRequest) (string, error) {
 	}
 
 	_, err := p.DB.Exec(`
-		INSERT INTO stacks (name, template, compose_path, status)
-		VALUES (?, ?, ?, 'running')
-		ON CONFLICT(name) DO UPDATE SET status = 'running', compose_path = excluded.compose_path
-	`, req.Name, string(req.Template), composePath)
+		INSERT INTO stacks (name, template, compose_path, host_port, db_name, db_user, domain, status)
+		VALUES (?, ?, ?, ?, ?, ?, ?, 'running')
+		ON CONFLICT(name) DO UPDATE SET
+			status = 'running',
+			compose_path = excluded.compose_path,
+			host_port = CASE WHEN excluded.host_port > 0 THEN excluded.host_port ELSE stacks.host_port END,
+			db_name = CASE WHEN excluded.db_name != '' THEN excluded.db_name ELSE stacks.db_name END,
+			db_user = CASE WHEN excluded.db_user != '' THEN excluded.db_user ELSE stacks.db_user END,
+			domain = CASE WHEN excluded.domain != '' THEN excluded.domain ELSE stacks.domain END
+	`, cleanName, string(req.Template), composePath, req.HostPort, dbName, dbUser, strings.TrimSpace(req.Domain))
 
 	return composePath, err
 }
@@ -204,16 +235,44 @@ func (p *Provisioner) StackLogs(name string, tail int) (string, error) {
 }
 
 func (p *Provisioner) ListStacks() ([]StackRecord, error) {
-	rows, err := p.DB.Query(`SELECT id, name, template, compose_path, status, created_at FROM stacks ORDER BY created_at DESC`)
+	rows, err := p.DB.Query(`SELECT id, name, template, compose_path, host_port, db_name, db_user, domain, status, created_at FROM stacks ORDER BY created_at DESC`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
+	// Map upstream port -> domain from sites table
+	siteByTarget := map[string]string{}
+	if sRows, sErr := p.DB.Query(`SELECT domain, upstream_target FROM sites`); sErr == nil {
+		for sRows.Next() {
+			var dom, target string
+			if sRows.Scan(&dom, &target) == nil {
+				siteByTarget[strings.TrimSpace(target)] = dom
+			}
+		}
+		sRows.Close()
+	}
+
 	var stacks []StackRecord
 	for rows.Next() {
 		var s StackRecord
-		if err := rows.Scan(&s.ID, &s.Name, &s.Template, &s.ComposePath, &s.Status, &s.CreatedAt); err == nil {
+		if err := rows.Scan(&s.ID, &s.Name, &s.Template, &s.ComposePath, &s.HostPort, &s.DBName, &s.DBUser, &s.Domain, &s.Status, &s.CreatedAt); err == nil {
+			s.DataDir = filepath.Dir(s.ComposePath)
+			if s.HostPort > 0 {
+				for _, candidate := range []string{
+					fmt.Sprintf("127.0.0.1:%d", s.HostPort),
+					fmt.Sprintf("localhost:%d", s.HostPort),
+					fmt.Sprintf("https://127.0.0.1:%d", s.HostPort),
+				} {
+					if dom, ok := siteByTarget[candidate]; ok {
+						s.MappedDomain = dom
+						break
+					}
+				}
+			}
+			if s.MappedDomain == "" && s.Domain != "" {
+				s.MappedDomain = s.Domain
+			}
 			stacks = append(stacks, s)
 		}
 	}
@@ -415,8 +474,8 @@ services:
     command: --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci
     environment:
       MARIADB_ROOT_PASSWORD: {{ .DBPassword }}_root
-      MARIADB_DATABASE: wp_{{ .Name }}
-      MARIADB_USER: wp_{{ .Name }}
+      MARIADB_DATABASE: {{ .DBName }}
+      MARIADB_USER: {{ .DBUser }}
       MARIADB_PASSWORD: {{ .DBPassword }}
     volumes:
       - ./db_data:/var/lib/mysql
@@ -448,8 +507,8 @@ services:
       - "127.0.0.1:{{ .HostPort }}:80"
     environment:
       WORDPRESS_DB_HOST: db:3306
-      WORDPRESS_DB_NAME: wp_{{ .Name }}
-      WORDPRESS_DB_USER: wp_{{ .Name }}
+      WORDPRESS_DB_NAME: {{ .DBName }}
+      WORDPRESS_DB_USER: {{ .DBUser }}
       WORDPRESS_DB_PASSWORD: {{ .DBPassword }}
       WORDPRESS_CONFIG_EXTRA: |
         define('WP_REDIS_HOST', '{{ .Name }}-redis-1');

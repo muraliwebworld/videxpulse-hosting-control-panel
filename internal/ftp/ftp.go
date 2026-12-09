@@ -1,0 +1,217 @@
+package ftp
+
+import (
+	"database/sql"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+)
+
+var validUserRe = regexp.MustCompile(`^[a-z][a-z0-9_-]{2,24}$`)
+
+type FTPUser struct {
+	ID        int    `json:"id"`
+	Username  string `json:"username"`
+	HomeDir   string `json:"home_dir"`
+	StackName string `json:"stack_name"`
+	Status    string `json:"status"`
+	CreatedAt string `json:"created_at"`
+}
+
+type Manager struct {
+	DB       *sql.DB
+	OSFamily string
+}
+
+func NewManager(db *sql.DB, osFamily string) *Manager {
+	return &Manager{DB: db, OSFamily: osFamily}
+}
+
+func (m *Manager) ServiceStatus() string {
+	out, err := exec.Command("systemctl", "is-active", "vsftpd").CombinedOutput()
+	if err != nil {
+		if _, lookErr := exec.LookPath("vsftpd"); lookErr != nil {
+			return "not-installed"
+		}
+		return strings.TrimSpace(string(out))
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func (m *Manager) EnsureInstalled() error {
+	if _, err := exec.LookPath("vsftpd"); err != nil {
+		if m.OSFamily == "debian" {
+			if out, iErr := exec.Command("apt-get", "update", "-qq").CombinedOutput(); iErr != nil {
+				return fmt.Errorf("apt-get update failed: %s", string(out))
+			}
+			if out, iErr := exec.Command("apt-get", "install", "-y", "-qq", "vsftpd").CombinedOutput(); iErr != nil {
+				return fmt.Errorf("install vsftpd failed: %s", string(out))
+			}
+		} else {
+			if out, iErr := exec.Command("dnf", "install", "-y", "-q", "vsftpd").CombinedOutput(); iErr != nil {
+				return fmt.Errorf("install vsftpd failed: %s", string(out))
+			}
+		}
+	}
+
+	confPath := "/etc/vsftpd.conf"
+	if m.OSFamily != "debian" {
+		confPath = "/etc/vsftpd/vsftpd.conf"
+	}
+	cfg := `listen=YES
+listen_ipv6=NO
+anonymous_enable=NO
+local_enable=YES
+write_enable=YES
+local_umask=022
+dirmessage_enable=YES
+use_localtime=YES
+xferlog_enable=YES
+connect_from_port_20=YES
+chroot_local_user=YES
+allow_writeable_chroot=YES
+pasv_enable=YES
+pasv_min_port=40000
+pasv_max_port=40100
+pam_service_name=vsftpd
+`
+	if err := os.WriteFile(confPath, []byte(cfg), 0644); err != nil {
+		return fmt.Errorf("write vsftpd config: %w", err)
+	}
+	// Ensure /sbin/nologin or /usr/sbin/nologin is in /etc/shells for chrooted FTP users
+	shellsBytes, _ := os.ReadFile("/etc/shells")
+	shells := string(shellsBytes)
+	for _, sh := range []string{"/sbin/nologin", "/usr/sbin/nologin"} {
+		if !strings.Contains(shells, sh) {
+			f, fErr := os.OpenFile("/etc/shells", os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0644)
+			if fErr == nil {
+				_, _ = f.WriteString(sh + "\n")
+				_ = f.Close()
+			}
+		}
+	}
+	_, _ = exec.Command("systemctl", "enable", "--now", "vsftpd").CombinedOutput()
+	_, _ = exec.Command("systemctl", "restart", "vsftpd").CombinedOutput()
+	return nil
+}
+
+func (m *Manager) ListUsers() ([]FTPUser, error) {
+	rows, err := m.DB.Query(`SELECT id, username, home_dir, stack_name, status, created_at FROM ftp_users ORDER BY id DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var users []FTPUser
+	for rows.Next() {
+		var u FTPUser
+		if err := rows.Scan(&u.ID, &u.Username, &u.HomeDir, &u.StackName, &u.Status, &u.CreatedAt); err == nil {
+			users = append(users, u)
+		}
+	}
+	return users, nil
+}
+
+func sanitizeHomeDir(homeDir string) (string, error) {
+	clean := filepath.Clean(strings.TrimSpace(homeDir))
+	allowedPrefixes := []string{"/var/www", "/var/lib/vxpanel/stacks"}
+	ok := false
+	for _, p := range allowedPrefixes {
+		if clean == p || strings.HasPrefix(clean, p+"/") {
+			ok = true
+			break
+		}
+	}
+	if !ok {
+		return "", fmt.Errorf("home_dir must be inside /var/www or /var/lib/vxpanel/stacks")
+	}
+	return clean, nil
+}
+
+func (m *Manager) CreateUser(username, password, homeDir, stackName string) (*FTPUser, error) {
+	cleanUser := strings.ToLower(strings.TrimSpace(username))
+	if !validUserRe.MatchString(cleanUser) {
+		return nil, fmt.Errorf("username must be 3-25 lowercase letters, digits, _ or -")
+	}
+	if len(password) < 8 {
+		return nil, fmt.Errorf("password must be at least 8 characters")
+	}
+	cleanHome, err := sanitizeHomeDir(homeDir)
+	if err != nil {
+		return nil, err
+	}
+	_ = os.MkdirAll(cleanHome, 0755)
+
+	if err := m.EnsureInstalled(); err != nil {
+		return nil, err
+	}
+
+	nologin := "/usr/sbin/nologin"
+	if _, err := os.Stat(nologin); err != nil {
+		nologin = "/sbin/nologin"
+	}
+
+	// Create OS user if not already present
+	if err := exec.Command("id", cleanUser).Run(); err != nil {
+		if out, uErr := exec.Command("useradd", "-d", cleanHome, "-s", nologin, cleanUser).CombinedOutput(); uErr != nil {
+			return nil, fmt.Errorf("useradd failed: %s", string(out))
+		}
+	} else {
+		_, _ = exec.Command("usermod", "-d", cleanHome, cleanUser).CombinedOutput()
+	}
+
+	if err := setOSPassword(cleanUser, password); err != nil {
+		return nil, err
+	}
+
+	_, err = m.DB.Exec(
+		`INSERT INTO ftp_users (username, home_dir, stack_name, status) VALUES (?, ?, ?, 'active')`,
+		cleanUser, cleanHome, strings.TrimSpace(stackName),
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	var created FTPUser
+	err = m.DB.QueryRow(
+		`SELECT id, username, home_dir, stack_name, status, created_at FROM ftp_users WHERE username = ?`,
+		cleanUser,
+	).Scan(&created.ID, &created.Username, &created.HomeDir, &created.StackName, &created.Status, &created.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &created, nil
+}
+
+func (m *Manager) UpdatePassword(id int, password string) error {
+	if len(password) < 8 {
+		return fmt.Errorf("password must be at least 8 characters")
+	}
+	var username string
+	if err := m.DB.QueryRow(`SELECT username FROM ftp_users WHERE id = ?`, id).Scan(&username); err != nil {
+		return fmt.Errorf("ftp user not found")
+	}
+	return setOSPassword(username, password)
+}
+
+func (m *Manager) DeleteUser(id int) error {
+	var username string
+	if err := m.DB.QueryRow(`SELECT username FROM ftp_users WHERE id = ?`, id).Scan(&username); err != nil {
+		return fmt.Errorf("ftp user not found")
+	}
+	_, _ = exec.Command("userdel", username).CombinedOutput()
+	_, err := m.DB.Exec(`DELETE FROM ftp_users WHERE id = ?`, id)
+	return err
+}
+
+func setOSPassword(username, password string) error {
+	cmd := exec.Command("chpasswd")
+	cmd.Stdin = strings.NewReader(fmt.Sprintf("%s:%s\n", username, password))
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("chpasswd failed: %s", string(out))
+	}
+	return nil
+}

@@ -19,6 +19,7 @@ import {
   Settings,
   Terminal,
   UserCircle,
+  UserPlus,
   Users,
 } from 'lucide-react';
 import { apiFetch } from './lib/api';
@@ -37,6 +38,7 @@ import { SettingsView, type SettingsSubPage } from './components/SettingsView';
 import { UsersView } from './components/UsersView';
 import { ProfileView } from './components/ProfileView';
 import { DatabasesView } from './components/DatabasesView';
+import { FTPView } from './components/FTPView';
 import { VisitorsView } from './components/VisitorsView';
 import { ScannerView } from './components/ScannerView';
 import { AICopilotDrawer } from './components/AICopilotDrawer';
@@ -58,6 +60,7 @@ type TabKey =
   | 'native-apps'
   | 'databases'
   | 'files'
+  | 'ftp'
   | 'ssl'
   | 'visitors'
   | 'scanner'
@@ -83,6 +86,7 @@ const TAB_TO_PATH: Record<TabKey, string> = {
   'native-apps': '/apps/native',
   databases: '/databases',
   files: '/files',
+  ftp: '/ftp',
   ssl: '/ssl',
   visitors: '/visitors',
   scanner: '/scanner',
@@ -116,10 +120,10 @@ export function App() {
   const [sysInfo, setSysInfo] = useState<SystemInfo | null>(null);
   const [copilotOpen, setCopilotOpen] = useState(false);
 
-  const navigate = (nextTab: TabKey) => {
+  const navigate = (nextTab: TabKey, query = '') => {
     setTab(nextTab);
-    const targetPath = TAB_TO_PATH[nextTab] || '/sites';
-    if (window.location.pathname !== targetPath) {
+    const targetPath = (TAB_TO_PATH[nextTab] || '/sites') + query;
+    if (window.location.pathname + window.location.search !== targetPath) {
       window.history.pushState({ tab: nextTab }, '', targetPath);
     }
     if (nextTab.startsWith('stack:')) setStacksExpanded(true);
@@ -273,6 +277,7 @@ export function App() {
           <NavBtn active={tab === 'native-apps'} onClick={() => navigate('native-apps')} icon={<Code2 className="w-4 h-4" />} label="Native Apps (No Docker)" />
           <NavBtn active={tab === 'databases'} onClick={() => navigate('databases')} icon={<Database className="w-4 h-4" />} label="Databases" />
           <NavBtn active={tab === 'files'} onClick={() => navigate('files')} icon={<FolderOpen className="w-4 h-4" />} label="File Manager" />
+          <NavBtn active={tab === 'ftp'} onClick={() => navigate('ftp')} icon={<UserPlus className="w-4 h-4" />} label="FTP Users" />
           <NavBtn active={tab === 'ssl'} onClick={() => navigate('ssl')} icon={<Lock className="w-4 h-4" />} label="SSL Monitor" />
           <NavBtn active={tab === 'visitors'} onClick={() => navigate('visitors')} icon={<Eye className="w-4 h-4" />} label="Visitors (10d)" />
           <NavBtn active={tab === 'scanner'} onClick={() => navigate('scanner')} icon={<ScanSearch className="w-4 h-4" />} label="Vuln Scanner" />
@@ -317,10 +322,16 @@ export function App() {
         <main className="flex-1 p-6 max-w-6xl min-w-0">
           {tab === 'sites' && <SitesView />}
           {tab === 'stacks' && <StacksView onSelectCategory={selectStackCategory} />}
-          {tab.startsWith('stack:') && <StackDetailView category={tab.replace('stack:', '') as StackCategory} />}
+          {tab.startsWith('stack:') && (
+            <StackDetailView
+              category={tab.replace('stack:', '') as StackCategory}
+              onNavigate={(t, q) => navigate(t as TabKey, q)}
+            />
+          )}
           {tab === 'native-apps' && <NativeAppsView />}
-          {tab === 'databases' && <DatabasesView />}
+          {tab === 'databases' && <DatabasesView onNavigate={(t) => navigate(t as TabKey)} />}
           {tab === 'files' && <FileManagerView />}
+          {tab === 'ftp' && <FTPView onOpenFiles={(p) => navigate('files', `?path=${encodeURIComponent(p)}`)} />}
           {tab === 'ssl' && <SSLStatusView />}
           {tab === 'visitors' && <VisitorsView />}
           {tab === 'scanner' && <ScannerView />}

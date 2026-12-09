@@ -186,13 +186,19 @@ install_proxies() {
     log_info "Installing Nginx alongside Caddy (--with-nginx specified)..."
     if [[ "${OS_FAMILY}" == "debian" ]]; then
       apt-get install -y -qq nginx
+      rm -f /etc/nginx/sites-enabled/default
     else
       dnf install -y -q nginx
+      if [[ -f /etc/nginx/nginx.conf ]]; then
+        sed -i 's/listen       80;/listen       127.0.0.1:8089;/g; s/listen       \[::\]:80;/listen       [::1]:8089;/g' /etc/nginx/nginx.conf || true
+      fi
     fi
-    # Leave Nginx stopped until user switches proxy mode or assigns non-conflicting port
-    systemctl disable --now nginx || true
     mkdir -p "${CONFIG_DIR}/nginx/sites-enabled"
-    log_ok "Nginx installed (standby mode to avoid port 80/443 conflict with Caddy)."
+    if [[ -f /etc/nginx/nginx.conf ]] && ! grep -q "${CONFIG_DIR}/nginx/sites-enabled" /etc/nginx/nginx.conf; then
+      sed -i "s|include /etc/nginx/conf.d/\*.conf;|include /etc/nginx/conf.d/*.conf;\n    include ${CONFIG_DIR}/nginx/sites-enabled/*.conf;|" /etc/nginx/nginx.conf || true
+    fi
+    systemctl enable --now nginx || true
+    log_ok "Nginx installed and active (default port shifted to 127.0.0.1:8089 to avoid Caddy :80 conflict)."
   fi
 }
 

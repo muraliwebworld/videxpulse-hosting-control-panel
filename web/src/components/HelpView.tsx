@@ -13,7 +13,78 @@ import {
   Workflow,
 } from 'lucide-react';
 
-type SectionKey = 'projects' | 'features' | 'workflows' | 'cli';
+type SectionKey = 'menus' | 'projects' | 'features' | 'workflows' | 'cli';
+
+const MENU_GUIDES: { menu: string; path: string; summary: string; steps: string[] }[] = [
+  {
+    menu: '1. Websites & Proxy',
+    path: '/sites',
+    summary: 'Map public domains to internal Docker/native ports with automatic Caddy HTTPS (Let’s Encrypt) or Nginx.',
+    steps: [
+      'Point your domain A record to your server public IP.',
+      'Click Add Website / Reverse Proxy, enter the domain (e.g. blog.example.com) and upstream (e.g. 127.0.0.1:8081).',
+      'Choose Caddy (Auto-SSL) for instant HTTPS or Nginx, then toggle CrowdSec WAF protection if needed.',
+    ],
+  },
+  {
+    menu: '2. AI & App Stacks (WordPress + Redis & Custom Docker)',
+    path: '/stacks',
+    summary: 'Deploy multiple isolated WordPress + MariaDB + Redis stacks, n8n, Ollama, Qdrant, or custom Docker Compose apps.',
+    steps: [
+      'Open WordPress + Redis and enter a unique Stack Name (e.g. wp-blog1), Host Port (e.g. 8081, 8082), and optional DB Name/User/Password.',
+      'Each stack stores its files under /var/lib/vxpanel/stacks/<stack-name>/ (wp_content, db_data, docker-compose.yml).',
+      'Use the Plesk-style action bar on each deployed stack card to jump directly to Files, Database, FTP Users, Logs, Domain Mapping, or SSL Upload.',
+    ],
+  },
+  {
+    menu: '3. Native Apps (No Docker)',
+    path: '/apps/native',
+    summary: 'Run Node.js, PHP/Joomla 5, or static websites directly on the host using Nginx + PHP-FPM + systemd.',
+    steps: [
+      'Choose App Name, Runtime (Node.js, PHP/Joomla, or Static), Document Root (e.g. /var/www/myapp), and Port.',
+      'Upload your code via File Manager or FTP Users.',
+      'Map your domain in Websites & Proxy to the assigned port or document root.',
+    ],
+  },
+  {
+    menu: '4. Databases & phpMyAdmin',
+    path: '/databases',
+    summary: 'Inspect MariaDB databases across stacks, reset DB user passwords, view connection info, and launch phpMyAdmin.',
+    steps: [
+      'Click Deploy phpMyAdmin to start phpMyAdmin on 127.0.0.1:8088.',
+      'Map a domain (e.g. pma.yourdomain.com → 127.0.0.1:8088) in Websites & Proxy to unlock the Open phpMyAdmin button.',
+      'Use Edit Password or Connection Info on any database card to update credentials or view Docker host/port details.',
+    ],
+  },
+  {
+    menu: '5. File Manager & FTP Users',
+    path: '/files  |  /ftp',
+    summary: 'Edit files directly in the browser or create chrooted vsftpd FTP accounts for SFTP/FTP clients like FileZilla.',
+    steps: [
+      'Use File Manager to browse /var/www, /var/lib/vxpanel/stacks, and /etc/vxpanel, edit configs, or upload archives.',
+      'In FTP Users, create a chrooted FTP account scoped to a stack folder (remember to open 21/tcp and 40000-40100/tcp in Firewall/EC2 Security Group).',
+    ],
+  },
+  {
+    menu: '6. SSL Monitor, Visitors & Vulnerability Scanner',
+    path: '/ssl  |  /visitors  |  /scanner',
+    summary: 'Track TLS certificate expiry, upload custom certs, view 10-day access logs, and scan OS + Docker images with Trivy.',
+    steps: [
+      'In SSL Monitor, inspect Caddy Auto-SSL status or upload custom .crt/.key pairs per domain.',
+      'In Vuln Scanner, run Security & Update Scan (uses Trivy if installed) to audit OS packages and container CVEs.',
+    ],
+  },
+  {
+    menu: '7. Backups, Events & n8n, Settings & AI-Pilot',
+    path: '/backups  |  /events  |  /settings/status',
+    summary: 'Schedule AES-256-GCM S3 backups, wire n8n webhooks, manage Firewall/CrowdSec/SSH, and ask VidexPulse AI-Pilot.',
+    steps: [
+      'Configure S3 bucket & encryption key in Backups to run manual or scheduled encrypted backups.',
+      'Open Settings → Firewall Rules / Security Shield to manage ports, CrowdSec bans, and SSH hardening.',
+      'Click VidexPulse AI-Pilot in the top bar to diagnose logs, memory, and containers with OpenRouter or local Ollama.',
+    ],
+  },
+];
 
 interface Recipe {
   id: string;
@@ -217,9 +288,10 @@ export function HelpView() {
           </p>
         </div>
 
-        <div className="flex items-center gap-1.5 bg-slate-900 border border-slate-800 p-1 rounded-xl text-xs">
+        <div className="flex flex-wrap items-center gap-1.5 bg-slate-900 border border-slate-800 p-1 rounded-xl text-xs">
           {(
             [
+              ['menus', 'Menu-by-Menu Guide'],
               ['projects', 'Project Recipes'],
               ['features', 'All Features'],
               ['workflows', 'n8n Workflows'],
@@ -238,6 +310,27 @@ export function HelpView() {
           ))}
         </div>
       </div>
+
+      {section === 'menus' && (
+        <div className="space-y-4">
+          {MENU_GUIDES.map((g) => (
+            <div key={g.menu} className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-sm font-semibold text-white">{g.menu}</h3>
+                <code className="px-2 py-0.5 rounded bg-slate-950 border border-slate-800 text-[11px] text-indigo-300">
+                  {g.path}
+                </code>
+              </div>
+              <p className="text-xs text-slate-400">{g.summary}</p>
+              <ol className="list-decimal list-inside space-y-1 text-xs text-slate-300 leading-relaxed">
+                {g.steps.map((s, idx) => (
+                  <li key={idx}>{s}</li>
+                ))}
+              </ol>
+            </div>
+          ))}
+        </div>
+      )}
 
       {section === 'projects' && (
         <div className="space-y-4">
