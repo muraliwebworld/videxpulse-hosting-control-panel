@@ -2,6 +2,36 @@
 	"folders": [
 		{
 			"path": "."
+		},
+		{
+			"path": "../videxpulse-expense-tracker-android-app"
+		},
+		{
+			"path": "../push-notification-docs/videxpulse"
+		},
+		{
+			"path": "../push-notification-docs/videxpulse-push-notification-web-sdk"
+		},
+		{
+			"path": "../push-notification-docs/videxpulse-push-notification-android-sdk"
+		},
+		{
+			"path": "../push-notification-docs/videxpulse-push-notification-ios-sdk"
+		},
+		{
+			"path": "../push-notification-docs/videxpulse-demo-android-app-push-notification"
+		},
+		{
+			"path": "../push-notification-docs/videxpulse-demo-ios-app-push-notification"
+		},
+		{
+			"path": "../videxpulse.com-app"
+		},
+		{
+			"path": "../push-notification-docs/videxpulse-push-pwa"
+		},
+		{
+			"path": "../videxpulse-com-products"
 		}
 	],
 	"settings": {}

@@ -129,7 +129,7 @@ install_base_packages() {
   else
     dnf install -y -q epel-release
     dnf install -y -q curl wget git jq unzip tar ca-certificates gnupg2 \
-      sqlite acl chrony policycoreutils-python-utils dnf-automatic
+      sqlite acl chrony policycoreutils-python-utils dnf-automatic firewalld
     systemctl enable --now chronyd
     systemctl enable --now dnf-automatic.timer
   fi
@@ -271,6 +271,10 @@ EOF
     ufw --force enable >/dev/null
     log_ok "UFW configured (Allowed: SSH ${ssh_port}, 80, 443, VXPanel ${VXPANEL_PORT})."
   else
+    if ! command -v firewall-cmd &>/dev/null || ! systemctl list-unit-files firewalld.service &>/dev/null; then
+      log_info "Installing firewalld..."
+      dnf install -y -q firewalld
+    fi
     systemctl enable --now firewalld
     firewall-cmd --permanent --add-port="${ssh_port}/tcp" >/dev/null
     firewall-cmd --permanent --add-service=http >/dev/null
