@@ -22,12 +22,14 @@ func NewCaddyDriver(adminURL string) *CaddyDriver {
 	}
 }
 
-// ensureBaseServer guarantees the primary HTTP/HTTPS server block ('vxpanel_srv') exists in Caddy.
+// ensureBaseServer guarantees the primary HTTP/HTTPS server block ('vxpanel_srv') and its routes array exist in Caddy.
 func (c *CaddyDriver) ensureBaseServer() error {
-	resp, err := c.Client.Get(c.AdminURL + "/config/apps/http/servers/vxpanel_srv")
+	resp, err := c.Client.Get(c.AdminURL + "/config/apps/http/servers/vxpanel_srv/routes")
 	if err == nil {
-		defer resp.Body.Close()
-		if resp.StatusCode == http.StatusOK {
+		raw, readErr := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		trimmed := strings.TrimSpace(string(raw))
+		if resp.StatusCode == http.StatusOK && readErr == nil && strings.HasPrefix(trimmed, "[") {
 			return nil
 		}
 	}
