@@ -71,7 +71,8 @@ const MENU_GUIDES: { menu: string; path: string; summary: string; steps: string[
     summary: 'Track TLS certificate expiry, upload custom certs, view 10-day access logs, and scan OS + Docker images with Trivy.',
     steps: [
       'In SSL Monitor, inspect Caddy Auto-SSL status or upload custom .crt/.key pairs per domain.',
-      'In Vuln Scanner, run Security & Update Scan (uses Trivy if installed) to audit OS packages and container CVEs.',
+      'In Vuln Scanner, run Security & Update Scan (uses Trivy if installed) to audit OS packages and container CVEs. Note: the first Trivy scan downloads the CVE DB and may take up to 60s.',
+      'To patch container CVEs, run "docker compose pull && docker compose up -d" inside /var/lib/vxpanel/stacks/<stack>, or check fixable CVEs with "trivy image --ignore-unfixed --severity HIGH,CRITICAL <image>". Internal DB/Redis containers are isolated on videxpulse_net and not exposed publicly.',
     ],
   },
   {

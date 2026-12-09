@@ -1,8 +1,10 @@
 package security
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -24,6 +26,24 @@ type ScanReport struct {
 	Findings           []ScanFinding `json:"findings"`
 }
 
+func findTrivy() (string, bool) {
+	if p, err := exec.LookPath("trivy"); err == nil && p != "" {
+		return p, true
+	}
+	for _, candidate := range []string{"/usr/local/bin/trivy", "/usr/bin/trivy"} {
+		if st, err := os.Stat(candidate); err == nil && !st.IsDir() {
+			return candidate, true
+		}
+	}
+	return "", false
+}
+
+// IsTrivyInstalled reports whether the trivy binary is available on the host.
+func IsTrivyInstalled() bool {
+	_, ok := findTrivy()
+	return ok
+}
+
 // RunVulnerabilityScan inspects OS package updates, SSH/firewall posture, and Docker images (using trivy if installed).
 func RunVulnerabilityScan(db *sql.DB, osFamily string) ScanReport {
 	report := ScanReport{
@@ -31,8 +51,10 @@ func RunVulnerabilityScan(db *sql.DB, osFamily string) ScanReport {
 	}
 
 	// 1. OS Pending Updates
+	osCtx, osCancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer osCancel()
 	if osFamily == "rhel" {
-		out, _ := exec.Command("dnf", "check-update", "-q").CombinedOutput()
+		out, _ := exec.CommandContext(osCtx, "dnf", "check-update", "-q").CombinedOutput()
 		for _, line := range strings.Split(string(out), "\n") {
 			t := strings.TrimSpace(line)
 			if t != "" && !strings.HasPrefix(t, "Last metadata") {
@@ -40,7 +62,7 @@ func RunVulnerabilityScan(db *sql.DB, osFamily string) ScanReport {
 			}
 		}
 	} else {
-		out, _ := exec.Command("apt", "list", "--upgradable").CombinedOutput()
+		out, _ := exec.CommandContext(osCtx, "apt", "list", "--upgradable").CombinedOutput()
 		for _, line := range strings.Split(string(out), "\n") {
 			t := strings.TrimSpace(line)
 			if t != "" && !strings.HasPrefix(t, "Listing...") && strings.Contains(t, "/") {
@@ -100,12 +122,33 @@ func RunVulnerabilityScan(db *sql.DB, osFamily string) ScanReport {
 		}
 	}
 
-	if _, err := exec.LookPath("trivy"); err == nil {
+	if trivyBin, ok := findTrivy(); ok {
 		report.TrivyAvailable = true
 		for _, img := range report.DockerImages {
-			out, err := exec.Command("trivy", "image", "--severity", "HIGH,CRITICAL", "--quiet", "--format", "table", img).CombinedOutput()
+			tCtx, tCancel := context.WithTimeout(context.Background(), 90*time.Second)
+			out, err := exec.CommandContext(tCtx, trivyBin, "image", "--severity", "HIGH,CRITICAL", "--quiet", "--format", "table", img).CombinedOutput()
+			tCancel()
 			text := strings.TrimSpace(string(out))
-			if err == nil && text != "" && strings.Contains(text, "Total:") {
+			if tCtx.Err() == context.DeadlineExceeded {
+				report.Findings = append(report.Findings, ScanFinding{
+					Category: "docker",
+					Severity: "warning",
+					Title:    fmt.Sprintf("Trivy scan timed out for %s", img),
+					Details:  "Trivy took longer than 90s (usually while downloading the initial vulnerability DB). Try running the scan again.",
+					FixHint:  "trivy image --download-db-only",
+				})
+				continue
+			}
+			if err != nil {
+				report.Findings = append(report.Findings, ScanFinding{
+					Category: "docker",
+					Severity: "warning",
+					Title:    fmt.Sprintf("Trivy scan failed for %s", img),
+					Details:  truncate(text, 400),
+				})
+				continue
+			}
+			if text != "" && strings.Contains(text, "Total:") {
 				sev := "info"
 				if !strings.Contains(text, "Total: 0") {
 					sev = "critical"
@@ -114,8 +157,8 @@ func RunVulnerabilityScan(db *sql.DB, osFamily string) ScanReport {
 					Category: "docker",
 					Severity: sev,
 					Title:    fmt.Sprintf("Trivy CVE scan for %s", img),
-					Details:  truncate(text, 600),
-					FixHint:  "Pull the latest image tag and restart the stack to apply upstream patches.",
+					Details:  truncate(text, 3000),
+					FixHint:  "Pull the latest image tag and restart the stack (or run: trivy image --ignore-unfixed " + img + " to check fixable CVEs).",
 				})
 			}
 		}
@@ -132,16 +175,17 @@ func RunVulnerabilityScan(db *sql.DB, osFamily string) ScanReport {
 	return report
 }
 
-func truncate(s string, max int) string {
-	if len(s) <= max {
+func truncate(s string, maxRunes int) string {
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
 		return s
 	}
-	return s[:max] + "..."
+	return string(runes[:maxRunes]) + "..."
 }
 
 // InstallTrivy installs the official Aqua Security Trivy binary into /usr/local/bin.
 func InstallTrivy() error {
-	if _, err := exec.LookPath("trivy"); err == nil {
+	if IsTrivyInstalled() {
 		return nil
 	}
 	cmd := exec.Command("sh", "-c", "curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin")

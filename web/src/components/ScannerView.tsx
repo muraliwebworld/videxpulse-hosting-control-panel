@@ -1,5 +1,12 @@
-import React, { useState } from 'react';
-import { AlertTriangle, CheckCircle2, Download, ScanSearch, ShieldAlert } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Download,
+  RotateCw,
+  ScanSearch,
+  ShieldAlert,
+} from 'lucide-react';
 import { apiFetch } from '../lib/api';
 
 interface ScanFinding {
@@ -20,16 +27,42 @@ interface ScanReport {
 
 export function ScannerView() {
   const [report, setReport] = useState<ScanReport | null>(null);
+  const [trivyAvailable, setTrivyAvailable] = useState<boolean | null>(null);
   const [scanning, setScanning] = useState(false);
   const [installingTrivy, setInstallingTrivy] = useState(false);
   const [msg, setMsg] = useState('');
+  const [errorMsg, setErrorMsg] = useState('');
+
+  useEffect(() => {
+    apiFetch('/api/v1/security/status')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data && typeof data.trivy_available === 'boolean') {
+          setTrivyAvailable(data.trivy_available);
+        }
+      })
+      .catch(() => {});
+  }, []);
 
   const runScan = async () => {
     setScanning(true);
     setMsg('');
+    setErrorMsg('');
     try {
       const res = await apiFetch('/api/v1/security/scan', { method: 'POST' });
-      if (res.ok) setReport(await res.json());
+      const data = await res.json();
+      if (!res.ok) {
+        setErrorMsg(data.error || `Scan failed (HTTP ${res.status}).`);
+        return;
+      }
+      setReport(data);
+      setTrivyAvailable(Boolean(data.trivy_available));
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error
+          ? `Scan request failed: ${err.message}`
+          : 'Scan request failed or timed out. Please try again.'
+      );
     } finally {
       setScanning(false);
     }
@@ -38,19 +71,25 @@ export function ScannerView() {
   const installTrivy = async () => {
     setInstallingTrivy(true);
     setMsg('');
+    setErrorMsg('');
     try {
       const res = await apiFetch('/api/v1/security/install-trivy', { method: 'POST' });
       const data = await res.json();
       if (res.ok) {
-        setMsg('Trivy installed! Re-running scan...');
+        setTrivyAvailable(true);
+        setMsg('Trivy installed! Running vulnerability scan...');
         await runScan();
       } else {
-        setMsg(`Trivy install failed: ${data.error}`);
+        setErrorMsg(`Trivy install failed: ${data.error || 'Unknown error'}`);
       }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Trivy install request failed.');
     } finally {
       setInstallingTrivy(false);
     }
   };
+
+  const showInstallBtn = trivyAvailable === false;
 
   return (
     <div className="space-y-6">
@@ -65,11 +104,17 @@ export function ScannerView() {
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
-          {(!report || !report.trivy_available) && (
+        <div className="flex flex-wrap items-center gap-2">
+          {trivyAvailable === true && (
+            <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-xs font-medium text-emerald-300">
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              <span>Trivy Installed</span>
+            </span>
+          )}
+          {showInstallBtn && (
             <button
               onClick={installTrivy}
-              disabled={installingTrivy}
+              disabled={installingTrivy || scanning}
               className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-xs font-medium text-white"
             >
               <Download className="w-3.5 h-3.5" />
@@ -78,16 +123,40 @@ export function ScannerView() {
           )}
           <button
             onClick={runScan}
-            disabled={scanning}
+            disabled={scanning || installingTrivy}
             className="flex items-center gap-2 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-xs font-medium text-white"
           >
-            <ScanSearch className="w-4 h-4" />
+            {scanning ? <RotateCw className="w-4 h-4 animate-spin" /> : <ScanSearch className="w-4 h-4" />}
             <span>{scanning ? 'Scanning Server...' : 'Run Security & Update Scan'}</span>
           </button>
         </div>
       </div>
 
+      {/* Progress Banner */}
+      {(scanning || installingTrivy) && (
+        <div className="bg-indigo-950/40 border border-indigo-500/40 rounded-xl p-4 space-y-2.5">
+          <div className="flex items-center justify-between text-xs text-indigo-200 font-medium">
+            <span className="flex items-center gap-2">
+              <RotateCw className="w-4 h-4 animate-spin text-indigo-400" />
+              <span>
+                {installingTrivy
+                  ? 'Downloading and installing Trivy CLI...'
+                  : 'Scanning OS packages, SSH/firewall posture, and Docker images with Trivy (first run downloads the CVE DB and may take up to 60s)...'}
+              </span>
+            </span>
+          </div>
+          <div className="w-full h-2 rounded-full bg-slate-900 overflow-hidden">
+            <div className="h-full bg-indigo-500 rounded-full animate-pulse w-2/3" />
+          </div>
+        </div>
+      )}
+
       {msg && <p className="text-xs text-indigo-300">{msg}</p>}
+      {errorMsg && (
+        <div className="bg-rose-950/50 border border-rose-500/40 rounded-xl p-3 text-xs text-rose-300">
+          {errorMsg}
+        </div>
+      )}
 
       {!report && !scanning && (
         <div className="bg-slate-900 border border-slate-800 rounded-xl p-8 text-center text-xs text-slate-400">
@@ -120,7 +189,13 @@ export function ScannerView() {
                     {f.category}
                   </span>
                 </div>
-                <p className="text-slate-400 whitespace-pre-wrap">{f.details}</p>
+                {f.details.includes('\n') || f.category === 'docker' ? (
+                  <pre className="p-3 rounded-lg bg-slate-950 border border-slate-800 text-[11px] font-mono text-slate-300 overflow-x-auto max-h-72 whitespace-pre">
+                    {f.details}
+                  </pre>
+                ) : (
+                  <p className="text-slate-400 whitespace-pre-wrap">{f.details}</p>
+                )}
                 {f.fix_hint && (
                   <p className="text-indigo-300 font-mono text-[11px] pt-1">Fix: {f.fix_hint}</p>
                 )}
@@ -128,7 +203,7 @@ export function ScannerView() {
             ))}
           </div>
 
-          {report.upgradable_packages?.length > 0 && (
+          {report.upgradable_packages && report.upgradable_packages.length > 0 && (
             <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-2">
               <div className="text-xs font-semibold text-white">
                 Pending OS Package Updates ({report.upgradable_packages.length})

@@ -245,6 +245,7 @@ func (a *App) StartServer(jwtSecret string) {
 			r.Post("/security/unban", a.handleUnbanIP)
 			r.Get("/security/ssh", a.handleGetSSHStatus)
 			r.Post("/security/ssh", a.handleUpdateSSH)
+			r.Get("/security/status", a.handleSecurityStatus)
 			r.Post("/security/scan", a.handleSecurityScan)
 			r.Post("/security/install-trivy", a.handleInstallTrivy)
 
@@ -1222,6 +1223,12 @@ func (a *App) handleVisitors(w http.ResponseWriter, r *http.Request) {
 	}
 	report := monitor.GetVisitorReport(a.DB, days)
 	writeJSON(w, http.StatusOK, report)
+}
+
+func (a *App) handleSecurityStatus(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]bool{
+		"trivy_available": security.IsTrivyInstalled(),
+	})
 }
 
 func (a *App) handleSecurityScan(w http.ResponseWriter, r *http.Request) {
