@@ -71,9 +71,35 @@ func (c *CaddyDriver) UpsertSite(cfg SiteConfig) error {
 
 	routeID := siteRouteID(cfg.Domain)
 	dialTarget := normalizeHostPort(cfg.UpstreamTarget)
+	isTLSUpstream := strings.HasPrefix(strings.ToLower(strings.TrimSpace(cfg.UpstreamTarget)), "https://") ||
+		dialTarget == "127.0.0.1:8443" ||
+		dialTarget == "localhost:8443"
 
 	// Remove existing route with same ID if present (clean idempotent update)
 	_ = c.RemoveSite(cfg.Domain)
+
+	reverseProxyHandler := map[string]any{
+		"handler": "reverse_proxy",
+		"upstreams": []map[string]string{
+			{"dial": dialTarget},
+		},
+		"headers": map[string]any{
+			"request": map[string]any{
+				"set": map[string][]string{
+					"X-Forwarded-Proto": {"{http.request.scheme}"},
+					"X-Real-IP":         {"{http.request.remote.host}"},
+				},
+			},
+		},
+	}
+	if isTLSUpstream {
+		reverseProxyHandler["transport"] = map[string]any{
+			"protocol": "http",
+			"tls": map[string]any{
+				"insecure_skip_verify": true,
+			},
+		}
+	}
 
 	handlers := []map[string]any{
 		{
@@ -86,20 +112,7 @@ func (c *CaddyDriver) UpsertSite(cfg SiteConfig) error {
 				},
 			},
 		},
-		{
-			"handler": "reverse_proxy",
-			"upstreams": []map[string]string{
-				{"dial": dialTarget},
-			},
-			"headers": map[string]any{
-				"request": map[string]any{
-					"set": map[string][]string{
-						"X-Forwarded-Proto": {"{http.request.scheme}"},
-						"X-Real-IP":         {"{http.request.remote.host}"},
-					},
-				},
-			},
-		},
+		reverseProxyHandler,
 	}
 
 	routePayload := map[string]any{
