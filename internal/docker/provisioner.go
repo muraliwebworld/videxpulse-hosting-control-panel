@@ -338,7 +338,7 @@ networks:
 const n8nQueueComposeTemplate = `# Managed by VXPanel - n8n Production Queue Mode Stack
 services:
   postgres:
-    image: postgres:16-alpine
+    image: postgres:17-alpine
     restart: unless-stopped
     environment:
       POSTGRES_USER: n8n
@@ -355,7 +355,7 @@ services:
       retries: 10
 
   redis:
-    image: redis:7-alpine
+    image: redis:alpine
     restart: unless-stopped
     command: redis-server --appendonly yes --maxmemory 512mb --maxmemory-policy noeviction
     volumes:
@@ -469,7 +469,7 @@ networks:
 const wordPressComposeTemplate = `# Managed by VXPanel - High-Performance WordPress + Redis Object Cache
 services:
   db:
-    image: mariadb:11.4
+    image: mariadb:lts
     restart: unless-stopped
     command: --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci
     environment:
@@ -488,7 +488,7 @@ services:
       retries: 10
 
   redis:
-    image: redis:7-alpine
+    image: redis:alpine
     restart: unless-stopped
     # Ephemeral object cache configuration: 256MB cap + LRU eviction (no disk persistence)
     command: redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru --save ""
@@ -501,7 +501,7 @@ services:
       retries: 10
 
   wordpress:
-    image: wordpress:6-php8.3-apache
+    image: wordpress:latest
     restart: unless-stopped
     ports:
       - "127.0.0.1:{{ .HostPort }}:80"
