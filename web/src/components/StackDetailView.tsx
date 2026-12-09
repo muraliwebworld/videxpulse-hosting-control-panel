@@ -533,7 +533,7 @@ export function StackDetailView({
         </div>
       )}
 
-      {/* Plesk-style Deployed Stacks Cards */}
+      {/* Deployed Stacks Cards */}
       <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden">
         <div className="px-4 py-3 border-b border-slate-800 text-xs font-semibold text-slate-300">
           Deployed {meta.title} Instances
@@ -602,7 +602,7 @@ export function StackDetailView({
                     </div>
                   </div>
 
-                  {/* Plesk-style Quick Action Bar */}
+                  {/* Quick Action Bar */}
                   <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-800/60">
                     {onNavigate && (
                       <>

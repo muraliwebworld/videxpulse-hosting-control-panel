@@ -206,7 +206,7 @@ export function DatabasesView({
 
       {msg && <p className="text-xs text-indigo-300">{msg}</p>}
 
-      {/* Plesk-Style Database Cards */}
+      {/* Database Cards */}
       <div className="space-y-3">
         {databases.length === 0 ? (
           <div className="bg-slate-900 border border-slate-800 rounded-xl p-8 text-center text-xs text-slate-500">

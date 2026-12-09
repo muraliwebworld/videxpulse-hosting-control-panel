@@ -33,7 +33,7 @@ const MENU_GUIDES: { menu: string; path: string; summary: string; steps: string[
     steps: [
       'Open WordPress + Redis and enter a unique Stack Name (e.g. wp-blog1), Host Port (e.g. 8081, 8082), and optional DB Name/User/Password.',
       'Each stack stores its files under /var/lib/vxpanel/stacks/<stack-name>/ (wp_content, db_data, docker-compose.yml).',
-      'Use the Plesk-style action bar on each deployed stack card to jump directly to Files, Database, FTP Users, Logs, Domain Mapping, or SSL Upload.',
+      'Use the quick-action bar on each deployed stack card to jump directly to Files, Database, FTP Users, Logs, Domain Mapping, or SSL Upload.',
     ],
   },
   {
