@@ -98,9 +98,13 @@ const CATEGORY_META: Record<
 export function StackDetailView({
   category,
   onNavigate,
+  onDeployStarted,
+  activeJobs = [],
 }: {
   category: StackCategory;
   onNavigate?: (tab: string, query?: string) => void;
+  onDeployStarted?: () => void;
+  activeJobs?: Array<{ name: string; status: string }>;
 }) {
   const meta = CATEGORY_META[category];
   const [deploying, setDeploying] = useState<string | null>(null);
@@ -155,7 +159,7 @@ export function StackDetailView({
     setFeedback(null);
     loadStacks();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [category]);
+  }, [category, activeJobs.map((j) => `${j.name}:${j.status}`).join(',')]);
 
   const deployStack = async (templateId: string) => {
     setDeploying(templateId);
@@ -173,8 +177,13 @@ export function StackDetailView({
         }),
       });
       const data = await res.json();
-      setFeedback(res.ok ? `Stack '${templateId}' deployed on videxpulse_net.` : `Deploy failed: ${data.error}`);
-      if (res.ok) await loadStacks();
+      if (res.ok) {
+        onDeployStarted?.();
+        setFeedback(`Deployment queued in background for '${templateId}'. Track progress in the top bar while browsing other pages.`);
+        await loadStacks();
+      } else {
+        setFeedback(`Deploy failed: ${data.error}`);
+      }
     } finally {
       setDeploying(null);
       setProgressText('');
@@ -203,8 +212,9 @@ export function StackDetailView({
       });
       const data = await res.json();
       if (res.ok) {
+        onDeployStarted?.();
         setFeedback(
-          `WordPress stack '${cleanName}' deployed on 127.0.0.1:${wpPort}. Map your domain in Websites & Proxy to 127.0.0.1:${wpPort}.`
+          `WordPress stack '${cleanName}' deployment started in background (127.0.0.1:${wpPort}). Track progress in the top bar while browsing other pages.`
         );
         setWpDbName('');
         setWpDbUser('');
@@ -240,7 +250,8 @@ export function StackDetailView({
       });
       const data = await res.json();
       if (res.ok) {
-        setFeedback(`Custom app '${customName}' deployed to /var/lib/vxpanel/stacks/${customName.trim()}/.`);
+        onDeployStarted?.();
+        setFeedback(`Custom app '${customName}' deployment started in background (/var/lib/vxpanel/stacks/${customName.trim()}/).`);
         setCustomName('');
         await loadStacks();
       } else {

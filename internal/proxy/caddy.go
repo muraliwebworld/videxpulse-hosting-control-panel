@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 )
@@ -71,9 +72,10 @@ func (c *CaddyDriver) UpsertSite(cfg SiteConfig) error {
 
 	routeID := siteRouteID(cfg.Domain)
 	dialTarget := normalizeHostPort(cfg.UpstreamTarget)
-	isTLSUpstream := strings.HasPrefix(strings.ToLower(strings.TrimSpace(cfg.UpstreamTarget)), "https://") ||
-		dialTarget == "127.0.0.1:8443" ||
-		dialTarget == "localhost:8443"
+	rawTarget := strings.ToLower(strings.TrimSpace(cfg.UpstreamTarget))
+	vxpanelUsesTLS := os.Getenv("VXPANEL_INSECURE_HTTP") != "true"
+	isTLSUpstream := strings.HasPrefix(rawTarget, "https://") ||
+		(!strings.HasPrefix(rawTarget, "http://") && vxpanelUsesTLS && (dialTarget == "127.0.0.1:8443" || dialTarget == "localhost:8443"))
 
 	// Remove existing route with same ID if present (clean idempotent update)
 	_ = c.RemoveSite(cfg.Domain)

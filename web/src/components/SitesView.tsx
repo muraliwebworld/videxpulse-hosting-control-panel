@@ -27,6 +27,9 @@ export function SitesView() {
       if (res.ok) {
         const data = await res.json();
         setSites(data.sites || []);
+      } else {
+        const data = await res.json().catch(() => ({}));
+        setStatus(`Error loading sites: ${data.error || res.statusText}`);
       }
     } catch {
       // ignore

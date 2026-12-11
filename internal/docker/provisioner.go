@@ -10,7 +10,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"text/template"
+	"time"
 )
 
 type StackTemplate string
@@ -57,19 +59,35 @@ type StackRecord struct {
 	CreatedAt    string `json:"created_at"`
 }
 
+type DeployJob struct {
+	Name        string `json:"name"`
+	Template    string `json:"template"`
+	Status      string `json:"status"` // "deploying", "running", "failed"
+	Message     string `json:"message"`
+	ComposePath string `json:"compose_path"`
+	StartedAt   string `json:"started_at"`
+	FinishedAt  string `json:"finished_at,omitempty"`
+}
+
 type Provisioner struct {
 	BaseDir string
 	DB      *sql.DB
+	jobsMu  sync.RWMutex
+	jobs    map[string]*DeployJob
 }
 
 func NewProvisioner(baseDir string, db *sql.DB) *Provisioner {
 	_ = os.MkdirAll(baseDir, 0700)
-	return &Provisioner{BaseDir: baseDir, DB: db}
+	return &Provisioner{
+		BaseDir: baseDir,
+		DB:      db,
+		jobs:    make(map[string]*DeployJob),
+	}
 }
 
-func (p *Provisioner) Deploy(req DeployRequest) (string, error) {
+func (p *Provisioner) prepareStack(req DeployRequest) (string, string, error) {
 	if req.Name == "" || req.Template == "" {
-		return "", fmt.Errorf("stack name and template are required")
+		return "", "", fmt.Errorf("stack name and template are required")
 	}
 	if req.WorkerCount <= 0 {
 		req.WorkerCount = 2
@@ -100,7 +118,7 @@ func (p *Provisioner) Deploy(req DeployRequest) (string, error) {
 
 	stackDir := filepath.Join(p.BaseDir, cleanName)
 	if err := os.MkdirAll(stackDir, 0700); err != nil {
-		return "", fmt.Errorf("create stack dir: %w", err)
+		return "", "", fmt.Errorf("create stack dir: %w", err)
 	}
 
 	composePath := filepath.Join(stackDir, "docker-compose.yml")
@@ -108,32 +126,32 @@ func (p *Provisioner) Deploy(req DeployRequest) (string, error) {
 	if req.Template == TemplateCustom {
 		if strings.TrimSpace(req.CustomCompose) != "" {
 			if err := os.WriteFile(composePath, []byte(req.CustomCompose), 0600); err != nil {
-				return "", fmt.Errorf("write custom docker-compose.yml: %w", err)
+				return "", "", fmt.Errorf("write custom docker-compose.yml: %w", err)
 			}
 		} else if strings.TrimSpace(req.Image) != "" {
 			tmpl, err := template.New("custom_compose").Parse(customImageComposeTemplate)
 			if err != nil {
-				return "", fmt.Errorf("parse custom compose template: %w", err)
+				return "", "", fmt.Errorf("parse custom compose template: %w", err)
 			}
 			var rendered bytes.Buffer
 			if err := tmpl.Execute(&rendered, map[string]any{
-				"Name":          sanitizeName(req.Name),
+				"Name":          cleanName,
 				"Image":         strings.TrimSpace(req.Image),
 				"HostPort":      req.HostPort,
 				"ContainerPort": req.ContainerPort,
 			}); err != nil {
-				return "", fmt.Errorf("render custom compose: %w", err)
+				return "", "", fmt.Errorf("render custom compose: %w", err)
 			}
 			if err := os.WriteFile(composePath, rendered.Bytes(), 0600); err != nil {
-				return "", fmt.Errorf("write custom docker-compose.yml: %w", err)
+				return "", "", fmt.Errorf("write custom docker-compose.yml: %w", err)
 			}
 		} else {
-			return "", fmt.Errorf("custom_compose or image is required for custom stack")
+			return "", "", fmt.Errorf("custom_compose or image is required for custom stack")
 		}
 	} else {
 		tmplStr, err := getComposeTemplate(req.Template)
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
 
 		data := map[string]any{
@@ -151,32 +169,27 @@ func (p *Provisioner) Deploy(req DeployRequest) (string, error) {
 
 		tmpl, err := template.New("compose").Parse(tmplStr)
 		if err != nil {
-			return "", fmt.Errorf("parse compose template: %w", err)
+			return "", "", fmt.Errorf("parse compose template: %w", err)
 		}
 
 		var rendered bytes.Buffer
 		if err := tmpl.Execute(&rendered, data); err != nil {
-			return "", fmt.Errorf("render compose template: %w", err)
+			return "", "", fmt.Errorf("render compose template: %w", err)
 		}
 
 		// Preserve existing compose secrets if redeploying
 		if _, err := os.Stat(composePath); os.IsNotExist(err) {
 			if err := os.WriteFile(composePath, rendered.Bytes(), 0600); err != nil {
-				return "", fmt.Errorf("write docker-compose.yml: %w", err)
+				return "", "", fmt.Errorf("write docker-compose.yml: %w", err)
 			}
 		}
 	}
 
-	cmd := exec.Command("docker", "compose", "-f", composePath, "up", "-d", "--remove-orphans")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return "", fmt.Errorf("docker compose up failed: %w (%s)", err, strings.TrimSpace(string(out)))
-	}
-
 	_, err := p.DB.Exec(`
 		INSERT INTO stacks (name, template, compose_path, host_port, db_name, db_user, domain, status)
-		VALUES (?, ?, ?, ?, ?, ?, ?, 'running')
+		VALUES (?, ?, ?, ?, ?, ?, ?, 'deploying')
 		ON CONFLICT(name) DO UPDATE SET
-			status = 'running',
+			status = 'deploying',
 			compose_path = excluded.compose_path,
 			host_port = CASE WHEN excluded.host_port > 0 THEN excluded.host_port ELSE stacks.host_port END,
 			db_name = CASE WHEN excluded.db_name != '' THEN excluded.db_name ELSE stacks.db_name END,
@@ -184,7 +197,89 @@ func (p *Provisioner) Deploy(req DeployRequest) (string, error) {
 			domain = CASE WHEN excluded.domain != '' THEN excluded.domain ELSE stacks.domain END
 	`, cleanName, string(req.Template), composePath, req.HostPort, dbName, dbUser, strings.TrimSpace(req.Domain))
 
-	return composePath, err
+	return cleanName, composePath, err
+}
+
+func (p *Provisioner) Deploy(req DeployRequest) (string, error) {
+	cleanName, composePath, err := p.prepareStack(req)
+	if err != nil {
+		return "", err
+	}
+	cmd := exec.Command("docker", "compose", "-f", composePath, "up", "-d", "--remove-orphans")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		_, _ = p.DB.Exec(`UPDATE stacks SET status = 'failed' WHERE name = ?`, cleanName)
+		return "", fmt.Errorf("docker compose up failed: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	_, _ = p.DB.Exec(`UPDATE stacks SET status = 'running' WHERE name = ?`, cleanName)
+	return composePath, nil
+}
+
+// DeployAsync prepares the stack compose file immediately and runs docker compose up in the background.
+func (p *Provisioner) DeployAsync(req DeployRequest) (DeployJob, error) {
+	cleanName, composePath, err := p.prepareStack(req)
+	if err != nil {
+		return DeployJob{}, err
+	}
+
+	job := &DeployJob{
+		Name:        cleanName,
+		Template:    string(req.Template),
+		Status:      "deploying",
+		Message:     fmt.Sprintf("Pulling images & starting '%s' (%s)...", cleanName, req.Template),
+		ComposePath: composePath,
+		StartedAt:   time.Now().UTC().Format(time.RFC3339),
+	}
+
+	p.jobsMu.Lock()
+	p.jobs[cleanName] = job
+	p.jobsMu.Unlock()
+
+	go func(name, tpl, cPath string) {
+		cmd := exec.Command("docker", "compose", "-f", cPath, "up", "-d", "--remove-orphans")
+		out, runErr := cmd.CombinedOutput()
+		finished := time.Now().UTC().Format(time.RFC3339)
+
+		p.jobsMu.Lock()
+		defer p.jobsMu.Unlock()
+		j := p.jobs[name]
+		if j == nil {
+			j = &DeployJob{Name: name, Template: tpl, ComposePath: cPath}
+			p.jobs[name] = j
+		}
+		j.FinishedAt = finished
+		if runErr != nil {
+			j.Status = "failed"
+			j.Message = fmt.Sprintf("Deploy '%s' failed: %s", name, strings.TrimSpace(string(out)))
+			_, _ = p.DB.Exec(`UPDATE stacks SET status = 'failed' WHERE name = ?`, name)
+		} else {
+			j.Status = "running"
+			j.Message = fmt.Sprintf("Stack '%s' (%s) is running.", name, tpl)
+			_, _ = p.DB.Exec(`UPDATE stacks SET status = 'running' WHERE name = ?`, name)
+		}
+	}(cleanName, string(req.Template), composePath)
+
+	return *job, nil
+}
+
+// ListDeployJobs returns active deployments and recently completed jobs (within 2 minutes).
+func (p *Provisioner) ListDeployJobs() []DeployJob {
+	p.jobsMu.RLock()
+	defer p.jobsMu.RUnlock()
+
+	cutoff := time.Now().UTC().Add(-2 * time.Minute)
+	var out []DeployJob
+	for _, j := range p.jobs {
+		if j.Status == "deploying" {
+			out = append(out, *j)
+			continue
+		}
+		if j.FinishedAt != "" {
+			if t, err := time.Parse(time.RFC3339, j.FinishedAt); err == nil && t.After(cutoff) {
+				out = append(out, *j)
+			}
+		}
+	}
+	return out
 }
 
 func (p *Provisioner) ControlStack(name, action string) error {

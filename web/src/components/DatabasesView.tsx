@@ -21,8 +21,10 @@ interface DBItem {
 
 export function DatabasesView({
   onNavigate,
+  onDeployStarted,
 }: {
   onNavigate?: (tab: string) => void;
+  onDeployStarted?: () => void;
 }) {
   const [databases, setDatabases] = useState<DBItem[]>([]);
   const [pmaRunning, setPmaRunning] = useState(false);
@@ -76,9 +78,9 @@ export function DatabasesView({
       });
       const data = await res.json();
       if (res.ok) {
-        setPmaRunning(true);
+        onDeployStarted?.();
         setMsg(
-          'phpMyAdmin deployed on 127.0.0.1:8088. Map a domain (e.g. pma.yourdomain.com → 127.0.0.1:8088) in Websites & Proxy to open it directly over HTTPS.'
+          'phpMyAdmin deployment started in background (127.0.0.1:8088). Map a domain (e.g. pma.yourdomain.com → 127.0.0.1:8088) in Websites & Proxy to open it directly over HTTPS.'
         );
         await loadDatabases();
       } else {

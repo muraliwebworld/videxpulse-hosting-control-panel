@@ -180,6 +180,7 @@ func (a *App) StartServer(jwtSecret string) {
 	// Background workers
 	go a.ensureDockerNetwork()
 	go a.syncCaddyRoutes()
+	go a.watchCaddyRoutes(ctx)
 	go a.SSL.StartBackgroundLoop(ctx)
 	go monitor.NewWatcher(a.Events).Start(ctx)
 	if cfg, err := a.Backup.LoadConfig(); err == nil && cfg.Enabled {
@@ -231,6 +232,7 @@ func (a *App) StartServer(jwtSecret string) {
 
 			// Docker Stacks
 			r.Get("/stacks", a.handleListStacks)
+			r.Get("/stacks/jobs", a.handleListStackJobs)
 			r.Post("/stacks/deploy", a.handleDeployStack)
 			r.Post("/stacks/{name}/{action}", a.handleControlStack)
 			r.Get("/stacks/{name}/logs", a.handleStackLogs)
@@ -398,6 +400,35 @@ func (a *App) ensureDockerNetwork() {
 	}
 }
 
+func (a *App) watchCaddyRoutes(ctx context.Context) {
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	client := &http.Client{Timeout: 3 * time.Second}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			var activeCount int
+			if err := a.DB.QueryRow(`SELECT COUNT(*) FROM sites WHERE proxy_engine = 'caddy' AND status = 'active'`).Scan(&activeCount); err != nil || activeCount == 0 {
+				continue
+			}
+			resp, err := client.Get("http://127.0.0.1:2019/config/apps/http/servers/vxpanel_srv/routes")
+			if err != nil {
+				continue
+			}
+			raw, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			trimmed := strings.TrimSpace(string(raw))
+			if resp.StatusCode != http.StatusOK || !strings.HasPrefix(trimmed, "[") || trimmed == "[]" {
+				log.Printf("[Proxy] Caddy routes missing after Caddy restart/upgrade; re-syncing %d site(s) from SQLite...", activeCount)
+				a.syncCaddyRoutes()
+			}
+		}
+	}
+}
+
 func (a *App) syncCaddyRoutes() {
 	// Wait briefly for caddy.service if both are booting together
 	time.Sleep(2 * time.Second)
@@ -553,19 +584,29 @@ func (a *App) handleListStacks(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"stacks": stacks})
 }
 
+func (a *App) handleListStackJobs(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"jobs": a.Docker.ListDeployJobs(),
+	})
+}
+
 func (a *App) handleDeployStack(w http.ResponseWriter, r *http.Request) {
 	var req docker.DeployRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid deploy payload"})
 		return
 	}
-	composePath, err := a.Docker.Deploy(req)
+	job, err := a.Docker.DeployAsync(req)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
 	db.RecordAudit(a.DB, auth.ActorFromContext(r), "stack.deploy", req.Name, string(req.Template))
-	writeJSON(w, http.StatusOK, map[string]string{"status": "deployed", "compose_path": composePath})
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"status":       "deploying",
+		"compose_path": job.ComposePath,
+		"job":          job,
+	})
 }
 
 func (a *App) handleControlStack(w http.ResponseWriter, r *http.Request) {

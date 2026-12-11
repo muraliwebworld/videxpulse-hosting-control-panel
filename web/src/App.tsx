@@ -49,6 +49,16 @@ interface SystemInfo {
   services: Record<string, string>;
 }
 
+export interface DeployJob {
+  name: string;
+  template: string;
+  status: 'deploying' | 'running' | 'failed';
+  message: string;
+  compose_path: string;
+  started_at: string;
+  finished_at?: string;
+}
+
 type TabKey =
   | 'sites'
   | 'stacks'
@@ -119,6 +129,8 @@ export function App() {
   const [settingsExpanded, setSettingsExpanded] = useState(() => window.location.pathname.startsWith('/settings'));
   const [sysInfo, setSysInfo] = useState<SystemInfo | null>(null);
   const [copilotOpen, setCopilotOpen] = useState(false);
+  const [deployJobs, setDeployJobs] = useState<DeployJob[]>([]);
+  const [dismissedJobKeys, setDismissedJobKeys] = useState<Record<string, boolean>>({});
 
   const navigate = (nextTab: TabKey, query = '') => {
     setTab(nextTab);
@@ -157,12 +169,32 @@ export function App() {
     }
   };
 
+  const fetchJobs = async () => {
+    if (!token) return;
+    try {
+      const res = await apiFetch('/api/v1/stacks/jobs');
+      if (res.ok) {
+        const data = await res.json();
+        setDeployJobs(data.jobs || []);
+      }
+    } catch {
+      // ignore transient error
+    }
+  };
+
   useEffect(() => {
     if (!token) return;
     fetchSystem();
-    const timer = setInterval(fetchSystem, 10000);
-    return () => clearInterval(timer);
-  }, [token]);
+    fetchJobs();
+    const hasActive = deployJobs.some((j) => j.status === 'deploying');
+    const sysTimer = setInterval(fetchSystem, 10000);
+    const jobTimer = setInterval(fetchJobs, hasActive ? 2500 : 10000);
+    return () => {
+      clearInterval(sysTimer);
+      clearInterval(jobTimer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [token, deployJobs.some((j) => j.status === 'deploying')]);
 
   if (!token) {
     return <LoginView onSuccess={(newToken) => setToken(newToken)} />;
@@ -239,6 +271,55 @@ export function App() {
           </button>
         </div>
       </header>
+
+      {/* Global Async Stack Deployment Progress Bar (visible across all menus/pages) */}
+      {deployJobs
+        .filter((j) => !dismissedJobKeys[`${j.name}:${j.started_at}:${j.status}`])
+        .map((j) => (
+          <div
+            key={`${j.name}:${j.started_at}`}
+            className={`border-b px-6 py-2.5 text-xs ${
+              j.status === 'deploying'
+                ? 'bg-indigo-950/60 border-indigo-500/40 text-indigo-100'
+                : j.status === 'running'
+                  ? 'bg-emerald-950/60 border-emerald-500/40 text-emerald-200'
+                  : 'bg-rose-950/60 border-rose-500/40 text-rose-200'
+            }`}
+          >
+            <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 font-medium">
+                {j.status === 'deploying' && (
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin text-indigo-400 shrink-0" />
+                )}
+                <span>{j.message}</span>
+                {j.status === 'deploying' && (
+                  <span className="text-[11px] text-indigo-300">
+                    (Running in background — safe to switch pages)
+                  </span>
+                )}
+              </div>
+              {j.status !== 'deploying' && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setDismissedJobKeys((prev) => ({
+                      ...prev,
+                      [`${j.name}:${j.started_at}:${j.status}`]: true,
+                    }))
+                  }
+                  className="text-[11px] underline opacity-80 hover:opacity-100"
+                >
+                  Dismiss
+                </button>
+              )}
+            </div>
+            {j.status === 'deploying' && (
+              <div className="max-w-7xl mx-auto mt-1.5 w-full h-1.5 rounded-full bg-slate-900 overflow-hidden">
+                <div className="h-full bg-indigo-500 rounded-full animate-pulse w-2/3" />
+              </div>
+            )}
+          </div>
+        ))}
 
       <div className="flex flex-1">
         <aside className="w-60 border-r border-slate-800 bg-slate-900/40 p-3 space-y-1">
@@ -326,10 +407,17 @@ export function App() {
             <StackDetailView
               category={tab.replace('stack:', '') as StackCategory}
               onNavigate={(t, q) => navigate(t as TabKey, q)}
+              onDeployStarted={fetchJobs}
+              activeJobs={deployJobs}
             />
           )}
           {tab === 'native-apps' && <NativeAppsView />}
-          {tab === 'databases' && <DatabasesView onNavigate={(t) => navigate(t as TabKey)} />}
+          {tab === 'databases' && (
+            <DatabasesView
+              onNavigate={(t) => navigate(t as TabKey)}
+              onDeployStarted={fetchJobs}
+            />
+          )}
           {tab === 'files' && <FileManagerView />}
           {tab === 'ftp' && <FTPView onOpenFiles={(p) => navigate('files', `?path=${encodeURIComponent(p)}`)} />}
           {tab === 'ssl' && <SSLStatusView />}
