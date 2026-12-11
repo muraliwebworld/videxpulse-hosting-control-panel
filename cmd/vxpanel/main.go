@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -41,7 +42,7 @@ import (
 )
 
 var (
-	Version   = "0.1.0-alpha"
+	Version   = "v1.0.1"
 	Commit    = "dev"
 	BuildDate = "unknown"
 )
@@ -56,6 +57,9 @@ type App struct {
 	Backup   *backup.Scheduler
 	SSL      *ssl.Monitor
 	Port     string
+	bgMu     sync.RWMutex
+	bgJobs   map[string]*docker.DeployJob
+	lastScan any
 }
 
 func main() {
@@ -165,6 +169,7 @@ func main() {
 			Backup:   backup.NewScheduler(database, eventBus, dataDir+"/backups"),
 			SSL:      ssl.NewMonitor(database, eventBus),
 			Port:     port,
+			bgJobs:   make(map[string]*docker.DeployJob),
 		}
 		app.StartServer(jwtSecret)
 
@@ -230,11 +235,13 @@ func (a *App) StartServer(jwtSecret string) {
 			r.Post("/sites/{domain}/waf", a.handleToggleSiteWAF)
 			r.Get("/sites/{domain}/logs", a.handleSiteLogs)
 
-			// Docker Stacks
+			// Docker Stacks & Background Jobs
+			r.Get("/jobs", a.handleListAllJobs)
 			r.Get("/stacks", a.handleListStacks)
 			r.Get("/stacks/jobs", a.handleListStackJobs)
 			r.Post("/stacks/deploy", a.handleDeployStack)
 			r.Post("/stacks/{name}/{action}", a.handleControlStack)
+			r.Delete("/stacks/{name}", a.handleDeleteStack)
 			r.Get("/stacks/{name}/logs", a.handleStackLogs)
 
 			// Firewall, CrowdSec, Services & SSH Hardening
@@ -382,6 +389,7 @@ func (a *App) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 	crowdsecStatus, _ := a.OSDriver.ServiceStatus("crowdsec")
 
 	writeJSON(w, http.StatusOK, map[string]any{
+		"version":  Version,
 		"os":       a.OSDriver.Info(),
 		"cpu_arch": runtime.GOARCH,
 		"metrics":  monitor.SampleHost(),
@@ -587,6 +595,83 @@ func (a *App) handleListStacks(w http.ResponseWriter, r *http.Request) {
 func (a *App) handleListStackJobs(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"jobs": a.Docker.ListDeployJobs(),
+	})
+}
+
+func (a *App) startBgJob(name, template, msg string) *docker.DeployJob {
+	a.bgMu.Lock()
+	defer a.bgMu.Unlock()
+	if a.bgJobs == nil {
+		a.bgJobs = make(map[string]*docker.DeployJob)
+	}
+	j := &docker.DeployJob{
+		Name:      name,
+		Template:  template,
+		Status:    "deploying",
+		Message:   msg,
+		StartedAt: time.Now().UTC().Format(time.RFC3339),
+	}
+	a.bgJobs[name] = j
+	return j
+}
+
+func (a *App) finishBgJob(name, status, msg string) {
+	a.bgMu.Lock()
+	defer a.bgMu.Unlock()
+	if j, ok := a.bgJobs[name]; ok {
+		j.Status = status
+		j.Message = msg
+		j.FinishedAt = time.Now().UTC().Format(time.RFC3339)
+	}
+}
+
+func (a *App) isBgJobRunning(name string) bool {
+	a.bgMu.RLock()
+	defer a.bgMu.RUnlock()
+	if j, ok := a.bgJobs[name]; ok && j.Status == "deploying" {
+		return true
+	}
+	return false
+}
+
+func (a *App) handleListAllJobs(w http.ResponseWriter, r *http.Request) {
+	jobs := a.Docker.ListDeployJobs()
+	a.bgMu.RLock()
+	for _, j := range a.bgJobs {
+		cp := *j
+		jobs = append(jobs, cp)
+	}
+	a.bgMu.RUnlock()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"jobs": jobs,
+	})
+}
+
+func (a *App) handleDeleteStack(w http.ResponseWriter, r *http.Request) {
+	name := chi.URLParam(r, "name")
+	if name == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "stack name is required"})
+		return
+	}
+	jobKey := "delete-" + name
+	if a.isBgJobRunning(jobKey) {
+		writeJSON(w, http.StatusAccepted, map[string]any{"status": "deleting", "name": name})
+		return
+	}
+	job := a.startBgJob(jobKey, "stack-delete", fmt.Sprintf("Deleting stack '%s' and its containers...", name))
+	actor := auth.ActorFromContext(r)
+	go func() {
+		if err := a.Docker.DeleteStack(name); err != nil {
+			a.finishBgJob(jobKey, "failed", fmt.Sprintf("Delete '%s' failed: %v", name, err))
+			return
+		}
+		db.RecordAudit(a.DB, actor, "stack.delete", name, "")
+		a.finishBgJob(jobKey, "running", fmt.Sprintf("Stack '%s' deleted", name))
+	}()
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"status": "deleting",
+		"name":   name,
+		"job":    job,
 	})
 }
 
@@ -1249,12 +1334,19 @@ func (a *App) handleCreateDatabase(w http.ResponseWriter, r *http.Request) {
 		return -1
 	}, req.Database)
 	sqlStmt := "CREATE DATABASE IF NOT EXISTS `" + cleanDB + "`;"
-	cmd := exec.Command("docker", "exec", req.Container, "sh", "-c", fmt.Sprintf(`mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" -e %q`, sqlStmt))
-	if out, err := cmd.CombinedOutput(); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": string(out)})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "created", "database": cleanDB})
+	jobKey := "db-" + cleanDB
+	job := a.startBgJob(jobKey, "database", fmt.Sprintf("Creating database '%s' in %s...", cleanDB, req.Container))
+	actor := auth.ActorFromContext(r)
+	go func() {
+		cmd := exec.Command("docker", "exec", req.Container, "sh", "-c", fmt.Sprintf(`mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" -e %q`, sqlStmt))
+		if out, err := cmd.CombinedOutput(); err != nil {
+			a.finishBgJob(jobKey, "failed", fmt.Sprintf("Create database '%s' failed: %s", cleanDB, strings.TrimSpace(string(out))))
+			return
+		}
+		db.RecordAudit(a.DB, actor, "database.create", cleanDB, req.Container)
+		a.finishBgJob(jobKey, "running", fmt.Sprintf("Database '%s' created", cleanDB))
+	}()
+	writeJSON(w, http.StatusAccepted, map[string]any{"status": "creating", "database": cleanDB, "job": job})
 }
 
 func (a *App) handleVisitors(w http.ResponseWriter, r *http.Request) {
@@ -1267,23 +1359,51 @@ func (a *App) handleVisitors(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleSecurityStatus(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]bool{
+	a.bgMu.RLock()
+	last := a.lastScan
+	a.bgMu.RUnlock()
+	writeJSON(w, http.StatusOK, map[string]any{
 		"trivy_available": security.IsTrivyInstalled(),
+		"scanning":        a.isBgJobRunning("vuln-scan") || a.isBgJobRunning("install-trivy"),
+		"last_report":     last,
 	})
 }
 
 func (a *App) handleSecurityScan(w http.ResponseWriter, r *http.Request) {
-	report := security.RunVulnerabilityScan(a.DB, a.OSDriver.Info().Family)
-	writeJSON(w, http.StatusOK, report)
+	if a.isBgJobRunning("vuln-scan") {
+		writeJSON(w, http.StatusAccepted, map[string]any{"status": "scanning"})
+		return
+	}
+	job := a.startBgJob("vuln-scan", "security", "Running vulnerability & OS update scan...")
+	family := a.OSDriver.Info().Family
+	actor := auth.ActorFromContext(r)
+	go func() {
+		report := security.RunVulnerabilityScan(a.DB, family)
+		a.bgMu.Lock()
+		a.lastScan = report
+		a.bgMu.Unlock()
+		db.RecordAudit(a.DB, actor, "security.scan", "system", "")
+		a.finishBgJob("vuln-scan", "running", "Vulnerability & update scan complete")
+	}()
+	writeJSON(w, http.StatusAccepted, map[string]any{"status": "scanning", "job": job})
 }
 
 func (a *App) handleInstallTrivy(w http.ResponseWriter, r *http.Request) {
-	if err := security.InstallTrivy(); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	if a.isBgJobRunning("install-trivy") {
+		writeJSON(w, http.StatusAccepted, map[string]any{"status": "installing"})
 		return
 	}
-	db.RecordAudit(a.DB, auth.ActorFromContext(r), "security.install_trivy", "trivy", "")
-	writeJSON(w, http.StatusOK, map[string]string{"status": "installed"})
+	job := a.startBgJob("install-trivy", "security", "Installing Trivy CVE scanner...")
+	actor := auth.ActorFromContext(r)
+	go func() {
+		if err := security.InstallTrivy(); err != nil {
+			a.finishBgJob("install-trivy", "failed", fmt.Sprintf("Trivy install failed: %v", err))
+			return
+		}
+		db.RecordAudit(a.DB, actor, "security.install_trivy", "trivy", "")
+		a.finishBgJob("install-trivy", "running", "Trivy CVE scanner installed")
+	}()
+	writeJSON(w, http.StatusAccepted, map[string]any{"status": "installing", "job": job})
 }
 
 func (a *App) handleListNativeApps(w http.ResponseWriter, r *http.Request) {

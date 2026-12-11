@@ -25,7 +25,7 @@ interface ScanReport {
   findings: ScanFinding[];
 }
 
-export function ScannerView() {
+export function ScannerView({ onJobStarted }: { onJobStarted?: () => void }) {
   const [report, setReport] = useState<ScanReport | null>(null);
   const [trivyAvailable, setTrivyAvailable] = useState<boolean | null>(null);
   const [scanning, setScanning] = useState(false);
@@ -33,16 +33,37 @@ export function ScannerView() {
   const [msg, setMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
 
+  const loadStatus = async () => {
+    try {
+      const res = await apiFetch('/api/v1/security/status');
+      if (!res.ok) return;
+      const data = await res.json();
+      if (typeof data.trivy_available === 'boolean') {
+        setTrivyAvailable(data.trivy_available);
+      }
+      if (data.last_report) {
+        setReport(data.last_report);
+      }
+      if (data.scanning) {
+        setScanning(true);
+      } else {
+        setScanning(false);
+        setInstallingTrivy(false);
+      }
+    } catch {
+      // ignore transient error
+    }
+  };
+
   useEffect(() => {
-    apiFetch('/api/v1/security/status')
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (data && typeof data.trivy_available === 'boolean') {
-          setTrivyAvailable(data.trivy_available);
-        }
-      })
-      .catch(() => {});
+    loadStatus();
   }, []);
+
+  useEffect(() => {
+    if (!scanning && !installingTrivy) return;
+    const timer = setInterval(loadStatus, 2500);
+    return () => clearInterval(timer);
+  }, [scanning, installingTrivy]);
 
   const runScan = async () => {
     setScanning(true);
@@ -53,17 +74,23 @@ export function ScannerView() {
       const data = await res.json();
       if (!res.ok) {
         setErrorMsg(data.error || `Scan failed (HTTP ${res.status}).`);
+        setScanning(false);
+        return;
+      }
+      if (res.status === 202 || data.status === 'scanning') {
+        setMsg('Vulnerability & update scan running in background...');
+        onJobStarted?.();
         return;
       }
       setReport(data);
       setTrivyAvailable(Boolean(data.trivy_available));
+      setScanning(false);
     } catch (err) {
       setErrorMsg(
         err instanceof Error
           ? `Scan request failed: ${err.message}`
           : 'Scan request failed or timed out. Please try again.'
       );
-    } finally {
       setScanning(false);
     }
   };
@@ -75,16 +102,22 @@ export function ScannerView() {
     try {
       const res = await apiFetch('/api/v1/security/install-trivy', { method: 'POST' });
       const data = await res.json();
-      if (res.ok) {
-        setTrivyAvailable(true);
-        setMsg('Trivy installed! Running vulnerability scan...');
-        await runScan();
-      } else {
+      if (!res.ok) {
         setErrorMsg(`Trivy install failed: ${data.error || 'Unknown error'}`);
+        setInstallingTrivy(false);
+        return;
       }
+      if (res.status === 202 || data.status === 'installing') {
+        setMsg('Installing Trivy CVE scanner in background...');
+        onJobStarted?.();
+        return;
+      }
+      setTrivyAvailable(true);
+      setInstallingTrivy(false);
+      setMsg('Trivy installed! Running vulnerability scan...');
+      await runScan();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Trivy install request failed.');
-    } finally {
       setInstallingTrivy(false);
     }
   };

@@ -312,6 +312,27 @@ func (p *Provisioner) ControlStack(name, action string) error {
 	return nil
 }
 
+// DeleteStack stops and removes containers, deletes the stack directory, and removes the DB record.
+func (p *Provisioner) DeleteStack(name string) error {
+	cleanName := sanitizeName(name)
+	if cleanName == "" {
+		return fmt.Errorf("invalid stack name")
+	}
+	stackDir := filepath.Join(p.BaseDir, cleanName)
+	composePath := filepath.Join(stackDir, "docker-compose.yml")
+	if _, err := os.Stat(composePath); err == nil {
+		_ = exec.Command("docker", "compose", "-f", composePath, "down", "--volumes", "--remove-orphans").Run()
+	}
+	_ = os.RemoveAll(stackDir)
+
+	p.jobsMu.Lock()
+	delete(p.jobs, cleanName)
+	p.jobsMu.Unlock()
+
+	_, err := p.DB.Exec(`DELETE FROM stacks WHERE name = ? OR name = ?`, cleanName, name)
+	return err
+}
+
 // StackLogs returns the recent container stdout/stderr logs for a deployed stack.
 func (p *Provisioner) StackLogs(name string, tail int) (string, error) {
 	if tail <= 0 || tail > 500 {
@@ -330,13 +351,7 @@ func (p *Provisioner) StackLogs(name string, tail int) (string, error) {
 }
 
 func (p *Provisioner) ListStacks() ([]StackRecord, error) {
-	rows, err := p.DB.Query(`SELECT id, name, template, compose_path, host_port, db_name, db_user, domain, status, created_at FROM stacks ORDER BY created_at DESC`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	// Map upstream port -> domain from sites table
+	// Map upstream port -> domain from sites table first (single SQLite connection in pool!)
 	siteByTarget := map[string]string{}
 	if sRows, sErr := p.DB.Query(`SELECT domain, upstream_target FROM sites`); sErr == nil {
 		for sRows.Next() {
@@ -347,6 +362,12 @@ func (p *Provisioner) ListStacks() ([]StackRecord, error) {
 		}
 		sRows.Close()
 	}
+
+	rows, err := p.DB.Query(`SELECT id, name, template, compose_path, host_port, db_name, db_user, domain, status, created_at FROM stacks ORDER BY created_at DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
 
 	var stacks []StackRecord
 	for rows.Next() {

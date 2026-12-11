@@ -11,6 +11,7 @@ import {
   Play,
   RotateCw,
   Square,
+  Trash2,
   UserPlus,
   Workflow,
   X,
@@ -269,6 +270,22 @@ export function StackDetailView({
     const data = await res.json();
     setFeedback(res.ok ? `Stack '${name}' ${action} succeeded.` : `Action failed: ${data.error}`);
     await loadStacks();
+  };
+
+  const deleteStack = async (name: string) => {
+    if (!window.confirm(`Delete stack '${name}' and remove its containers and volumes? This cannot be undone.`)) {
+      return;
+    }
+    setFeedback(null);
+    const res = await apiFetch(`/api/v1/stacks/${encodeURIComponent(name)}`, { method: 'DELETE' });
+    const data = await res.json();
+    if (res.ok) {
+      setFeedback(`Deleting stack '${name}' in background...`);
+      onDeployStarted?.();
+      await loadStacks();
+    } else {
+      setFeedback(`Delete failed: ${data.error}`);
+    }
   };
 
   const openLogs = async (name: string) => {
@@ -609,6 +626,14 @@ export function StackDetailView({
                       >
                         <Square className="w-3 h-3" />
                         <span>Stop</span>
+                      </button>
+                      <button
+                        onClick={() => deleteStack(st.name)}
+                        className="flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-rose-600/40 text-rose-300"
+                        title="Delete stack and containers"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        <span>Delete</span>
                       </button>
                     </div>
                   </div>

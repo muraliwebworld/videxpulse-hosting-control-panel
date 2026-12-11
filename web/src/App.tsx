@@ -44,6 +44,7 @@ import { ScannerView } from './components/ScannerView';
 import { AICopilotDrawer } from './components/AICopilotDrawer';
 
 interface SystemInfo {
+  version?: string;
   os: { id: string; family: string; pretty_name: string };
   cpu_arch: string;
   services: Record<string, string>;
@@ -172,7 +173,7 @@ export function App() {
   const fetchJobs = async () => {
     if (!token) return;
     try {
-      const res = await apiFetch('/api/v1/stacks/jobs');
+      const res = await apiFetch('/api/v1/jobs');
       if (res.ok) {
         const data = await res.json();
         setDeployJobs(data.jobs || []);
@@ -221,7 +222,9 @@ export function App() {
               VidexPulse <span className="text-xs font-normal text-slate-400">Control Panel</span>
             </h1>
             <p className="text-xs text-slate-400">
-              {sysInfo ? `${sysInfo.os.pretty_name} • ${sysInfo.cpu_arch}` : 'Connecting to daemon...'}
+              {sysInfo
+                ? `${sysInfo.os.pretty_name} • ${sysInfo.cpu_arch}${sysInfo.version ? ` • ${sysInfo.version}` : ''}`
+                : 'Connecting to daemon...'}
             </p>
           </div>
         </div>
@@ -422,7 +425,7 @@ export function App() {
           {tab === 'ftp' && <FTPView onOpenFiles={(p) => navigate('files', `?path=${encodeURIComponent(p)}`)} />}
           {tab === 'ssl' && <SSLStatusView />}
           {tab === 'visitors' && <VisitorsView />}
-          {tab === 'scanner' && <ScannerView />}
+          {tab === 'scanner' && <ScannerView onJobStarted={fetchJobs} />}
           {tab === 'backups' && <BackupsView />}
           {tab === 'events' && <EventsView />}
           {tab === 'users' && <UsersView />}

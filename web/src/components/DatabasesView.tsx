@@ -61,6 +61,15 @@ export function DatabasesView({
       body: JSON.stringify({ container, database: newDB.trim() }),
     });
     const data = await res.json();
+    if (res.status === 202 || data.status === 'creating') {
+      setMsg(`Creating database '${newDB}' in background...`);
+      setNewDB('');
+      onDeployStarted?.();
+      setTimeout(() => {
+        loadDatabases();
+      }, 2500);
+      return;
+    }
     setMsg(res.ok ? `Database '${newDB}' created.` : `Error: ${data.error}`);
     if (res.ok) {
       setNewDB('');
