@@ -237,6 +237,7 @@ func (a *App) StartServer(jwtSecret string) {
 
 			// Docker Stacks & Background Jobs
 			r.Get("/jobs", a.handleListAllJobs)
+			r.Post("/jobs/dismiss", a.handleDismissJob)
 			r.Get("/stacks", a.handleListStacks)
 			r.Get("/stacks/jobs", a.handleListStackJobs)
 			r.Post("/stacks/deploy", a.handleDeployStack)
@@ -272,6 +273,7 @@ func (a *App) StartServer(jwtSecret string) {
 			r.Post("/users/{id}/reset-2fa", a.handleResetUser2FA)
 			r.Get("/databases", a.handleListDatabases)
 			r.Post("/databases", a.handleCreateDatabase)
+			r.Delete("/databases", a.handleDeleteDatabase)
 			r.Post("/databases/password", a.handleUpdateDatabasePassword)
 			r.Get("/ftp/users", a.handleListFTPUsers)
 			r.Post("/ftp/users", a.handleCreateFTPUser)
@@ -636,15 +638,42 @@ func (a *App) isBgJobRunning(name string) bool {
 
 func (a *App) handleListAllJobs(w http.ResponseWriter, r *http.Request) {
 	jobs := a.Docker.ListDeployJobs()
+	cutoff := time.Now().UTC().Add(-2 * time.Minute)
 	a.bgMu.RLock()
 	for _, j := range a.bgJobs {
-		cp := *j
-		jobs = append(jobs, cp)
+		if j.Status == "deploying" {
+			cp := *j
+			jobs = append(jobs, cp)
+			continue
+		}
+		if j.FinishedAt != "" {
+			if t, err := time.Parse(time.RFC3339, j.FinishedAt); err == nil && t.After(cutoff) {
+				cp := *j
+				jobs = append(jobs, cp)
+			}
+		}
 	}
 	a.bgMu.RUnlock()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"jobs": jobs,
 	})
+}
+
+func (a *App) handleDismissJob(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name string `json:"name"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Name == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "job name is required"})
+		return
+	}
+	a.Docker.DismissJob(req.Name)
+	a.bgMu.Lock()
+	if j, ok := a.bgJobs[req.Name]; ok && j.Status != "deploying" {
+		delete(a.bgJobs, req.Name)
+	}
+	a.bgMu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]string{"status": "dismissed"})
 }
 
 func (a *App) handleDeleteStack(w http.ResponseWriter, r *http.Request) {
@@ -1261,7 +1290,7 @@ func (a *App) handleUpdateDatabasePassword(w http.ResponseWriter, r *http.Reques
 	}
 	escapedPass := strings.ReplaceAll(req.Password, "'", "''")
 	sqlStmt := fmt.Sprintf("ALTER USER IF EXISTS '%s'@'%%' IDENTIFIED BY '%s'; ALTER USER IF EXISTS '%s'@'localhost' IDENTIFIED BY '%s'; FLUSH PRIVILEGES;", cleanUser, escapedPass, cleanUser, escapedPass)
-	cmd := exec.Command("docker", "exec", req.Container, "sh", "-c", fmt.Sprintf(`mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" -e %q 2>/dev/null || mysql -uroot -p"$MYSQL_ROOT_PASSWORD" -e %q`, sqlStmt, sqlStmt))
+	cmd := exec.Command("docker", "exec", "-e", "VX_SQL="+sqlStmt, req.Container, "sh", "-c", `mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" -e "$VX_SQL" 2>/dev/null || mysql -uroot -p"$MYSQL_ROOT_PASSWORD" -e "$VX_SQL"`)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": strings.TrimSpace(string(out))})
 		return
@@ -1352,12 +1381,16 @@ func (a *App) handleCreateDatabase(w http.ResponseWriter, r *http.Request) {
 		}
 		return -1
 	}, req.Database)
+	if cleanDB == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "database name must contain letters, numbers, or underscores"})
+		return
+	}
 	sqlStmt := "CREATE DATABASE IF NOT EXISTS `" + cleanDB + "`;"
 	jobKey := "db-" + cleanDB
 	job := a.startBgJob(jobKey, "database", fmt.Sprintf("Creating database '%s' in %s...", cleanDB, req.Container))
 	actor := auth.ActorFromContext(r)
 	go func() {
-		cmd := exec.Command("docker", "exec", req.Container, "sh", "-c", fmt.Sprintf(`mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" -e %q`, sqlStmt))
+		cmd := exec.Command("docker", "exec", "-e", "VX_SQL="+sqlStmt, req.Container, "sh", "-c", `mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" -e "$VX_SQL" 2>/dev/null || mysql -uroot -p"$MYSQL_ROOT_PASSWORD" -e "$VX_SQL"`)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			a.finishBgJob(jobKey, "failed", fmt.Sprintf("Create database '%s' failed: %s", cleanDB, strings.TrimSpace(string(out))))
 			return
@@ -1366,6 +1399,52 @@ func (a *App) handleCreateDatabase(w http.ResponseWriter, r *http.Request) {
 		a.finishBgJob(jobKey, "running", fmt.Sprintf("Database '%s' created", cleanDB))
 	}()
 	writeJSON(w, http.StatusAccepted, map[string]any{"status": "creating", "database": cleanDB, "job": job})
+}
+
+func (a *App) handleDeleteDatabase(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Container string `json:"container"`
+		Database  string `json:"database"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	if req.Container == "" {
+		req.Container = r.URL.Query().Get("container")
+	}
+	if req.Database == "" {
+		req.Database = r.URL.Query().Get("database")
+	}
+	if req.Container == "" || req.Database == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "container and database are required"})
+		return
+	}
+	cleanDB := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' {
+			return r
+		}
+		return -1
+	}, req.Database)
+	switch cleanDB {
+	case "", "mysql", "information_schema", "performance_schema", "sys":
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "cannot delete system or invalid database"})
+		return
+	}
+
+	var stackName string
+	if err := a.DB.QueryRow(`SELECT name FROM stacks WHERE db_name = ? LIMIT 1`, cleanDB).Scan(&stackName); err == nil && stackName != "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error": fmt.Sprintf("Database '%s' belongs to stack '%s'. Delete that stack in AI & App Stacks to remove its database.", cleanDB, stackName),
+		})
+		return
+	}
+
+	sqlStmt := "DROP DATABASE IF EXISTS `" + cleanDB + "`;"
+	cmd := exec.Command("docker", "exec", "-e", "VX_SQL="+sqlStmt, req.Container, "sh", "-c", `mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" -e "$VX_SQL" 2>/dev/null || mysql -uroot -p"$MYSQL_ROOT_PASSWORD" -e "$VX_SQL"`)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": strings.TrimSpace(string(out))})
+		return
+	}
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "database.delete", cleanDB, req.Container)
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted", "database": cleanDB})
 }
 
 func (a *App) handleVisitors(w http.ResponseWriter, r *http.Request) {

@@ -9,6 +9,8 @@ import {
   Plus,
   RefreshCw,
   RotateCw,
+  Square,
+  Trash2,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 
@@ -27,6 +29,7 @@ export function DatabasesView({
   onDeployStarted?: () => void;
 }) {
   const [databases, setDatabases] = useState<DBItem[]>([]);
+  const [containers, setContainers] = useState<string[]>([]);
   const [pmaRunning, setPmaRunning] = useState(false);
   const [pmaDomain, setPmaDomain] = useState('');
   const [container, setContainer] = useState('');
@@ -39,11 +42,15 @@ export function DatabasesView({
     const res = await apiFetch('/api/v1/databases');
     if (res.ok) {
       const data = await res.json();
+      const list: string[] = data.containers || [];
       setDatabases(data.databases || []);
+      setContainers(list);
       setPmaRunning(!!data.phpmyadmin_running);
       setPmaDomain(data.phpmyadmin_domain || '');
-      if (!container && data.containers?.length > 0) {
-        setContainer(data.containers[0]);
+      if (list.length > 0 && (!container || !list.includes(container))) {
+        setContainer(list[0]);
+      } else if (list.length === 0) {
+        setContainer('');
       }
     }
   };
@@ -97,6 +104,48 @@ export function DatabasesView({
       }
     } finally {
       setBusy(false);
+    }
+  };
+
+  const stopPMA = async () => {
+    setBusy(true);
+    setMsg('');
+    try {
+      const res = await apiFetch('/api/v1/stacks/phpmyadmin/stop', { method: 'POST' });
+      const data = await res.json();
+      if (res.ok) {
+        onDeployStarted?.();
+        setMsg('Stopping phpMyAdmin container in background...');
+        setTimeout(() => {
+          loadDatabases();
+        }, 2500);
+      } else {
+        setMsg(`Failed to stop phpMyAdmin: ${data.error}`);
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const deleteDB = async (dbContainer: string, dbName: string, stackName?: string) => {
+    if (stackName) {
+      setMsg(
+        `Database '${dbName}' belongs to stack '${stackName}'. To remove it, delete the '${stackName}' stack in AI & App Stacks.`
+      );
+      return;
+    }
+    if (!window.confirm(`Delete standalone database '${dbName}' from '${dbContainer}'? All data in it will be permanently lost.`)) {
+      return;
+    }
+    setMsg('');
+    const res = await apiFetch('/api/v1/databases', {
+      method: 'DELETE',
+      body: JSON.stringify({ container: dbContainer, database: dbName }),
+    });
+    const data = await res.json();
+    setMsg(res.ok ? `Database '${dbName}' deleted.` : `Error: ${data.error}`);
+    if (res.ok) {
+      await loadDatabases();
     }
   };
 
@@ -168,6 +217,17 @@ export function DatabasesView({
               <span>{busy ? 'Deploying phpMyAdmin...' : 'Deploy phpMyAdmin'}</span>
             </button>
           )}
+          {pmaRunning && (
+            <button
+              type="button"
+              onClick={stopPMA}
+              disabled={busy}
+              className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-rose-600/20 border border-rose-500/30 hover:bg-rose-600/30 text-xs font-medium text-rose-200 disabled:opacity-50"
+            >
+              <Square className="w-3.5 h-3.5" />
+              <span>Stop phpMyAdmin</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -187,32 +247,48 @@ export function DatabasesView({
         </div>
       )}
 
-      <form onSubmit={createDB} className="bg-slate-900 border border-slate-800 rounded-xl p-4 flex flex-wrap gap-3 items-end text-xs">
-        <div>
-          <label className="block text-slate-400 mb-1">MariaDB Container</label>
-          <input
-            type="text"
-            value={container}
-            onChange={(e) => setContainer(e.target.value)}
-            placeholder="wordpress-db-1"
-            className="px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-white"
-          />
+      <form onSubmit={createDB} className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-2.5 text-xs">
+        <div className="flex flex-wrap gap-3 items-end">
+          <div className="min-w-[220px]">
+            <label className="block text-slate-400 mb-1">MariaDB Container</label>
+            <select
+              value={container}
+              onChange={(e) => setContainer(e.target.value)}
+              className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-white font-mono"
+            >
+              {containers.length === 0 ? (
+                <option value="">No MariaDB container running</option>
+              ) : (
+                containers.map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))
+              )}
+            </select>
+          </div>
+          <div className="flex-1 min-w-[200px]">
+            <label className="block text-slate-400 mb-1">New Database Name</label>
+            <input
+              type="text"
+              required
+              value={newDB}
+              onChange={(e) => setNewDB(e.target.value)}
+              placeholder="my_app_db"
+              className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-white"
+            />
+          </div>
+          <button
+            disabled={!container}
+            className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-medium"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>Create Database</span>
+          </button>
         </div>
-        <div className="flex-1 min-w-[200px]">
-          <label className="block text-slate-400 mb-1">New Database Name</label>
-          <input
-            type="text"
-            required
-            value={newDB}
-            onChange={(e) => setNewDB(e.target.value)}
-            placeholder="my_app_db"
-            className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-white"
-          />
-        </div>
-        <button className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium">
-          <Plus className="w-3.5 h-3.5" />
-          <span>Create Database</span>
-        </button>
+        <p className="text-[11px] text-slate-500">
+          You can host multiple standalone or Native App databases inside any running MariaDB container. Databases created by a WordPress stack are removed automatically when you delete that stack.
+        </p>
       </form>
 
       {msg && <p className="text-xs text-indigo-300">{msg}</p>}
@@ -296,6 +372,24 @@ export function DatabasesView({
                     >
                       <Info className="w-3.5 h-3.5" />
                       <span>Connection Info</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => deleteDB(d.container, d.database, d.stack_name)}
+                      title={
+                        d.stack_name
+                          ? `Managed by stack '${d.stack_name}' — delete the stack in AI & App Stacks to remove this database`
+                          : 'Delete standalone database'
+                      }
+                      className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg ${
+                        d.stack_name
+                          ? 'bg-slate-800/60 text-slate-500 hover:text-amber-300'
+                          : 'bg-slate-800 hover:bg-rose-600/40 text-rose-300'
+                      }`}
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Delete</span>
                     </button>
                   </div>
                 </div>

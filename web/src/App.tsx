@@ -131,7 +131,35 @@ export function App() {
   const [sysInfo, setSysInfo] = useState<SystemInfo | null>(null);
   const [copilotOpen, setCopilotOpen] = useState(false);
   const [deployJobs, setDeployJobs] = useState<DeployJob[]>([]);
-  const [dismissedJobKeys, setDismissedJobKeys] = useState<Record<string, boolean>>({});
+  const [dismissedJobKeys, setDismissedJobKeys] = useState<Record<string, boolean>>(() => {
+    try {
+      const saved = localStorage.getItem('vxpanel_dismissed_jobs');
+      return saved ? JSON.parse(saved) : {};
+    } catch {
+      return {};
+    }
+  });
+
+  const dismissJob = async (j: DeployJob) => {
+    const key = `${j.name}:${j.started_at}:${j.status}`;
+    setDismissedJobKeys((prev) => {
+      const next = { ...prev, [key]: true };
+      try {
+        localStorage.setItem('vxpanel_dismissed_jobs', JSON.stringify(next));
+      } catch {
+        // ignore storage quota errors
+      }
+      return next;
+    });
+    try {
+      await apiFetch('/api/v1/jobs/dismiss', {
+        method: 'POST',
+        body: JSON.stringify({ name: j.name }),
+      });
+    } catch {
+      // ignore transient error
+    }
+  };
 
   const navigate = (nextTab: TabKey, query = '') => {
     setTab(nextTab);
@@ -304,12 +332,7 @@ export function App() {
               {j.status !== 'deploying' && (
                 <button
                   type="button"
-                  onClick={() =>
-                    setDismissedJobKeys((prev) => ({
-                      ...prev,
-                      [`${j.name}:${j.started_at}:${j.status}`]: true,
-                    }))
-                  }
+                  onClick={() => dismissJob(j)}
                   className="text-[11px] underline opacity-80 hover:opacity-100"
                 >
                   Dismiss

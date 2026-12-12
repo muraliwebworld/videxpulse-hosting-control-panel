@@ -37,6 +37,9 @@ type DeployRequest struct {
 	ContainerPort int               `json:"container_port"` // For custom image
 	Image         string            `json:"image"`          // For custom image
 	CustomCompose string            `json:"custom_compose"` // Raw docker-compose.yml
+	GitURL        string            `json:"git_url"`        // Optional GitHub/Git repository URL
+	GitBranch     string            `json:"git_branch"`     // Optional branch name
+	ComposeFile   string            `json:"compose_file"`   // Optional compose file path in repo
 	DBName        string            `json:"db_name"`        // Optional custom DB name
 	DBUser        string            `json:"db_user"`        // Optional custom DB user
 	DBPassword    string            `json:"db_password"`    // Optional custom DB password
@@ -144,7 +147,63 @@ func (p *Provisioner) prepareStack(req DeployRequest) (string, string, error) {
 	composePath := filepath.Join(stackDir, "docker-compose.yml")
 
 	if req.Template == TemplateCustom {
-		if strings.TrimSpace(req.CustomCompose) != "" {
+		if strings.TrimSpace(req.GitURL) != "" {
+			repoDir := filepath.Join(stackDir, "repo")
+			if _, statErr := os.Stat(filepath.Join(repoDir, ".git")); statErr == nil {
+				pullCmd := exec.Command("git", "-C", repoDir, "pull", "--ff-only")
+				if out, err := pullCmd.CombinedOutput(); err != nil {
+					return "", "", fmt.Errorf("git pull failed: %w (%s)", err, strings.TrimSpace(string(out)))
+				}
+			} else {
+				_ = os.RemoveAll(repoDir)
+				cloneArgs := []string{"clone", "--depth", "1"}
+				if br := strings.TrimSpace(req.GitBranch); br != "" {
+					cloneArgs = append(cloneArgs, "-b", br)
+				}
+				cloneArgs = append(cloneArgs, strings.TrimSpace(req.GitURL), repoDir)
+				cloneCmd := exec.Command("git", cloneArgs...)
+				if out, err := cloneCmd.CombinedOutput(); err != nil {
+					return "", "", fmt.Errorf("git clone failed: %w (%s)", err, strings.TrimSpace(string(out)))
+				}
+			}
+
+			candidates := []string{}
+			if cf := strings.TrimSpace(req.ComposeFile); cf != "" {
+				candidates = append(candidates, cf)
+			}
+			candidates = append(candidates, "docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml")
+			foundCompose := ""
+			for _, c := range candidates {
+				pCandidate := filepath.Join(repoDir, c)
+				if _, err := os.Stat(pCandidate); err == nil {
+					foundCompose = pCandidate
+					break
+				}
+			}
+			if foundCompose != "" {
+				composePath = foundCompose
+			} else if _, err := os.Stat(filepath.Join(repoDir, "Dockerfile")); err == nil {
+				generated := fmt.Sprintf(`services:
+  app:
+    build: ./repo
+    container_name: vxpanel_%s
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:%d:%d"
+    networks:
+      - videxpulse_net
+
+networks:
+  videxpulse_net:
+    external: true
+`, cleanName, req.HostPort, req.ContainerPort)
+				if err := os.WriteFile(composePath, []byte(generated), 0600); err != nil {
+					return "", "", fmt.Errorf("write generated docker-compose.yml: %w", err)
+				}
+			} else {
+				return "", "", fmt.Errorf("no docker-compose.yml or Dockerfile found in repository")
+			}
+		} else if strings.TrimSpace(req.CustomCompose) != "" {
 			if err := os.WriteFile(composePath, []byte(req.CustomCompose), 0600); err != nil {
 				return "", "", fmt.Errorf("write custom docker-compose.yml: %w", err)
 			}
@@ -255,7 +314,7 @@ func (p *Provisioner) DeployAsync(req DeployRequest) (DeployJob, error) {
 	p.jobsMu.Unlock()
 
 	go func(name, tpl, cPath string) {
-		cmd := exec.Command("docker", "compose", "-f", cPath, "up", "-d", "--remove-orphans")
+		cmd := exec.Command("docker", "compose", "-f", cPath, "up", "-d", "--build", "--remove-orphans")
 		out, runErr := cmd.CombinedOutput()
 		finished := time.Now().UTC().Format(time.RFC3339)
 
@@ -314,6 +373,15 @@ func (p *Provisioner) ListDeployJobs() []DeployJob {
 		}
 	}
 	return out
+}
+
+// DismissJob removes a finished deploy job from the in-memory list.
+func (p *Provisioner) DismissJob(name string) {
+	p.jobsMu.Lock()
+	defer p.jobsMu.Unlock()
+	if j, ok := p.jobs[name]; ok && j.Status != "deploying" {
+		delete(p.jobs, name)
+	}
 }
 
 func (p *Provisioner) ControlStack(name, action string) error {

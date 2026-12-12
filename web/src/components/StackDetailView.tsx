@@ -105,7 +105,7 @@ export function StackDetailView({
   category: StackCategory;
   onNavigate?: (tab: string, query?: string) => void;
   onDeployStarted?: () => void;
-  activeJobs?: Array<{ name: string; status: string; message?: string }>;
+  activeJobs?: Array<{ name: string; template?: string; status: string; message?: string }>;
 }) {
   const meta = CATEGORY_META[category];
   const [deploying, setDeploying] = useState<string | null>(null);
@@ -127,9 +127,12 @@ export function StackDetailView({
   const [wpDomain, setWpDomain] = useState('');
 
   // Custom Docker state
-  const [customMode, setCustomMode] = useState<'image' | 'compose'>('image');
+  const [customMode, setCustomMode] = useState<'image' | 'compose' | 'github'>('image');
   const [customName, setCustomName] = useState('');
   const [customImage, setCustomImage] = useState('');
+  const [gitUrl, setGitUrl] = useState('');
+  const [gitBranch, setGitBranch] = useState('');
+  const [gitComposeFile, setGitComposeFile] = useState('');
   const [hostPort, setHostPort] = useState(3001);
   const [containerPort, setContainerPort] = useState(3000);
   const [customCompose, setCustomCompose] = useState(
@@ -246,6 +249,9 @@ export function StackDetailView({
           host_port: Number(hostPort),
           container_port: Number(containerPort),
           custom_compose: customMode === 'compose' ? customCompose : '',
+          git_url: customMode === 'github' ? gitUrl.trim() : '',
+          git_branch: customMode === 'github' ? gitBranch.trim() : '',
+          compose_file: customMode === 'github' ? gitComposeFile.trim() : '',
         }),
       });
       const data = await res.json();
@@ -497,6 +503,13 @@ export function StackDetailView({
                 >
                   docker-compose.yml
                 </button>
+                <button
+                  type="button"
+                  onClick={() => setCustomMode('github')}
+                  className={`px-3 py-1 rounded-md ${customMode === 'github' ? 'bg-indigo-600 text-white' : 'text-slate-400'}`}
+                >
+                  GitHub Repo
+                </button>
               </div>
             </div>
 
@@ -557,6 +570,60 @@ export function StackDetailView({
                 spellCheck={false}
                 className="w-full p-3 rounded-lg bg-slate-950 border border-slate-800 font-mono text-xs text-slate-100"
               />
+            )}
+
+            {customMode === 'github' && (
+              <div className="grid grid-cols-1 md:grid-cols-4 gap-3 text-xs">
+                <div className="md:col-span-2">
+                  <label className="block text-slate-400 mb-1">GitHub Repository URL</label>
+                  <input
+                    type="url"
+                    required
+                    placeholder="https://github.com/username/my-docker-app.git"
+                    value={gitUrl}
+                    onChange={(e) => setGitUrl(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-400 mb-1">Branch (optional)</label>
+                  <input
+                    type="text"
+                    placeholder="main"
+                    value={gitBranch}
+                    onChange={(e) => setGitBranch(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-400 mb-1">Compose File (optional)</label>
+                  <input
+                    type="text"
+                    placeholder="docker-compose.yml"
+                    value={gitComposeFile}
+                    onChange={(e) => setGitComposeFile(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-400 mb-1">Host Port (if Dockerfile)</label>
+                  <input
+                    type="number"
+                    value={hostPort}
+                    onChange={(e) => setHostPort(Number(e.target.value))}
+                    className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-400 mb-1">Container Port (if Dockerfile)</label>
+                  <input
+                    type="number"
+                    value={containerPort}
+                    onChange={(e) => setContainerPort(Number(e.target.value))}
+                    className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-white"
+                  />
+                </div>
+              </div>
             )}
 
             <button
@@ -623,9 +690,11 @@ export function StackDetailView({
 
                     <div className="flex items-center gap-1.5">
                       {(() => {
-                        const busy = activeJobs.some(
+                        const activeJob = activeJobs.find(
                           (j) => (j.name === `ctl-${st.name}` || j.name === `delete-${st.name}`) && j.status === 'deploying'
                         );
+                        const busy = Boolean(activeJob);
+                        const activeAction = activeJob?.template?.replace('stack-', '') || '';
                         return (
                           <>
                             <button
@@ -633,24 +702,32 @@ export function StackDetailView({
                               onClick={() => controlStack(st.name, 'start')}
                               className="flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-emerald-600/30 disabled:opacity-50 text-slate-200"
                             >
-                              <Play className="w-3 h-3" />
-                              <span>Start</span>
+                              {activeAction === 'start' ? (
+                                <RotateCw className="w-3 h-3 animate-spin text-emerald-400" />
+                              ) : (
+                                <Play className="w-3 h-3" />
+                              )}
+                              <span>{activeAction === 'start' ? 'Starting...' : 'Start'}</span>
                             </button>
                             <button
                               disabled={busy}
                               onClick={() => controlStack(st.name, 'restart')}
                               className="flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200"
                             >
-                              <RotateCw className={`w-3 h-3 ${busy ? 'animate-spin' : ''}`} />
-                              <span>Restart</span>
+                              <RotateCw className={`w-3 h-3 ${activeAction === 'restart' ? 'animate-spin text-indigo-400' : ''}`} />
+                              <span>{activeAction === 'restart' ? 'Restarting...' : 'Restart'}</span>
                             </button>
                             <button
                               disabled={busy}
                               onClick={() => controlStack(st.name, 'stop')}
                               className="flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-rose-600/30 disabled:opacity-50 text-slate-200"
                             >
-                              <Square className="w-3 h-3" />
-                              <span>Stop</span>
+                              {activeAction === 'stop' ? (
+                                <RotateCw className="w-3 h-3 animate-spin text-amber-400" />
+                              ) : (
+                                <Square className="w-3 h-3" />
+                              )}
+                              <span>{activeAction === 'stop' ? 'Stopping...' : 'Stop'}</span>
                             </button>
                             <button
                               disabled={busy}
@@ -658,8 +735,12 @@ export function StackDetailView({
                               className="flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-rose-600/40 disabled:opacity-50 text-rose-300"
                               title="Delete stack and containers"
                             >
-                              <Trash2 className="w-3 h-3" />
-                              <span>Delete</span>
+                              {activeAction === 'delete' ? (
+                                <RotateCw className="w-3 h-3 animate-spin text-rose-400" />
+                              ) : (
+                                <Trash2 className="w-3 h-3" />
+                              )}
+                              <span>{activeAction === 'delete' ? 'Deleting...' : 'Delete'}</span>
                             </button>
                           </>
                         );
