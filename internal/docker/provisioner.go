@@ -6,6 +6,8 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"fmt"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -270,8 +272,22 @@ func (p *Provisioner) DeployAsync(req DeployRequest) (DeployJob, error) {
 			j.Message = fmt.Sprintf("Deploy '%s' failed: %s", name, strings.TrimSpace(string(out)))
 			_, _ = p.DB.Exec(`UPDATE stacks SET status = 'failed' WHERE name = ?`, name)
 		} else {
+			var hostPort int
+			_ = p.DB.QueryRow(`SELECT host_port FROM stacks WHERE name = ?`, name).Scan(&hostPort)
+			if hostPort > 0 {
+				j.Message = fmt.Sprintf("Containers started; waiting for '%s' on 127.0.0.1:%d to become ready...", name, hostPort)
+				p.jobsMu.Unlock()
+				waitForPortReady(hostPort, 90*time.Second)
+				p.jobsMu.Lock()
+				j = p.jobs[name]
+				if j == nil {
+					j = &DeployJob{Name: name, Template: tpl, ComposePath: cPath}
+					p.jobs[name] = j
+				}
+			}
+			j.FinishedAt = time.Now().UTC().Format(time.RFC3339)
 			j.Status = "running"
-			j.Message = fmt.Sprintf("Stack '%s' (%s) is running.", name, tpl)
+			j.Message = fmt.Sprintf("Stack '%s' (%s) is running and ready.", name, tpl)
 			_, _ = p.DB.Exec(`UPDATE stacks SET status = 'running' WHERE name = ?`, name)
 		}
 	}(cleanName, string(req.Template), composePath)
@@ -327,8 +343,42 @@ func (p *Provisioner) ControlStack(name, action string) error {
 		return fmt.Errorf("docker compose %s failed: %w (%s)", action, err, strings.TrimSpace(string(out)))
 	}
 
+	if action == "start" || action == "restart" {
+		var hostPort int
+		_ = p.DB.QueryRow(`SELECT host_port FROM stacks WHERE name = ?`, name).Scan(&hostPort)
+		if hostPort > 0 {
+			waitForPortReady(hostPort, 60*time.Second)
+		}
+	}
+
 	_, _ = p.DB.Exec(`UPDATE stacks SET status = ? WHERE name = ?`, newStatus, name)
 	return nil
+}
+
+func waitForPortReady(port int, timeout time.Duration) {
+	if port <= 0 {
+		return
+	}
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	url := fmt.Sprintf("http://127.0.0.1:%d/", port)
+	client := &http.Client{Timeout: 1500 * time.Millisecond}
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		resp, err := client.Get(url)
+		if err == nil {
+			_ = resp.Body.Close()
+			return
+		}
+		// Fallback for non-HTTP TCP services: ensure socket accepts without immediate EOF
+		if conn, dialErr := net.DialTimeout("tcp", addr, 1*time.Second); dialErr == nil {
+			_ = conn.Close()
+			// Give HTTP servers a chance to respond before assuming raw TCP
+			if !strings.Contains(err.Error(), "EOF") && !strings.Contains(err.Error(), "connection reset") {
+				return
+			}
+		}
+		time.Sleep(1500 * time.Millisecond)
+	}
 }
 
 // ensureN8NPerms ensures n8n_data is owned by UID/GID 1000 (the node user inside n8nio/n8n).
@@ -478,7 +528,7 @@ services:
       EXECUTIONS_DATA_MAX_AGE: "72"
       N8N_DIAGNOSTICS_ENABLED: "false"
       N8N_PERSONALIZATION_ENABLED: "false"
-      N8N_RUNNERS_ENABLED: "true"
+      N8N_PROXY_HOPS: "1"
     volumes:
       - ./n8n_data:/home/node/.n8n
     networks:
@@ -547,7 +597,7 @@ services:
       {{- end }}
       EXECUTIONS_DATA_PRUNE: "true"
       EXECUTIONS_DATA_MAX_AGE: "168"
-      N8N_RUNNERS_ENABLED: "true"
+      N8N_PROXY_HOPS: "1"
       OFFLOAD_MANUAL_EXECUTIONS_TO_WORKERS: "true"
     volumes:
       - ./n8n_data:/home/node/.n8n
