@@ -12,24 +12,72 @@ interface SiteRecord {
   status: string;
 }
 
+interface StackItem {
+  name: string;
+  template: string;
+  host_port?: number;
+  status: string;
+}
+
+interface NativeAppItem {
+  name: string;
+  runtime: string;
+  port?: number;
+  status: string;
+}
+
+type ProxyCategory = 'n8n' | 'wordpress' | 'docker' | 'qdrant' | 'ollama' | 'native' | 'custom';
+
+const CATEGORY_CONFIG: Array<{
+  id: ProxyCategory;
+  label: string;
+  defaultPort: number;
+  placeholder: string;
+}> = [
+  { id: 'n8n', label: 'n8n Automation', defaultPort: 5678, placeholder: 'n8n.yourdomain.com' },
+  { id: 'wordpress', label: 'WordPress + Redis', defaultPort: 8081, placeholder: 'blog.yourdomain.com' },
+  { id: 'docker', label: 'Custom Docker Apps', defaultPort: 3000, placeholder: 'app.yourdomain.com' },
+  { id: 'qdrant', label: 'Qdrant Vector DB', defaultPort: 6333, placeholder: 'qdrant.yourdomain.com' },
+  { id: 'ollama', label: 'Ollama Local AI', defaultPort: 11434, placeholder: 'ollama.yourdomain.com' },
+  { id: 'native', label: 'Native Apps (No Docker)', defaultPort: 3100, placeholder: 'site.yourdomain.com' },
+  { id: 'custom', label: 'Custom / Panel Upstream', defaultPort: 8443, placeholder: 'panel.yourdomain.com' },
+];
+
 export function SitesView() {
   const [domain, setDomain] = useState('');
+  const [category, setCategory] = useState<ProxyCategory>('n8n');
+  const [port, setPort] = useState<string>('5678');
+  const [selectedInstance, setSelectedInstance] = useState<string>('');
   const [upstream, setUpstream] = useState('127.0.0.1:5678');
   const [engine, setEngine] = useState<'caddy' | 'nginx'>('caddy');
   const [sites, setSites] = useState<SiteRecord[]>([]);
+  const [stacks, setStacks] = useState<StackItem[]>([]);
+  const [nativeApps, setNativeApps] = useState<NativeAppItem[]>([]);
   const [status, setStatus] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [logModal, setLogModal] = useState<{ domain: string; type: 'access' | 'error'; text: string } | null>(null);
 
   const loadSites = async () => {
     try {
-      const res = await apiFetch('/api/v1/sites');
-      if (res.ok) {
-        const data = await res.json();
+      const [sitesRes, stacksRes, nativeRes] = await Promise.all([
+        apiFetch('/api/v1/sites'),
+        apiFetch('/api/v1/stacks'),
+        apiFetch('/api/v1/native-apps'),
+      ]);
+      if (sitesRes.ok) {
+        const data = await sitesRes.json();
         setSites(data.sites || []);
       } else {
-        const data = await res.json().catch(() => ({}));
-        setStatus(`Error loading sites: ${data.error || res.statusText}`);
+        const data = await sitesRes.json().catch(() => ({}));
+        setStatus(`Error loading sites: ${data.error || sitesRes.statusText}`);
+      }
+      if (stacksRes.ok) {
+        const sData = await stacksRes.json();
+        setStacks(sData.stacks || []);
+      }
+      if (nativeRes.ok) {
+        const nData = await nativeRes.json();
+        setNativeApps(nData.apps || []);
       }
     } catch {
       // ignore
@@ -39,6 +87,68 @@ export function SitesView() {
   useEffect(() => {
     loadSites();
   }, []);
+
+  const instancesForCategory = (cat: ProxyCategory) => {
+    if (cat === 'native') {
+      return nativeApps.map((a) => ({
+        name: a.name,
+        port: a.port || 3100,
+        status: a.status,
+      }));
+    }
+    const matchTemplate = (tpl: string) => {
+      if (cat === 'n8n') return tpl === 'n8n-lite' || tpl === 'n8n-queue';
+      if (cat === 'wordpress') return tpl === 'wordpress';
+      if (cat === 'docker') return tpl === 'custom' || tpl === 'phpmyadmin';
+      if (cat === 'qdrant') return tpl === 'qdrant';
+      if (cat === 'ollama') return tpl === 'ollama';
+      return false;
+    };
+    return stacks
+      .filter((s) => matchTemplate(s.template))
+      .map((s) => ({
+        name: s.name,
+        port: s.host_port || CATEGORY_CONFIG.find((c) => c.id === cat)?.defaultPort || 8081,
+        status: s.status,
+      }));
+  };
+
+  const handleCategoryChange = (nextCat: ProxyCategory) => {
+    setCategory(nextCat);
+    const matching = instancesForCategory(nextCat);
+    const cfg = CATEGORY_CONFIG.find((c) => c.id === nextCat)!;
+    if (matching.length > 0) {
+      const first = matching[0];
+      setSelectedInstance(first.name);
+      setPort(String(first.port));
+      setUpstream(`127.0.0.1:${first.port}`);
+    } else {
+      setSelectedInstance('');
+      setPort(String(cfg.defaultPort));
+      setUpstream(nextCat === 'custom' ? `https://127.0.0.1:${cfg.defaultPort}` : `127.0.0.1:${cfg.defaultPort}`);
+    }
+  };
+
+  const handleInstanceChange = (name: string) => {
+    setSelectedInstance(name);
+    const inst = instancesForCategory(category).find((i) => i.name === name);
+    if (inst) {
+      setPort(String(inst.port));
+      setUpstream(`127.0.0.1:${inst.port}`);
+    }
+  };
+
+  const handlePortChange = (nextPort: string) => {
+    const digits = nextPort.replace(/[^\d]/g, '');
+    setPort(digits);
+    if (digits) {
+      if (upstream.startsWith('https://')) {
+        setUpstream(`https://127.0.0.1:${digits}`);
+      } else {
+        setUpstream(`127.0.0.1:${digits}`);
+      }
+    }
+  };
 
   const handleAddSite = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -96,50 +206,99 @@ export function SitesView() {
         </p>
       </div>
 
-      <form onSubmit={handleAddSite} className="bg-slate-900 border border-slate-800 rounded-xl p-5 grid grid-cols-1 md:grid-cols-4 gap-4 items-end">
-        <div>
-          <label className="block text-xs text-slate-400 mb-1">Domain</label>
-          <input
-            type="text"
-            required
-            placeholder="n8n.yourdomain.com"
-            value={domain}
-            onChange={(e) => setDomain(e.target.value)}
-            className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm text-white"
-          />
+      <form onSubmit={handleAddSite} className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div>
+            <label className="block text-xs text-slate-400 mb-1">Stack / App Category</label>
+            <select
+              value={category}
+              onChange={(e) => handleCategoryChange(e.target.value as ProxyCategory)}
+              className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm text-white"
+            >
+              {CATEGORY_CONFIG.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.label}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-xs text-slate-400 mb-1">Deployed Stack / App (optional)</label>
+            <select
+              value={selectedInstance}
+              onChange={(e) => handleInstanceChange(e.target.value)}
+              className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm text-white"
+            >
+              <option value="">
+                {instancesForCategory(category).length === 0 ? 'No active stack in this category (manual port)' : 'Select deployed instance...'}
+              </option>
+              {instancesForCategory(category).map((inst) => (
+                <option key={inst.name} value={inst.name}>
+                  {inst.name} (:{inst.port} • {inst.status})
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-xs text-slate-400 mb-1">Local Port (Editable)</label>
+            <input
+              type="text"
+              inputMode="numeric"
+              placeholder="5678"
+              value={port}
+              onChange={(e) => handlePortChange(e.target.value)}
+              className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm font-mono text-white"
+            />
+          </div>
         </div>
 
-        <div>
-          <label className="block text-xs text-slate-400 mb-1">Upstream Target</label>
-          <input
-            type="text"
-            required
-            placeholder="127.0.0.1:5678"
-            value={upstream}
-            onChange={(e) => setUpstream(e.target.value)}
-            className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm text-white"
-          />
-        </div>
+        <div className="grid grid-cols-1 md:grid-cols-4 gap-4 items-end">
+          <div>
+            <label className="block text-xs text-slate-400 mb-1">Domain</label>
+            <input
+              type="text"
+              required
+              placeholder={CATEGORY_CONFIG.find((c) => c.id === category)?.placeholder || 'app.yourdomain.com'}
+              value={domain}
+              onChange={(e) => setDomain(e.target.value)}
+              className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm text-white"
+            />
+          </div>
 
-        <div>
-          <label className="block text-xs text-slate-400 mb-1">Proxy Engine</label>
-          <select
-            value={engine}
-            onChange={(e) => setEngine(e.target.value as 'caddy' | 'nginx')}
-            className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm text-white"
+          <div>
+            <label className="block text-xs text-slate-400 mb-1">Upstream Target</label>
+            <input
+              type="text"
+              required
+              placeholder="127.0.0.1:5678"
+              value={upstream}
+              onChange={(e) => setUpstream(e.target.value)}
+              className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm font-mono text-white"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs text-slate-400 mb-1">Proxy Engine</label>
+            <select
+              value={engine}
+              onChange={(e) => setEngine(e.target.value as 'caddy' | 'nginx')}
+              className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm text-white"
+            >
+              <option value="caddy">Caddy (Auto-SSL + HTTP/3)</option>
+              <option value="nginx">Nginx (Atomic Vhost)</option>
+            </select>
+          </div>
+
+          <button
+            disabled={loading}
+            className="flex items-center justify-center gap-2 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-sm font-medium text-white disabled:opacity-50"
           >
-            <option value="caddy">Caddy (Auto-SSL + HTTP/3)</option>
-            <option value="nginx">Nginx (Atomic Vhost)</option>
-          </select>
+            <Plus className="w-4 h-4" />
+            <span>{loading ? 'Applying...' : 'Deploy Route'}</span>
+          </button>
         </div>
-
-        <button
-          disabled={loading}
-          className="flex items-center justify-center gap-2 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-sm font-medium text-white disabled:opacity-50"
-        >
-          <Plus className="w-4 h-4" />
-          <span>{loading ? 'Applying...' : 'Deploy Route'}</span>
-        </button>
       </form>
 
       {status && (

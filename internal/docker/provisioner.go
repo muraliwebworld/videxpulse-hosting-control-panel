@@ -96,9 +96,18 @@ func (p *Provisioner) prepareStack(req DeployRequest) (string, string, error) {
 		req.WorkerConc = 10
 	}
 	if req.HostPort <= 0 {
-		if req.Template == TemplateN8NLite || req.Template == TemplateN8NQueue {
+		switch req.Template {
+		case TemplateN8NLite:
 			req.HostPort = 5678
-		} else {
+		case TemplateN8NQueue:
+			req.HostPort = 5679
+		case TemplateOllama:
+			req.HostPort = 11434
+		case TemplateQdrant:
+			req.HostPort = 6333
+		case TemplatePhpMyAdmin:
+			req.HostPort = 8088
+		default:
 			req.HostPort = 8081
 		}
 	}
@@ -447,7 +456,7 @@ services:
     restart: unless-stopped
     mem_limit: 900m
     ports:
-      - "127.0.0.1:5678:5678"
+      - "127.0.0.1:{{ .HostPort }}:5678"
     environment:
       DB_TYPE: sqlite
       DB_SQLITE_POOL_SIZE: "2"
@@ -517,7 +526,7 @@ services:
     image: n8nio/n8n:latest
     restart: unless-stopped
     ports:
-      - "127.0.0.1:5678:5678"
+      - "127.0.0.1:{{ .HostPort }}:5678"
     environment: &n8n_env
       DB_TYPE: postgresdb
       DB_POSTGRESDB_HOST: postgres

@@ -174,7 +174,6 @@ export function StackDetailView({
           template: templateId,
           worker_count: 2,
           worker_conc: 10,
-          host_port: 8081,
         }),
       });
       const data = await res.json();
