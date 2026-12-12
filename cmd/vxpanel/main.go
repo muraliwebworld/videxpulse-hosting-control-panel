@@ -697,12 +697,31 @@ func (a *App) handleDeployStack(w http.ResponseWriter, r *http.Request) {
 func (a *App) handleControlStack(w http.ResponseWriter, r *http.Request) {
 	name := chi.URLParam(r, "name")
 	action := chi.URLParam(r, "action")
-	if err := a.Docker.ControlStack(name, action); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	jobKey := "ctl-" + name
+	if a.isBgJobRunning(jobKey) {
+		writeJSON(w, http.StatusAccepted, map[string]any{"status": action, "stack": name, "action": action})
 		return
 	}
-	db.RecordAudit(a.DB, auth.ActorFromContext(r), "stack."+action, name, "")
-	writeJSON(w, http.StatusOK, map[string]string{"stack": name, "action": action})
+	verb := strings.ToUpper(action[:1]) + action[1:] + "ing"
+	if action == "stop" {
+		verb = "Stopping"
+	}
+	job := a.startBgJob(jobKey, "stack-"+action, fmt.Sprintf("%s stack '%s'...", verb, name))
+	actor := auth.ActorFromContext(r)
+	go func() {
+		if err := a.Docker.ControlStack(name, action); err != nil {
+			a.finishBgJob(jobKey, "failed", fmt.Sprintf("Stack '%s' %s failed: %v", name, action, err))
+			return
+		}
+		db.RecordAudit(a.DB, actor, "stack."+action, name, "")
+		a.finishBgJob(jobKey, "running", fmt.Sprintf("Stack '%s' %s completed.", name, action))
+	}()
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"status": action,
+		"stack":  name,
+		"action": action,
+		"job":    job,
+	})
 }
 
 func (a *App) handleFirewallAllow(w http.ResponseWriter, r *http.Request) {

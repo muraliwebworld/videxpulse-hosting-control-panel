@@ -96,7 +96,11 @@ func (p *Provisioner) prepareStack(req DeployRequest) (string, string, error) {
 		req.WorkerConc = 10
 	}
 	if req.HostPort <= 0 {
-		req.HostPort = 8081
+		if req.Template == TemplateN8NLite || req.Template == TemplateN8NQueue {
+			req.HostPort = 5678
+		} else {
+			req.HostPort = 8081
+		}
 	}
 	if req.ContainerPort <= 0 {
 		req.ContainerPort = 3000
@@ -117,8 +121,13 @@ func (p *Provisioner) prepareStack(req DeployRequest) (string, string, error) {
 	}
 
 	stackDir := filepath.Join(p.BaseDir, cleanName)
-	if err := os.MkdirAll(stackDir, 0700); err != nil {
+	if err := os.MkdirAll(stackDir, 0755); err != nil {
 		return "", "", fmt.Errorf("create stack dir: %w", err)
+	}
+	if req.Template == TemplateN8NLite || req.Template == TemplateN8NQueue {
+		n8nDataDir := filepath.Join(stackDir, "n8n_data")
+		_ = os.MkdirAll(n8nDataDir, 0755)
+		ensureN8NPerms(stackDir)
 	}
 
 	composePath := filepath.Join(stackDir, "docker-compose.yml")
@@ -292,6 +301,7 @@ func (p *Provisioner) ControlStack(name, action string) error {
 	newStatus := "running"
 	switch action {
 	case "start", "restart", "pull":
+		ensureN8NPerms(filepath.Dir(composePath))
 		args = []string{"compose", "-f", composePath, action}
 	case "stop":
 		args = []string{"compose", "-f", composePath, "stop"}
@@ -310,6 +320,21 @@ func (p *Provisioner) ControlStack(name, action string) error {
 
 	_, _ = p.DB.Exec(`UPDATE stacks SET status = ? WHERE name = ?`, newStatus, name)
 	return nil
+}
+
+// ensureN8NPerms ensures n8n_data is owned by UID/GID 1000 (the node user inside n8nio/n8n).
+func ensureN8NPerms(stackDir string) {
+	n8nDataDir := filepath.Join(stackDir, "n8n_data")
+	if _, err := os.Stat(n8nDataDir); err != nil {
+		return
+	}
+	_ = os.Chmod(stackDir, 0755)
+	_ = filepath.Walk(n8nDataDir, func(path string, info os.FileInfo, err error) error {
+		if err == nil {
+			_ = os.Chown(path, 1000, 1000)
+		}
+		return nil
+	})
 }
 
 // DeleteStack stops and removes containers, deletes the stack directory, and removes the DB record.
@@ -429,9 +454,13 @@ services:
       EXECUTIONS_MODE: regular
       N8N_ENCRYPTION_KEY: {{ .EncryptionKey }}
       {{- if .Domain }}
+      {{- if .Domain }}
       WEBHOOK_URL: https://{{ .Domain }}/
       N8N_HOST: {{ .Domain }}
       N8N_PROTOCOL: https
+      {{- else }}
+      N8N_SECURE_COOKIE: "false"
+      {{- end }}
       {{- else }}
       N8N_SECURE_COOKIE: "false"
       {{- end }}
@@ -500,9 +529,13 @@ services:
       QUEUE_BULL_REDIS_HOST: redis
       QUEUE_BULL_REDIS_PORT: 6379
       N8N_ENCRYPTION_KEY: {{ .EncryptionKey }}
+      {{- if .Domain }}
       WEBHOOK_URL: https://{{ .Domain }}/
       N8N_HOST: {{ .Domain }}
       N8N_PROTOCOL: https
+      {{- else }}
+      N8N_SECURE_COOKIE: "false"
+      {{- end }}
       EXECUTIONS_DATA_PRUNE: "true"
       EXECUTIONS_DATA_MAX_AGE: "168"
       N8N_RUNNERS_ENABLED: "true"

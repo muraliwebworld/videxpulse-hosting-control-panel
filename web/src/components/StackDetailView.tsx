@@ -105,7 +105,7 @@ export function StackDetailView({
   category: StackCategory;
   onNavigate?: (tab: string, query?: string) => void;
   onDeployStarted?: () => void;
-  activeJobs?: Array<{ name: string; status: string }>;
+  activeJobs?: Array<{ name: string; status: string; message?: string }>;
 }) {
   const meta = CATEGORY_META[category];
   const [deploying, setDeploying] = useState<string | null>(null);
@@ -266,10 +266,23 @@ export function StackDetailView({
 
   const controlStack = async (name: string, action: string) => {
     setFeedback(null);
-    const res = await apiFetch(`/api/v1/stacks/${encodeURIComponent(name)}/${action}`, { method: 'POST' });
-    const data = await res.json();
-    setFeedback(res.ok ? `Stack '${name}' ${action} succeeded.` : `Action failed: ${data.error}`);
-    await loadStacks();
+    const verb = action === 'stop' ? 'Stopping' : action === 'restart' ? 'Restarting' : 'Starting';
+    setDeploying(`${action}-${name}`);
+    setProgressText(`${verb} stack '${name}'...`);
+    try {
+      const res = await apiFetch(`/api/v1/stacks/${encodeURIComponent(name)}/${action}`, { method: 'POST' });
+      const data = await res.json();
+      if (res.status === 202 || data.job) {
+        onDeployStarted?.();
+        setFeedback(`${verb} stack '${name}' in background...`);
+      } else {
+        setFeedback(res.ok ? `Stack '${name}' ${action} succeeded.` : `Action failed: ${data.error}`);
+      }
+      await loadStacks();
+    } finally {
+      setDeploying(null);
+      setProgressText('');
+    }
   };
 
   const deleteStack = async (name: string) => {
@@ -301,6 +314,10 @@ export function StackDetailView({
     }
   };
 
+  const activeBgJob = activeJobs.find(
+    (j) => (j.name.startsWith('ctl-') || j.name.startsWith('delete-')) && j.status === 'deploying'
+  );
+
   return (
     <div className="space-y-6">
       <div>
@@ -309,14 +326,14 @@ export function StackDetailView({
       </div>
 
       {/* Progress Bar */}
-      {deploying && (
+      {(deploying || activeBgJob) && (
         <div className="bg-indigo-950/40 border border-indigo-500/40 rounded-xl p-4 space-y-2.5">
           <div className="flex items-center justify-between text-xs text-indigo-200 font-medium">
             <span className="flex items-center gap-2">
               <RotateCw className="w-4 h-4 animate-spin text-indigo-400" />
-              <span>{progressText || `Deploying ${deploying}...`}</span>
+              <span>{progressText || activeBgJob?.message || `Deploying ${deploying}...`}</span>
             </span>
-            <span className="text-indigo-400 text-[11px]">Running docker compose up...</span>
+            <span className="text-indigo-400 text-[11px]">Running in background...</span>
           </div>
           <div className="w-full h-2 rounded-full bg-slate-900 overflow-hidden">
             <div className="h-full bg-indigo-500 rounded-full animate-pulse w-2/3" />
@@ -606,35 +623,48 @@ export function StackDetailView({
                     </div>
 
                     <div className="flex items-center gap-1.5">
-                      <button
-                        onClick={() => controlStack(st.name, 'start')}
-                        className="flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-emerald-600/30 text-slate-200"
-                      >
-                        <Play className="w-3 h-3" />
-                        <span>Start</span>
-                      </button>
-                      <button
-                        onClick={() => controlStack(st.name, 'restart')}
-                        className="flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200"
-                      >
-                        <RotateCw className="w-3 h-3" />
-                        <span>Restart</span>
-                      </button>
-                      <button
-                        onClick={() => controlStack(st.name, 'stop')}
-                        className="flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-rose-600/30 text-slate-200"
-                      >
-                        <Square className="w-3 h-3" />
-                        <span>Stop</span>
-                      </button>
-                      <button
-                        onClick={() => deleteStack(st.name)}
-                        className="flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-rose-600/40 text-rose-300"
-                        title="Delete stack and containers"
-                      >
-                        <Trash2 className="w-3 h-3" />
-                        <span>Delete</span>
-                      </button>
+                      {(() => {
+                        const busy = activeJobs.some(
+                          (j) => (j.name === `ctl-${st.name}` || j.name === `delete-${st.name}`) && j.status === 'deploying'
+                        );
+                        return (
+                          <>
+                            <button
+                              disabled={busy}
+                              onClick={() => controlStack(st.name, 'start')}
+                              className="flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-emerald-600/30 disabled:opacity-50 text-slate-200"
+                            >
+                              <Play className="w-3 h-3" />
+                              <span>Start</span>
+                            </button>
+                            <button
+                              disabled={busy}
+                              onClick={() => controlStack(st.name, 'restart')}
+                              className="flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200"
+                            >
+                              <RotateCw className={`w-3 h-3 ${busy ? 'animate-spin' : ''}`} />
+                              <span>Restart</span>
+                            </button>
+                            <button
+                              disabled={busy}
+                              onClick={() => controlStack(st.name, 'stop')}
+                              className="flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-rose-600/30 disabled:opacity-50 text-slate-200"
+                            >
+                              <Square className="w-3 h-3" />
+                              <span>Stop</span>
+                            </button>
+                            <button
+                              disabled={busy}
+                              onClick={() => deleteStack(st.name)}
+                              className="flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-rose-600/40 disabled:opacity-50 text-rose-300"
+                              title="Delete stack and containers"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              <span>Delete</span>
+                            </button>
+                          </>
+                        );
+                      })()}
                     </div>
                   </div>
 

@@ -326,14 +326,18 @@ export function App() {
 
       <div className="flex flex-1">
         <aside className="w-60 border-r border-slate-800 bg-slate-900/40 p-3 space-y-1">
-          <NavBtn active={tab === 'sites'} onClick={() => navigate('sites')} icon={<Globe className="w-4 h-4" />} label="Websites & Proxy" />
+          <NavBtn active={tab === 'sites'} href={TAB_TO_PATH['sites']} onClick={() => navigate('sites')} icon={<Globe className="w-4 h-4" />} label="Websites & Proxy" />
 
           {/* Expand/Collapse AI & App Stacks (Reordered) */}
           <div>
-            <button
-              onClick={() => {
-                navigate('stacks');
-                setStacksExpanded((v) => !v);
+            <a
+              href={TAB_TO_PATH['stacks']}
+              onClick={(e) => {
+                if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0) {
+                  e.preventDefault();
+                  navigate('stacks');
+                  setStacksExpanded((v) => !v);
+                }
               }}
               className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-sm font-medium transition ${
                 tab === 'stacks' || tab.startsWith('stack:')
@@ -346,36 +350,40 @@ export function App() {
                 <span>AI &amp; App Stacks</span>
               </span>
               {stacksExpanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
-            </button>
+            </a>
             {stacksExpanded && (
               <div className="mt-1 ml-4 pl-2 border-l border-slate-800 space-y-0.5">
-                <SubNavBtn active={tab === 'stack:custom'} onClick={() => navigate('stack:custom')} label="Custom Docker Apps" />
-                <SubNavBtn active={tab === 'stack:wordpress'} onClick={() => navigate('stack:wordpress')} label="WordPress + Redis" />
-                <SubNavBtn active={tab === 'stack:n8n'} onClick={() => navigate('stack:n8n')} label="n8n Automation" />
-                <SubNavBtn active={tab === 'stack:ollama'} onClick={() => navigate('stack:ollama')} label="Ollama Local AI" />
-                <SubNavBtn active={tab === 'stack:qdrant'} onClick={() => navigate('stack:qdrant')} label="Qdrant Vector DB" />
+                <SubNavBtn active={tab === 'stack:custom'} href={TAB_TO_PATH['stack:custom']} onClick={() => navigate('stack:custom')} label="Custom Docker Apps" />
+                <SubNavBtn active={tab === 'stack:wordpress'} href={TAB_TO_PATH['stack:wordpress']} onClick={() => navigate('stack:wordpress')} label="WordPress + Redis" />
+                <SubNavBtn active={tab === 'stack:n8n'} href={TAB_TO_PATH['stack:n8n']} onClick={() => navigate('stack:n8n')} label="n8n Automation" />
+                <SubNavBtn active={tab === 'stack:ollama'} href={TAB_TO_PATH['stack:ollama']} onClick={() => navigate('stack:ollama')} label="Ollama Local AI" />
+                <SubNavBtn active={tab === 'stack:qdrant'} href={TAB_TO_PATH['stack:qdrant']} onClick={() => navigate('stack:qdrant')} label="Qdrant Vector DB" />
               </div>
             )}
           </div>
 
-          <NavBtn active={tab === 'native-apps'} onClick={() => navigate('native-apps')} icon={<Code2 className="w-4 h-4" />} label="Native Apps (No Docker)" />
-          <NavBtn active={tab === 'databases'} onClick={() => navigate('databases')} icon={<Database className="w-4 h-4" />} label="Databases" />
-          <NavBtn active={tab === 'files'} onClick={() => navigate('files')} icon={<FolderOpen className="w-4 h-4" />} label="File Manager" />
-          <NavBtn active={tab === 'ftp'} onClick={() => navigate('ftp')} icon={<UserPlus className="w-4 h-4" />} label="FTP Users" />
-          <NavBtn active={tab === 'ssl'} onClick={() => navigate('ssl')} icon={<Lock className="w-4 h-4" />} label="SSL Monitor" />
-          <NavBtn active={tab === 'visitors'} onClick={() => navigate('visitors')} icon={<Eye className="w-4 h-4" />} label="Visitors (10d)" />
-          <NavBtn active={tab === 'scanner'} onClick={() => navigate('scanner')} icon={<ScanSearch className="w-4 h-4" />} label="Vuln Scanner" />
-          <NavBtn active={tab === 'backups'} onClick={() => navigate('backups')} icon={<HardDriveUpload className="w-4 h-4" />} label="Backups" />
-          <NavBtn active={tab === 'events'} onClick={() => navigate('events')} icon={<Activity className="w-4 h-4" />} label="Events & n8n" />
-          <NavBtn active={tab === 'users'} onClick={() => navigate('users')} icon={<Users className="w-4 h-4" />} label="Users" />
-          <NavBtn active={tab === 'profile'} onClick={() => navigate('profile')} icon={<UserCircle className="w-4 h-4" />} label="My Profile" />
+          <NavBtn active={tab === 'native-apps'} href={TAB_TO_PATH['native-apps']} onClick={() => navigate('native-apps')} icon={<Code2 className="w-4 h-4" />} label="Native Apps (No Docker)" />
+          <NavBtn active={tab === 'databases'} href={TAB_TO_PATH['databases']} onClick={() => navigate('databases')} icon={<Database className="w-4 h-4" />} label="Databases" />
+          <NavBtn active={tab === 'files'} href={TAB_TO_PATH['files']} onClick={() => navigate('files')} icon={<FolderOpen className="w-4 h-4" />} label="File Manager" />
+          <NavBtn active={tab === 'ftp'} href={TAB_TO_PATH['ftp']} onClick={() => navigate('ftp')} icon={<UserPlus className="w-4 h-4" />} label="FTP Users" />
+          <NavBtn active={tab === 'ssl'} href={TAB_TO_PATH['ssl']} onClick={() => navigate('ssl')} icon={<Lock className="w-4 h-4" />} label="SSL Monitor" />
+          <NavBtn active={tab === 'visitors'} href={TAB_TO_PATH['visitors']} onClick={() => navigate('visitors')} icon={<Eye className="w-4 h-4" />} label="Visitors (10d)" />
+          <NavBtn active={tab === 'scanner'} href={TAB_TO_PATH['scanner']} onClick={() => navigate('scanner')} icon={<ScanSearch className="w-4 h-4" />} label="Vuln Scanner" />
+          <NavBtn active={tab === 'backups'} href={TAB_TO_PATH['backups']} onClick={() => navigate('backups')} icon={<HardDriveUpload className="w-4 h-4" />} label="Backups" />
+          <NavBtn active={tab === 'events'} href={TAB_TO_PATH['events']} onClick={() => navigate('events')} icon={<Activity className="w-4 h-4" />} label="Events & n8n" />
+          <NavBtn active={tab === 'users'} href={TAB_TO_PATH['users']} onClick={() => navigate('users')} icon={<Users className="w-4 h-4" />} label="Users" />
+          <NavBtn active={tab === 'profile'} href={TAB_TO_PATH['profile']} onClick={() => navigate('profile')} icon={<UserCircle className="w-4 h-4" />} label="My Profile" />
 
           {/* Expand/Collapse Settings */}
           <div>
-            <button
-              onClick={() => {
-                setSettingsExpanded((v) => !v);
-                if (!tab.startsWith('settings:')) navigate('settings:status');
+            <a
+              href={TAB_TO_PATH['settings:status']}
+              onClick={(e) => {
+                if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0) {
+                  e.preventDefault();
+                  setSettingsExpanded((v) => !v);
+                  if (!tab.startsWith('settings:')) navigate('settings:status');
+                }
               }}
               className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-sm font-medium transition ${
                 tab.startsWith('settings:')
@@ -388,19 +396,19 @@ export function App() {
                 <span>Settings</span>
               </span>
               {settingsExpanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
-            </button>
+            </a>
             {settingsExpanded && (
               <div className="mt-1 ml-4 pl-2 border-l border-slate-800 space-y-0.5">
-                <SubNavBtn active={tab === 'settings:status'} onClick={() => navigate('settings:status')} label="Server Status" />
-                <SubNavBtn active={tab === 'settings:firewall'} onClick={() => navigate('settings:firewall')} label="Firewall Rules" />
-                <SubNavBtn active={tab === 'settings:banned'} onClick={() => navigate('settings:banned')} label="Banned IPs" />
-                <SubNavBtn active={tab === 'settings:shield'} onClick={() => navigate('settings:shield')} label="Security Shield" />
+                <SubNavBtn active={tab === 'settings:status'} href={TAB_TO_PATH['settings:status']} onClick={() => navigate('settings:status')} label="Server Status" />
+                <SubNavBtn active={tab === 'settings:firewall'} href={TAB_TO_PATH['settings:firewall']} onClick={() => navigate('settings:firewall')} label="Firewall Rules" />
+                <SubNavBtn active={tab === 'settings:banned'} href={TAB_TO_PATH['settings:banned']} onClick={() => navigate('settings:banned')} label="Banned IPs" />
+                <SubNavBtn active={tab === 'settings:shield'} href={TAB_TO_PATH['settings:shield']} onClick={() => navigate('settings:shield')} label="Security Shield" />
               </div>
             )}
           </div>
 
-          <NavBtn active={tab === 'terminal'} onClick={() => navigate('terminal')} icon={<Terminal className="w-4 h-4" />} label="Browser Terminal" />
-          <NavBtn active={tab === 'help'} onClick={() => navigate('help')} icon={<BookOpen className="w-4 h-4" />} label="Help & Docs" />
+          <NavBtn active={tab === 'terminal'} href={TAB_TO_PATH['terminal']} onClick={() => navigate('terminal')} icon={<Terminal className="w-4 h-4" />} label="Browser Terminal" />
+          <NavBtn active={tab === 'help'} href={TAB_TO_PATH['help']} onClick={() => navigate('help')} icon={<BookOpen className="w-4 h-4" />} label="Help & Docs" />
         </aside>
 
         <main className="flex-1 p-6 max-w-6xl min-w-0">
@@ -443,18 +451,26 @@ export function App() {
 
 function NavBtn({
   active,
+  href,
   onClick,
   icon,
   label,
 }: {
   active: boolean;
+  href: string;
   onClick: () => void;
   icon: React.ReactNode;
   label: string;
 }) {
   return (
-    <button
-      onClick={onClick}
+    <a
+      href={href}
+      onClick={(e) => {
+        if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0) {
+          e.preventDefault();
+          onClick();
+        }
+      }}
       className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm font-medium transition ${
         active
           ? 'bg-indigo-600/15 text-indigo-300 border border-indigo-500/30'
@@ -463,19 +479,25 @@ function NavBtn({
     >
       {icon}
       <span>{label}</span>
-    </button>
+    </a>
   );
 }
 
-function SubNavBtn({ active, onClick, label }: { active: boolean; onClick: () => void; label: string }) {
+function SubNavBtn({ active, href, onClick, label }: { active: boolean; href: string; onClick: () => void; label: string }) {
   return (
-    <button
-      onClick={onClick}
-      className={`w-full text-left px-2.5 py-1.5 rounded-md text-xs transition ${
+    <a
+      href={href}
+      onClick={(e) => {
+        if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0) {
+          e.preventDefault();
+          onClick();
+        }
+      }}
+      className={`block w-full text-left px-2.5 py-1.5 rounded-md text-xs transition ${
         active ? 'bg-indigo-600/20 text-indigo-300 font-medium' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/50'
       }`}
     >
       {label}
-    </button>
+    </a>
   );
 }

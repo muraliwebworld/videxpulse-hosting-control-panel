@@ -32,6 +32,9 @@
 		},
 		{
 			"path": "../videxpulse-com-products"
+		},
+		{
+			"path": "../videxpulse-binaryfiles-web-hosting-panel/screenshots"
 		}
 	],
 	"settings": {}
