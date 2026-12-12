@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import {
   Database,
   ExternalLink,
+  FileText,
   Info,
   KeyRound,
   Link2,
@@ -11,6 +12,7 @@ import {
   RotateCw,
   Square,
   Trash2,
+  X,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 
@@ -37,6 +39,9 @@ export function DatabasesView({
   const [msg, setMsg] = useState('');
   const [busy, setBusy] = useState(false);
   const [infoKey, setInfoKey] = useState<string | null>(null);
+  const [pmaLogsOpen, setPmaLogsOpen] = useState(false);
+  const [pmaLogs, setPmaLogs] = useState('');
+  const [pmaLogsLoading, setPmaLogsLoading] = useState(false);
 
   const loadDatabases = async () => {
     const res = await apiFetch('/api/v1/databases');
@@ -124,6 +129,21 @@ export function DatabasesView({
       }
     } finally {
       setBusy(false);
+    }
+  };
+
+  const openPMALogs = async () => {
+    setPmaLogsOpen(true);
+    setPmaLogsLoading(true);
+    setPmaLogs('Loading phpMyAdmin container logs...');
+    try {
+      const res = await apiFetch('/api/v1/stacks/phpmyadmin/logs?tail=150');
+      const data = await res.json();
+      setPmaLogs(res.ok ? data.logs || '(no logs yet)' : `Error: ${data.error}`);
+    } catch (err) {
+      setPmaLogs(err instanceof Error ? err.message : 'Failed to load logs');
+    } finally {
+      setPmaLogsLoading(false);
     }
   };
 
@@ -218,15 +238,25 @@ export function DatabasesView({
             </button>
           )}
           {pmaRunning && (
-            <button
-              type="button"
-              onClick={stopPMA}
-              disabled={busy}
-              className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-rose-600/20 border border-rose-500/30 hover:bg-rose-600/30 text-xs font-medium text-rose-200 disabled:opacity-50"
-            >
-              <Square className="w-3.5 h-3.5" />
-              <span>Stop phpMyAdmin</span>
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={openPMALogs}
+                className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200"
+              >
+                <FileText className="w-3.5 h-3.5 text-indigo-400" />
+                <span>Logs</span>
+              </button>
+              <button
+                type="button"
+                onClick={stopPMA}
+                disabled={busy}
+                className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-rose-600/20 border border-rose-500/30 hover:bg-rose-600/30 text-xs font-medium text-rose-200 disabled:opacity-50"
+              >
+                <Square className="w-3.5 h-3.5" />
+                <span>Stop phpMyAdmin</span>
+              </button>
+            </>
           )}
         </div>
       </div>
@@ -419,6 +449,31 @@ export function DatabasesView({
           })
         )}
       </div>
+      {pmaLogsOpen && (
+        <div className="fixed inset-0 bg-black/70 flex items-center justify-center p-4 z-50">
+          <div className="bg-slate-900 border border-slate-800 rounded-xl w-full max-w-4xl flex flex-col max-h-[80vh]">
+            <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between">
+              <span className="font-mono text-xs text-white font-semibold">phpMyAdmin Container Logs</span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={openPMALogs}
+                  disabled={pmaLogsLoading}
+                  className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-xs text-slate-200"
+                >
+                  {pmaLogsLoading ? 'Refreshing...' : 'Refresh'}
+                </button>
+                <button type="button" onClick={() => setPmaLogsOpen(false)} className="text-slate-400 hover:text-white">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+            <pre className="p-4 text-[11px] font-mono text-slate-200 bg-slate-950 overflow-auto flex-1 whitespace-pre-wrap">
+              {pmaLogs}
+            </pre>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

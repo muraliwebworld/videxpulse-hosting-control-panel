@@ -26,7 +26,7 @@ interface NativeAppItem {
   status: string;
 }
 
-type ProxyCategory = 'n8n' | 'wordpress' | 'docker' | 'qdrant' | 'ollama' | 'native' | 'custom';
+type ProxyCategory = 'n8n' | 'wordpress' | 'phpmyadmin' | 'docker' | 'qdrant' | 'ollama' | 'native' | 'custom';
 
 const CATEGORY_CONFIG: Array<{
   id: ProxyCategory;
@@ -36,6 +36,7 @@ const CATEGORY_CONFIG: Array<{
 }> = [
   { id: 'n8n', label: 'n8n Automation', defaultPort: 5678, placeholder: 'n8n.yourdomain.com' },
   { id: 'wordpress', label: 'WordPress + Redis', defaultPort: 8081, placeholder: 'blog.yourdomain.com' },
+  { id: 'phpmyadmin', label: 'phpMyAdmin', defaultPort: 8088, placeholder: 'pma.yourdomain.com' },
   { id: 'docker', label: 'Custom Docker Apps', defaultPort: 3000, placeholder: 'app.yourdomain.com' },
   { id: 'qdrant', label: 'Qdrant Vector DB', defaultPort: 6333, placeholder: 'qdrant.yourdomain.com' },
   { id: 'ollama', label: 'Ollama Local AI', defaultPort: 11434, placeholder: 'ollama.yourdomain.com' },
@@ -99,7 +100,8 @@ export function SitesView() {
     const matchTemplate = (tpl: string) => {
       if (cat === 'n8n') return tpl === 'n8n-lite' || tpl === 'n8n-queue';
       if (cat === 'wordpress') return tpl === 'wordpress';
-      if (cat === 'docker') return tpl === 'custom' || tpl === 'phpmyadmin';
+      if (cat === 'phpmyadmin') return tpl === 'phpmyadmin';
+      if (cat === 'docker') return tpl === 'custom';
       if (cat === 'qdrant') return tpl === 'qdrant';
       if (cat === 'ollama') return tpl === 'ollama';
       return false;

@@ -1228,7 +1228,7 @@ func (a *App) handleListDatabases(w http.ResponseWriter, r *http.Request) {
 
 	// Check if phpMyAdmin (:8088) is mapped to a domain in sites
 	pmaDomain := ""
-	_ = a.DB.QueryRow(`SELECT domain FROM sites WHERE upstream_target IN ('127.0.0.1:8088', 'localhost:8088', 'http://127.0.0.1:8088') LIMIT 1`).Scan(&pmaDomain)
+	_ = a.DB.QueryRow(`SELECT domain FROM sites WHERE upstream_target IN ('127.0.0.1:8088', 'localhost:8088', 'http://127.0.0.1:8088', 'https://127.0.0.1:8088') LIMIT 1`).Scan(&pmaDomain)
 
 	for _, name := range strings.Split(string(out), "\n") {
 		name = strings.TrimSpace(name)
