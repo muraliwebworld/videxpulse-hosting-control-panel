@@ -265,3 +265,60 @@ ln -sf %q /usr/local/bin/npx
 		return "", fmt.Errorf("unsupported runtime language: %s", lang)
 	}
 }
+
+func UninstallRuntime(lang, version string) (string, error) {
+	lang = strings.ToLower(strings.TrimSpace(lang))
+	version = strings.TrimSpace(version)
+
+	switch lang {
+	case "php":
+		if !regexp.MustCompile(`^8\.\d+$`).MatchString(version) {
+			return "", fmt.Errorf("invalid PHP version: %s", version)
+		}
+		if _, err := exec.LookPath("apt-get"); err == nil {
+			script := fmt.Sprintf(`set -e
+export DEBIAN_FRONTEND=noninteractive
+systemctl stop php%[1]s-fpm || true
+systemctl disable php%[1]s-fpm || true
+apt-get remove -y "php%[1]s-*" || true
+apt-get autoremove -y || true
+`, version)
+			if out, err := exec.Command("bash", "-c", script).CombinedOutput(); err != nil {
+				return "", fmt.Errorf("PHP %s uninstall failed: %w (%s)", version, err, strings.TrimSpace(string(out)))
+			}
+			return fmt.Sprintf("PHP %s uninstalled", version), nil
+		}
+		nodot := strings.ReplaceAll(version, ".", "")
+		script := fmt.Sprintf(`set -e
+systemctl stop php%s-php-fpm || true
+dnf remove -y "php%s-*" || true
+`, nodot, nodot)
+		if out, err := exec.Command("bash", "-c", script).CombinedOutput(); err != nil {
+			return "", fmt.Errorf("PHP %s uninstall failed: %w (%s)", version, err, strings.TrimSpace(string(out)))
+		}
+		return fmt.Sprintf("PHP %s uninstalled", version), nil
+
+	case "nodejs":
+		major, err := strconv.Atoi(strings.Split(version, ".")[0])
+		if err != nil || major < 18 {
+			return "", fmt.Errorf("invalid Node.js version: %s", version)
+		}
+		targetDir := filepath.Join(nodeInstallBase, fmt.Sprintf("v%d", major))
+		if _, err := os.Stat(targetDir); os.IsNotExist(err) {
+			return "", fmt.Errorf("Node.js v%d is not installed in %s (system package cannot be removed here)", major, nodeInstallBase)
+		}
+		for _, bin := range []string{"node", "npm", "npx"} {
+			linkPath := filepath.Join("/usr/local/bin", bin)
+			if dest, lErr := os.Readlink(linkPath); lErr == nil && strings.HasPrefix(dest, targetDir) {
+				_ = os.Remove(linkPath)
+			}
+		}
+		if err := os.RemoveAll(targetDir); err != nil {
+			return "", fmt.Errorf("Node.js v%d uninstall failed: %w", major, err)
+		}
+		return fmt.Sprintf("Node.js v%d uninstalled from %s", major, targetDir), nil
+
+	default:
+		return "", fmt.Errorf("unsupported runtime language: %s", lang)
+	}
+}

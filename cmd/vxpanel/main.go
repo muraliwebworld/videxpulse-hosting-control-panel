@@ -294,6 +294,7 @@ func (a *App) StartServer(jwtSecret string) {
 			r.Delete("/native-apps/{name}/logs", a.handleClearNativeAppLogs)
 			r.Get("/native-apps/runtimes", a.handleListRuntimes)
 			r.Post("/native-apps/runtimes/install", a.handleInstallRuntime)
+			r.Post("/native-apps/runtimes/uninstall", a.handleUninstallRuntime)
 
 			// Users, Databases & Visitors
 			r.Get("/users", a.handleListUsers)
@@ -1508,6 +1509,34 @@ func (a *App) handleInstallRuntime(w http.ResponseWriter, r *http.Request) {
 		a.finishBgJob(jobKey, "running", msg)
 	}()
 	writeJSON(w, http.StatusAccepted, map[string]any{"status": "installing", "job": job})
+}
+
+func (a *App) handleUninstallRuntime(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Language string `json:"language"`
+		Version  string `json:"version"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Language == "" || req.Version == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "language and version are required"})
+		return
+	}
+	jobKey := fmt.Sprintf("runtime-uninstall-%s-%s", req.Language, req.Version)
+	if a.isBgJobRunning(jobKey) {
+		writeJSON(w, http.StatusAccepted, map[string]any{"status": "uninstalling"})
+		return
+	}
+	job := a.startBgJob(jobKey, "runtime-uninstall", fmt.Sprintf("Uninstalling %s %s...", req.Language, req.Version))
+	actor := auth.ActorFromContext(r)
+	go func() {
+		msg, err := apps.UninstallRuntime(req.Language, req.Version)
+		if err != nil {
+			a.finishBgJob(jobKey, "failed", err.Error())
+			return
+		}
+		db.RecordAudit(a.DB, actor, "runtime.uninstall", req.Language, req.Version)
+		a.finishBgJob(jobKey, "running", msg)
+	}()
+	writeJSON(w, http.StatusAccepted, map[string]any{"status": "uninstalling", "job": job})
 }
 
 func (a *App) handleFirewallRules(w http.ResponseWriter, r *http.Request) {

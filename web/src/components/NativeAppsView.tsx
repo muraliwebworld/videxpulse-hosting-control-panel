@@ -68,6 +68,23 @@ export function NativeAppsView({ onJobStarted }: { onJobStarted?: () => void }) 
     }
   };
 
+  const uninstallRuntime = async (language: string, version: string) => {
+    if (!window.confirm(`Uninstall ${language.toUpperCase()} ${version} from this server?`)) return;
+    setMsg('');
+    const res = await apiFetch('/api/v1/native-apps/runtimes/uninstall', {
+      method: 'POST',
+      body: JSON.stringify({ language, version }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) {
+      onJobStarted?.();
+      setMsg(`Uninstalling ${language.toUpperCase()} ${version} in background...`);
+      setTimeout(loadApps, 4000);
+    } else {
+      setMsg(`Error: ${data.error || res.statusText}`);
+    }
+  };
+
   const handleDeploy = async (e: React.FormEvent) => {
     e.preventDefault();
     setBusy(true);
@@ -168,9 +185,20 @@ export function NativeAppsView({ onJobStarted }: { onJobStarted?: () => void }) 
                         {lang === 'php' ? `PHP ${r.version}` : `v${r.latest_patch || r.version}`}
                       </span>
                       {r.installed ? (
-                        <span className="text-[10px] text-emerald-400">
-                          {r.active ? 'Active' : 'Installed'}
-                        </span>
+                        <>
+                          <span className="text-[10px] text-emerald-400">
+                            {r.active ? 'Active' : 'Installed'}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => uninstallRuntime(r.language, r.version)}
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-rose-600/20 hover:bg-rose-600/40 text-rose-300 text-[10px]"
+                            title={`Uninstall ${r.language} ${r.version}`}
+                          >
+                            <Trash2 className="w-2.5 h-2.5" />
+                            <span>Uninstall</span>
+                          </button>
+                        </>
                       ) : (
                         <button
                           type="button"

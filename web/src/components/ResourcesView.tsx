@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Cpu, HardDrive, RefreshCw, Sparkles, Trash2 } from 'lucide-react';
+import { AlertTriangle, Cpu, HardDrive, RefreshCw, RotateCw, Sparkles, Trash2 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 
 interface ContainerMem {
@@ -47,15 +47,39 @@ export function ResourcesView({ onJobStarted }: { onJobStarted?: () => void }) {
   const [dockerPrune, setDockerPrune] = useState(true);
   const [pkgClean, setPkgClean] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
   const [msg, setMsg] = useState('');
 
   const loadAll = async () => {
-    const [mRes, sRes] = await Promise.all([
-      apiFetch('/api/v1/system/memory'),
-      apiFetch('/api/v1/system/storage'),
-    ]);
-    if (mRes.ok) setMem(await mRes.json());
-    if (sRes.ok) setStorage(await sRes.json());
+    setLoading(true);
+    setError('');
+    try {
+      const [mRes, sRes] = await Promise.all([
+        apiFetch('/api/v1/system/memory'),
+        apiFetch('/api/v1/system/storage'),
+      ]);
+      if (!mRes.ok) {
+        const d = await mRes.json().catch(() => ({}));
+        setError(`Failed to load memory usage: ${d.error || mRes.statusText}`);
+      } else {
+        setMem(await mRes.json());
+      }
+      if (!sRes.ok) {
+        const d = await sRes.json().catch(() => ({}));
+        setError((prev) =>
+          prev
+            ? `${prev} • Storage error: ${d.error || sRes.statusText}`
+            : `Failed to load storage statistics: ${d.error || sRes.statusText}`
+        );
+      } else {
+        setStorage(await sRes.json());
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load system memory & storage statistics.');
+    } finally {
+      setLoading(false);
+    }
   };
 
   useEffect(() => {
@@ -97,12 +121,35 @@ export function ResourcesView({ onJobStarted }: { onJobStarted?: () => void }) {
         </div>
         <button
           onClick={loadAll}
-          className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-white"
+          disabled={loading}
+          className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-xs text-white"
         >
-          <RefreshCw className="w-3.5 h-3.5" />
-          <span>Refresh</span>
+          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+          <span>{loading ? 'Loading...' : 'Refresh'}</span>
         </button>
       </div>
+
+      {loading && (
+        <div className="bg-indigo-950/40 border border-indigo-500/40 rounded-xl p-4 space-y-2">
+          <div className="flex items-center justify-between text-xs text-indigo-200 font-medium">
+            <span className="flex items-center gap-2">
+              <RotateCw className="w-4 h-4 animate-spin text-indigo-400" />
+              <span>Scanning host memory, container stats, and stack storage...</span>
+            </span>
+            <span className="text-[11px] text-indigo-400">Please wait</span>
+          </div>
+          <div className="w-full h-2 rounded-full bg-slate-900 overflow-hidden">
+            <div className="h-full bg-indigo-500 rounded-full animate-pulse w-2/3" />
+          </div>
+        </div>
+      )}
+
+      {error && (
+        <div className="bg-rose-950/40 border border-rose-500/40 rounded-xl p-4 flex items-center gap-2.5 text-xs text-rose-200">
+          <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+          <span>{error}</span>
+        </div>
+      )}
 
       {/* Disk Optimization Card */}
       <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
