@@ -403,13 +403,8 @@ export function App() {
           <NavBtn active={tab === 'ssl'} href={TAB_TO_PATH['ssl']} onClick={() => navigate('ssl')} icon={<Lock className="w-4 h-4" />} label="SSL Monitor" />
           <NavBtn active={tab === 'visitors'} href={TAB_TO_PATH['visitors']} onClick={() => navigate('visitors')} icon={<Eye className="w-4 h-4" />} label="Visitors (10d)" />
           <NavBtn active={tab === 'scanner'} href={TAB_TO_PATH['scanner']} onClick={() => navigate('scanner')} icon={<ScanSearch className="w-4 h-4" />} label="Vuln Scanner" />
-          <NavBtn active={tab === 'backups'} href={TAB_TO_PATH['backups']} onClick={() => navigate('backups')} icon={<HardDriveUpload className="w-4 h-4" />} label="Backups" />
-          <NavBtn active={tab === 'cron'} href={TAB_TO_PATH['cron']} onClick={() => navigate('cron')} icon={<Clock className="w-4 h-4" />} label="Cron Jobs" />
-          <NavBtn active={tab === 'events'} href={TAB_TO_PATH['events']} onClick={() => navigate('events')} icon={<Activity className="w-4 h-4" />} label="Events & n8n" />
-          <NavBtn active={tab === 'users'} href={TAB_TO_PATH['users']} onClick={() => navigate('users')} icon={<Users className="w-4 h-4" />} label="Users" />
-          <NavBtn active={tab === 'profile'} href={TAB_TO_PATH['profile']} onClick={() => navigate('profile')} icon={<UserCircle className="w-4 h-4" />} label="My Profile" />
 
-          {/* Expand/Collapse Settings */}
+          {/* Expand/Collapse System settings */}
           <div>
             <a
               href={TAB_TO_PATH['settings:status']}
@@ -444,7 +439,12 @@ export function App() {
             )}
           </div>
 
+          <NavBtn active={tab === 'backups'} href={TAB_TO_PATH['backups']} onClick={() => navigate('backups')} icon={<HardDriveUpload className="w-4 h-4" />} label="Backups" />
+          <NavBtn active={tab === 'cron'} href={TAB_TO_PATH['cron']} onClick={() => navigate('cron')} icon={<Clock className="w-4 h-4" />} label="Cron Jobs" />
+          <NavBtn active={tab === 'events'} href={TAB_TO_PATH['events']} onClick={() => navigate('events')} icon={<Activity className="w-4 h-4" />} label="Events & n8n" />
           <NavBtn active={tab === 'terminal'} href={TAB_TO_PATH['terminal']} onClick={() => navigate('terminal')} icon={<Terminal className="w-4 h-4" />} label="Browser Terminal" />
+          <NavBtn active={tab === 'users'} href={TAB_TO_PATH['users']} onClick={() => navigate('users')} icon={<Users className="w-4 h-4" />} label="Users" />
+          <NavBtn active={tab === 'profile'} href={TAB_TO_PATH['profile']} onClick={() => navigate('profile')} icon={<UserCircle className="w-4 h-4" />} label="My Profile" />
           <NavBtn active={tab === 'help'} href={TAB_TO_PATH['help']} onClick={() => navigate('help')} icon={<BookOpen className="w-4 h-4" />} label="Help & Docs" />
         </aside>
 
