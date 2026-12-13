@@ -1,6 +1,7 @@
 package files
 
 import (
+	"archive/zip"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -8,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -15,12 +17,13 @@ import (
 const MaxEditableFileSize = 2 * 1024 * 1024 // 2 MB cap for browser code editor
 
 type FileEntry struct {
-	Name    string    `json:"name"`
-	Path    string    `json:"path"`
-	IsDir   bool      `json:"is_dir"`
-	Size    int64     `json:"size"`
-	Mode    string    `json:"mode"`
-	ModTime time.Time `json:"mod_time"`
+	Name      string    `json:"name"`
+	Path      string    `json:"path"`
+	IsDir     bool      `json:"is_dir"`
+	Size      int64     `json:"size"`
+	Mode      string    `json:"mode"`
+	ModeOctal string    `json:"mode_octal"`
+	ModTime   time.Time `json:"mod_time"`
 }
 
 type Manager struct {
@@ -102,12 +105,13 @@ func (m *Manager) HandleList(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		result = append(result, FileEntry{
-			Name:    entry.Name(),
-			Path:    filepath.Join(safeDir, entry.Name()),
-			IsDir:   entry.IsDir(),
-			Size:    info.Size(),
-			Mode:    info.Mode().String(),
-			ModTime: info.ModTime().UTC(),
+			Name:      entry.Name(),
+			Path:      filepath.Join(safeDir, entry.Name()),
+			IsDir:     entry.IsDir(),
+			Size:      info.Size(),
+			Mode:      info.Mode().String(),
+			ModeOctal: fmt.Sprintf("%04o", info.Mode().Perm()),
+			ModTime:   info.ModTime().UTC(),
 		})
 	}
 
@@ -220,12 +224,261 @@ func (m *Manager) HandleUpload(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	_ = out.Close()
+
+	extractedCount := 0
+	if strings.EqualFold(r.FormValue("extract"), "true") && strings.HasSuffix(strings.ToLower(safeDest), ".zip") {
+		extractDir := strings.TrimSpace(r.FormValue("extract_dir"))
+		if extractDir == "" {
+			extractDir = targetDir
+		}
+		if err := os.MkdirAll(extractDir, 0755); err == nil {
+			if safeExtractDir, rErr := m.resolveSafePath(extractDir, true); rErr == nil {
+				if cnt, uErr := unzipArchive(safeDest, safeExtractDir); uErr == nil {
+					extractedCount = cnt
+				} else {
+					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "uploaded but extract failed: " + uErr.Error()})
+					return
+				}
+			}
+		}
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status": "uploaded",
-		"path":   safeDest,
-		"bytes":  written,
+		"status":          "uploaded",
+		"path":            safeDest,
+		"bytes":           written,
+		"extracted_files": extractedCount,
 	})
+}
+
+func unzipArchive(zipPath, destDir string) (int, error) {
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return 0, err
+	}
+	defer zr.Close()
+
+	cleanDest := filepath.Clean(destDir)
+	count := 0
+	for _, f := range zr.File {
+		targetPath := filepath.Clean(filepath.Join(cleanDest, f.Name))
+		rel, rErr := filepath.Rel(cleanDest, targetPath)
+		if rErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return count, fmt.Errorf("illegal path in zip: %s", f.Name)
+		}
+		if f.FileInfo().IsDir() {
+			if err := os.MkdirAll(targetPath, 0755); err != nil {
+				return count, err
+			}
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(targetPath), 0755); err != nil {
+			return count, err
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return count, err
+		}
+		perm := f.Mode().Perm()
+		if perm == 0 {
+			perm = 0644
+		}
+		outFile, err := os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
+		if err != nil {
+			_ = rc.Close()
+			return count, err
+		}
+		_, copyErr := io.Copy(outFile, rc)
+		_ = outFile.Close()
+		_ = rc.Close()
+		if copyErr != nil {
+			return count, copyErr
+		}
+		count++
+	}
+	return count, nil
+}
+
+// HandleExtract unzips an existing .zip file into target_dir (POST /api/v1/files/extract).
+func (m *Manager) HandleExtract(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Path      string `json:"path"`
+		TargetDir string `json:"target_dir"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Path == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "path is required"})
+		return
+	}
+	safeZip, err := m.resolveSafePath(req.Path, true)
+	if err != nil {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
+		return
+	}
+	targetDir := strings.TrimSpace(req.TargetDir)
+	if targetDir == "" {
+		targetDir = filepath.Dir(safeZip)
+	}
+	if err := os.MkdirAll(targetDir, 0755); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	safeTarget, err := m.resolveSafePath(targetDir, true)
+	if err != nil {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
+		return
+	}
+	count, err := unzipArchive(safeZip, safeTarget)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "extracted", "target_dir": safeTarget, "files": count})
+}
+
+// HandleCompress creates a .zip archive from selected files/folders (POST /api/v1/files/compress).
+func (m *Manager) HandleCompress(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Paths      []string `json:"paths"`
+		Dir        string   `json:"dir"`
+		OutputName string   `json:"output_name"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Paths) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "paths are required"})
+		return
+	}
+	outName := strings.TrimSpace(filepath.Base(req.OutputName))
+	if outName == "" || outName == "." {
+		outName = "archive.zip"
+	}
+	if !strings.HasSuffix(strings.ToLower(outName), ".zip") {
+		outName += ".zip"
+	}
+	dir := strings.TrimSpace(req.Dir)
+	if dir == "" {
+		dir = filepath.Dir(req.Paths[0])
+	}
+	safeOut, err := m.resolveSafePath(filepath.Join(dir, outName), false)
+	if err != nil {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
+		return
+	}
+
+	zf, err := os.OpenFile(safeOut, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	zw := zip.NewWriter(zf)
+
+	for _, rawP := range req.Paths {
+		safeItem, pErr := m.resolveSafePath(rawP, true)
+		if pErr != nil {
+			_ = zw.Close()
+			_ = zf.Close()
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": pErr.Error()})
+			return
+		}
+		baseParent := filepath.Dir(safeItem)
+		walkErr := filepath.Walk(safeItem, func(path string, info os.FileInfo, wErr error) error {
+			if wErr != nil {
+				return wErr
+			}
+			rel, rErr := filepath.Rel(baseParent, path)
+			if rErr != nil {
+				return rErr
+			}
+			rel = filepath.ToSlash(rel)
+			if info.IsDir() {
+				_, err := zw.Create(rel + "/")
+				return err
+			}
+			hdr, err := zip.FileInfoHeader(info)
+			if err != nil {
+				return err
+			}
+			hdr.Name = rel
+			hdr.Method = zip.Deflate
+			writer, err := zw.CreateHeader(hdr)
+			if err != nil {
+				return err
+			}
+			f, err := os.Open(path)
+			if err != nil {
+				return err
+			}
+			_, copyErr := io.Copy(writer, f)
+			_ = f.Close()
+			return copyErr
+		})
+		if walkErr != nil {
+			_ = zw.Close()
+			_ = zf.Close()
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": walkErr.Error()})
+			return
+		}
+	}
+
+	_ = zw.Close()
+	_ = zf.Close()
+	writeJSON(w, http.StatusOK, map[string]string{"status": "compressed", "path": safeOut, "name": filepath.Base(safeOut)})
+}
+
+// HandleDownload streams a file as an attachment (GET /api/v1/files/download?path=...).
+func (m *Manager) HandleDownload(w http.ResponseWriter, r *http.Request) {
+	safeFile, err := m.resolveSafePath(r.URL.Query().Get("path"), true)
+	if err != nil {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
+		return
+	}
+	info, err := os.Stat(safeFile)
+	if err != nil || info.IsDir() {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "cannot download directory directly; compress it first"})
+		return
+	}
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filepath.Base(safeFile)))
+	http.ServeFile(w, r, safeFile)
+}
+
+// HandleChmod updates Unix file/directory permissions (POST /api/v1/files/chmod).
+func (m *Manager) HandleChmod(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Path      string `json:"path"`
+		Mode      string `json:"mode"`
+		Recursive bool   `json:"recursive"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Path == "" || req.Mode == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "path and octal mode (e.g. 0644) are required"})
+		return
+	}
+	safeTarget, err := m.resolveSafePath(req.Path, true)
+	if err != nil {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
+		return
+	}
+	parsed, err := strconv.ParseUint(strings.TrimSpace(req.Mode), 8, 32)
+	if err != nil || parsed > 0777 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid octal permission mode (expected e.g. 0644 or 0755)"})
+		return
+	}
+	perm := os.FileMode(parsed)
+	if req.Recursive {
+		if err := filepath.Walk(safeTarget, func(p string, info os.FileInfo, wErr error) error {
+			if wErr != nil {
+				return wErr
+			}
+			return os.Chmod(p, perm)
+		}); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+	} else {
+		if err := os.Chmod(safeTarget, perm); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "updated", "path": safeTarget, "mode": fmt.Sprintf("%04o", perm)})
 }
 
 func writeJSON(w http.ResponseWriter, status int, data any) {

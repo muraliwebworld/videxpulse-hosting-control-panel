@@ -1,13 +1,18 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Archive,
   ArrowUp,
+  Download,
   FileCode,
   FilePlus,
   Folder,
+  FolderArchive,
   Save,
+  Shield,
   Upload,
   CheckCircle2,
   AlertCircle,
+  X,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 
@@ -17,6 +22,7 @@ interface FileEntry {
   is_dir: boolean;
   size: number;
   mode: string;
+  mode_octal?: string;
   mod_time: string;
 }
 
@@ -31,6 +37,10 @@ export function FileManagerView() {
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [toast, setToast] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [checkedPaths, setCheckedPaths] = useState<Record<string, boolean>>({});
+  const [chmodEntry, setChmodEntry] = useState<FileEntry | null>(null);
+  const [chmodOctal, setChmodOctal] = useState('0644');
+  const [chmodRecursive, setChmodRecursive] = useState(false);
 
   const loadDir = async (targetPath: string) => {
     setLoading(true);
@@ -45,6 +55,7 @@ export function FileManagerView() {
       setCwd(data.cwd);
       if (Array.isArray(data.roots)) setRoots(data.roots);
       setEntries(data.entries || []);
+      setCheckedPaths({});
     } finally {
       setLoading(false);
     }
@@ -106,28 +117,126 @@ export function FileManagerView() {
     }
   };
 
-  const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>, autoExtract = false) => {
     const file = e.target.files?.[0];
     if (!file) return;
     const formData = new FormData();
     formData.append('dir', cwd);
     formData.append('file', file);
+    if (autoExtract) {
+      const folderName = window.prompt(
+        'Extract ZIP into folder inside current directory (leave blank to extract directly here):',
+        file.name.replace(/\.zip$/i, '')
+      );
+      if (folderName === null) {
+        e.target.value = '';
+        return;
+      }
+      formData.append('extract', 'true');
+      if (folderName.trim()) {
+        formData.append('extract_dir', `${cwd.replace(/\/$/, '')}/${folderName.trim()}`);
+      }
+    }
 
-    const token = localStorage.getItem('vxpanel_token') || '';
-    const res = await fetch('/api/v1/files/upload', {
+    const res = await apiFetch('/api/v1/files/upload', {
       method: 'POST',
-      headers: { Authorization: `Bearer ${token}` },
       body: formData,
     });
     const data = await res.json();
     if (res.ok) {
-      setToast({ type: 'ok', text: `Uploaded ${file.name} (${data.bytes} bytes)` });
+      setToast({
+        type: 'ok',
+        text: autoExtract
+          ? `Uploaded & extracted ${file.name} (${data.extracted_files ?? 0} files)`
+          : `Uploaded ${file.name} (${data.bytes} bytes)`,
+      });
       loadDir(cwd);
     } else {
       setToast({ type: 'err', text: data.error || 'Upload failed' });
     }
     e.target.value = '';
   };
+
+  const handleExtractExisting = async (entry: FileEntry) => {
+    const folderName = window.prompt(
+      `Extract '${entry.name}' into folder inside ${cwd} (leave blank for current directory):`,
+      entry.name.replace(/\.zip$/i, '')
+    );
+    if (folderName === null) return;
+    const targetDir = folderName.trim() ? `${cwd.replace(/\/$/, '')}/${folderName.trim()}` : cwd;
+    const res = await apiFetch('/api/v1/files/extract', {
+      method: 'POST',
+      body: JSON.stringify({ path: entry.path, target_dir: targetDir }),
+    });
+    const data = await res.json();
+    if (res.ok) {
+      setToast({ type: 'ok', text: `Extracted ${data.files} files into ${data.target_dir}` });
+      loadDir(cwd);
+    } else {
+      setToast({ type: 'err', text: data.error || 'Extract failed' });
+    }
+  };
+
+  const handleCompressSelected = async () => {
+    const selected = entries.filter((e) => checkedPaths[e.path]).map((e) => e.path);
+    if (selected.length === 0) return;
+    const outName = window.prompt('ZIP file name:', 'archive.zip');
+    if (!outName || !outName.trim()) return;
+    const res = await apiFetch('/api/v1/files/compress', {
+      method: 'POST',
+      body: JSON.stringify({ paths: selected, dir: cwd, output_name: outName.trim() }),
+    });
+    const data = await res.json();
+    if (res.ok) {
+      setToast({ type: 'ok', text: `Created ${data.name}. Click Download on the file to save it.` });
+      await loadDir(cwd);
+    } else {
+      setToast({ type: 'err', text: data.error || 'Compression failed' });
+    }
+  };
+
+  const handleDownload = async (entry: FileEntry) => {
+    const res = await apiFetch(`/api/v1/files/download?path=${encodeURIComponent(entry.path)}`);
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      setToast({ type: 'err', text: data.error || 'Download failed' });
+      return;
+    }
+    const blob = await res.blob();
+    const url = window.URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = entry.name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.URL.revokeObjectURL(url);
+  };
+
+  const openChmodModal = (entry: FileEntry) => {
+    setChmodEntry(entry);
+    setChmodOctal(entry.mode_octal || (entry.is_dir ? '0755' : '0644'));
+    setChmodRecursive(false);
+  };
+
+  const applyChmod = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!chmodEntry) return;
+    const res = await apiFetch('/api/v1/files/chmod', {
+      method: 'POST',
+      body: JSON.stringify({ path: chmodEntry.path, mode: chmodOctal, recursive: chmodRecursive }),
+    });
+    const data = await res.json();
+    if (res.ok) {
+      setToast({ type: 'ok', text: `Updated permissions for ${chmodEntry.name} to ${data.mode}` });
+      setChmodEntry(null);
+      loadDir(cwd);
+    } else {
+      setToast({ type: 'err', text: data.error || 'Permission update failed' });
+    }
+  };
+
+  const selectedCount = entries.filter((e) => checkedPaths[e.path]).length;
 
   const goParentDir = () => {
     if (roots.includes(cwd)) return;
@@ -177,7 +286,7 @@ export function FileManagerView() {
           </span>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             onClick={handleCreateFile}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200"
@@ -189,8 +298,25 @@ export function FileManagerView() {
           <label className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 cursor-pointer">
             <Upload className="w-3.5 h-3.5" />
             <span>Upload</span>
-            <input type="file" onChange={handleUpload} className="hidden" />
+            <input type="file" onChange={(e) => handleUpload(e, false)} className="hidden" />
           </label>
+
+          <label className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600/20 border border-indigo-500/30 hover:bg-indigo-600/30 text-xs text-indigo-200 cursor-pointer">
+            <FolderArchive className="w-3.5 h-3.5" />
+            <span>Upload &amp; Unzip</span>
+            <input type="file" accept=".zip" onChange={(e) => handleUpload(e, true)} className="hidden" />
+          </label>
+
+          {selectedCount > 0 && (
+            <button
+              type="button"
+              onClick={handleCompressSelected}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-medium text-white"
+            >
+              <Archive className="w-3.5 h-3.5" />
+              <span>Compress ({selectedCount}) to ZIP</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -209,9 +335,27 @@ export function FileManagerView() {
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
         <div className="lg:col-span-5 bg-slate-900 border border-slate-800 rounded-xl overflow-hidden">
-          <div className="px-4 py-2.5 border-b border-slate-800 text-xs font-medium text-slate-400 flex justify-between">
-            <span>Name</span>
-            <span>Size</span>
+          <div className="px-4 py-2.5 border-b border-slate-800 text-xs font-medium text-slate-400 flex items-center justify-between">
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={entries.length > 0 && selectedCount === entries.length}
+                onChange={(e) => {
+                  if (e.target.checked) {
+                    const all: Record<string, boolean> = {};
+                    entries.forEach((en) => {
+                      all[en.path] = true;
+                    });
+                    setCheckedPaths(all);
+                  } else {
+                    setCheckedPaths({});
+                  }
+                }}
+                className="accent-indigo-500"
+              />
+              <span>Name</span>
+            </label>
+            <span>Perm / Size / Actions</span>
           </div>
           <div className="divide-y divide-slate-800/70 max-h-[480px] overflow-y-auto">
             {loading ? (
@@ -220,25 +364,68 @@ export function FileManagerView() {
               <div className="p-6 text-center text-xs text-slate-500">Directory is empty.</div>
             ) : (
               entries.map((entry) => (
-                <button
+                <div
                   key={entry.path}
-                  onClick={() => (entry.is_dir ? loadDir(entry.path) : openFile(entry.path))}
-                  className={`w-full px-4 py-2.5 flex items-center justify-between text-xs hover:bg-slate-800/50 transition text-left ${
+                  className={`px-4 py-2 flex items-center justify-between gap-2 text-xs hover:bg-slate-800/50 transition ${
                     selectedFile === entry.path ? 'bg-indigo-600/15 text-indigo-300' : 'text-slate-200'
                   }`}
                 >
-                  <div className="flex items-center gap-2.5 truncate pr-2">
-                    {entry.is_dir ? (
-                      <Folder className="w-4 h-4 text-amber-400 shrink-0" />
-                    ) : (
-                      <FileCode className="w-4 h-4 text-slate-400 shrink-0" />
-                    )}
-                    <span className="truncate font-mono">{entry.name}</span>
+                  <div className="flex items-center gap-2 min-w-0 flex-1">
+                    <input
+                      type="checkbox"
+                      checked={!!checkedPaths[entry.path]}
+                      onChange={(e) =>
+                        setCheckedPaths((prev) => ({ ...prev, [entry.path]: e.target.checked }))
+                      }
+                      className="accent-indigo-500 shrink-0"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => (entry.is_dir ? loadDir(entry.path) : openFile(entry.path))}
+                      className="flex items-center gap-2 truncate text-left flex-1"
+                    >
+                      {entry.is_dir ? (
+                        <Folder className="w-4 h-4 text-amber-400 shrink-0" />
+                      ) : (
+                        <FileCode className="w-4 h-4 text-slate-400 shrink-0" />
+                      )}
+                      <span className="truncate font-mono">{entry.name}</span>
+                    </button>
                   </div>
-                  <span className="text-[11px] text-slate-500 shrink-0">
-                    {entry.is_dir ? 'DIR' : formatBytes(entry.size)}
-                  </span>
-                </button>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => openChmodModal(entry)}
+                      className="px-1.5 py-0.5 rounded bg-slate-950 border border-slate-800 hover:border-indigo-500/50 font-mono text-[10px] text-slate-300"
+                      title="Change Permissions (chmod)"
+                    >
+                      {entry.mode_octal || (entry.is_dir ? '0755' : '0644')}
+                    </button>
+                    <span className="text-[11px] text-slate-500 w-14 text-right">
+                      {entry.is_dir ? 'DIR' : formatBytes(entry.size)}
+                    </span>
+                    {!entry.is_dir && entry.name.toLowerCase().endsWith('.zip') && (
+                      <button
+                        type="button"
+                        onClick={() => handleExtractExisting(entry)}
+                        className="p-1 rounded bg-slate-800 hover:bg-indigo-600/40 text-indigo-300"
+                        title="Unzip / Extract"
+                      >
+                        <FolderArchive className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                    {!entry.is_dir && (
+                      <button
+                        type="button"
+                        onClick={() => handleDownload(entry)}
+                        className="p-1 rounded bg-slate-800 hover:bg-emerald-600/40 text-emerald-300"
+                        title="Download file"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
               ))
             )}
           </div>
@@ -280,6 +467,68 @@ export function FileManagerView() {
           )}
         </div>
       </div>
+
+      {chmodEntry && (
+        <div className="fixed inset-0 bg-black/70 flex items-center justify-center p-4 z-50">
+          <form onSubmit={applyChmod} className="bg-slate-900 border border-slate-800 rounded-xl w-full max-w-md p-5 space-y-4 text-xs">
+            <div className="flex items-center justify-between text-white font-semibold">
+              <span className="flex items-center gap-2">
+                <Shield className="w-4 h-4 text-indigo-400" />
+                <span>Permissions: {chmodEntry.name}</span>
+              </span>
+              <button type="button" onClick={() => setChmodEntry(null)} className="text-slate-400 hover:text-white">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div>
+              <label className="block text-slate-400 mb-1">Octal Mode (e.g. 0644, 0755, 0600)</label>
+              <input
+                type="text"
+                required
+                pattern="^0?[0-7]{3}$"
+                value={chmodOctal}
+                onChange={(e) => setChmodOctal(e.target.value)}
+                className="w-full px-3 py-2 rounded bg-slate-950 border border-slate-800 font-mono text-white"
+              />
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {['0644', '0755', '0600', '0700', '0775'].map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => setChmodOctal(preset)}
+                  className={`px-2.5 py-1 rounded font-mono border ${
+                    chmodOctal === preset
+                      ? 'bg-indigo-600/30 border-indigo-500 text-indigo-200'
+                      : 'bg-slate-950 border-slate-800 text-slate-300'
+                  }`}
+                >
+                  {preset}
+                </button>
+              ))}
+            </div>
+            {chmodEntry.is_dir && (
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={chmodRecursive}
+                  onChange={(e) => setChmodRecursive(e.target.checked)}
+                  className="accent-indigo-500"
+                />
+                <span className="text-slate-200">Apply recursively to all files and subdirectories</span>
+              </label>
+            )}
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setChmodEntry(null)} className="px-3 py-1.5 rounded bg-slate-800 text-slate-200">
+                Cancel
+              </button>
+              <button type="submit" className="px-4 py-1.5 rounded bg-indigo-600 hover:bg-indigo-500 text-white font-medium">
+                Save Permissions
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 }

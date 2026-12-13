@@ -318,6 +318,17 @@ func (m *Manager) Handle2FAVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	isHTTPS := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+	http.SetCookie(w, &http.Cookie{
+		Name:     "vxpanel_session",
+		Value:    accessToken,
+		Path:     "/",
+		MaxAge:   86400,
+		HttpOnly: true,
+		Secure:   isHTTPS,
+		SameSite: http.SameSiteStrictMode,
+	})
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"token":      accessToken,
 		"expires_in": 86400,
@@ -387,18 +398,33 @@ func (m *Manager) HandleMe(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// HandleLogout clears the HttpOnly session cookie.
+func (m *Manager) HandleLogout(w http.ResponseWriter, r *http.Request) {
+	isHTTPS := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+	http.SetCookie(w, &http.Cookie{
+		Name:     "vxpanel_session",
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   isHTTPS,
+		SameSite: http.SameSiteStrictMode,
+	})
+	writeJSON(w, http.StatusOK, map[string]string{"status": "logged out"})
+}
+
 // RequireAuth protects all administrative, proxy, Docker, firewall, and MCP routes.
 func (m *Manager) RequireAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var rawToken string
 		authHeader := r.Header.Get("Authorization")
-		if authHeader == "" || !strings.HasPrefix(authHeader, "Bearer ") {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "missing bearer token"})
-			return
+		if strings.HasPrefix(authHeader, "Bearer ") {
+			rawToken = strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
+		} else if c, err := r.Cookie("vxpanel_session"); err == nil {
+			rawToken = strings.TrimSpace(c.Value)
 		}
-
-		rawToken := strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
 		if rawToken == "" {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "empty bearer token"})
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "missing authentication token"})
 			return
 		}
 

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"time"
 
@@ -28,8 +29,12 @@ func NewHandler(jwtSecret string) *Handler {
 			ReadBufferSize:  4096,
 			WriteBufferSize: 4096,
 			CheckOrigin: func(r *http.Request) bool {
-				// In production, restrict to your panel's Origin host if desired
-				return true
+				origin := strings.TrimSpace(r.Header.Get("Origin"))
+				if origin == "" {
+					return true
+				}
+				origin = strings.TrimPrefix(strings.TrimPrefix(origin, "https://"), "http://")
+				return strings.EqualFold(origin, r.Host)
 			},
 		},
 	}

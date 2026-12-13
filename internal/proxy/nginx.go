@@ -32,8 +32,12 @@ server {
     server_name {{ .Domain }};
 
     client_max_body_size {{ .ClientMaxBody }};
+    {{- if .IndexFiles }}
+    index {{ .IndexFiles }};
+    {{- end }}
     {{- if .GzipEnabled }}
     gzip on;
+    gzip_vary on;
     gzip_types text/plain text/css application/json application/javascript text/xml application/xml;
     {{- end }}
 
@@ -41,6 +45,12 @@ server {
     add_header X-Frame-Options "SAMEORIGIN" always;
     add_header X-Content-Type-Options "nosniff" always;
     add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+    {{- if .SecurityHeaders }}
+    add_header Permissions-Policy "camera=(), display-capture=(), geolocation=(), microphone=(), payment=(), usb=()" always;
+    {{- if .CustomCertPath }}
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    {{- end }}
+    {{- end }}
 
     # Access & Error Logs for CrowdSec & AI Log Diagnostics
     access_log /var/log/nginx/{{ .SafeName }}.access.log;
@@ -69,8 +79,12 @@ server {
         # WebSocket & Server-Sent Events (SSE) support for n8n & AI streaming
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
+        {{- if .ProxyBuffering }}
+        proxy_buffering on;
+        {{- else }}
         proxy_buffering off;
         proxy_cache off;
+        {{- end }}
 
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
@@ -118,6 +132,9 @@ func (n *NginxDriver) UpsertSite(cfg SiteConfig) error {
 		"ClientMaxBody":    cfg.ClientMaxBody,
 		"ProxyReadTimeout": readTimeout,
 		"GzipEnabled":      cfg.GzipEnabled,
+		"SecurityHeaders":  cfg.SecurityHeaders,
+		"ProxyBuffering":   cfg.ProxyBuffering,
+		"IndexFiles":       cfg.IndexFiles,
 		"CustomDirectives": cfg.CustomDirectives,
 		"Rules":            cfg.Rules,
 		"CustomCertPath":   cfg.CustomCertPath,

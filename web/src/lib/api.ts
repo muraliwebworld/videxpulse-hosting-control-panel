@@ -8,7 +8,7 @@ export async function apiFetch(url: string, options: RequestInit = {}): Promise<
     headers.set('Content-Type', 'application/json');
   }
 
-  const res = await fetch(url, { ...options, headers });
+  const res = await fetch(url, { ...options, headers, credentials: 'same-origin' });
   if (res.status === 401) {
     localStorage.removeItem('vxpanel_token');
     window.dispatchEvent(new Event('vxpanel:unauthorized'));

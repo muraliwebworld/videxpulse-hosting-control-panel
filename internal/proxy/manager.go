@@ -30,7 +30,11 @@ type SiteConfig struct {
 	ClientMaxBody    string     `json:"client_max_body"` // e.g. "100M" for n8n/AI
 	ProxyReadTimeout string     `json:"proxy_read_timeout,omitempty"`
 	GzipEnabled      bool       `json:"gzip_enabled,omitempty"`
+	SecurityHeaders  bool       `json:"security_headers,omitempty"`
+	ProxyBuffering   bool       `json:"proxy_buffering,omitempty"`
+	IndexFiles       string     `json:"index_files,omitempty"`
 	CustomDirectives string     `json:"custom_directives,omitempty"`
+	ApacheDirectives string     `json:"apache_directives,omitempty"`
 	Rules            []SiteRule `json:"rules,omitempty"`
 	CustomCertPath   string     `json:"custom_cert_path,omitempty"`
 	CustomKeyPath    string     `json:"custom_key_path,omitempty"`

@@ -208,8 +208,12 @@ func (a *App) StartServer(jwtSecret string) {
 	r.Use(middleware.Logger)
 	r.Use(middleware.Recoverer)
 	r.Use(middleware.Timeout(60 * time.Second))
+	r.Use(securityHeadersMiddleware)
 	r.Use(cors.Handler(cors.Options{
-		AllowedOrigins:   []string{"*"},
+		AllowOriginFunc: func(r *http.Request, origin string) bool {
+			clean := strings.TrimPrefix(strings.TrimPrefix(origin, "https://"), "http://")
+			return strings.EqualFold(clean, r.Host)
+		},
 		AllowedMethods:   []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
 		AllowedHeaders:   []string{"Accept", "Authorization", "Content-Type"},
 		AllowCredentials: true,
@@ -221,6 +225,7 @@ func (a *App) StartServer(jwtSecret string) {
 		r.Get("/health", a.handleHealth)
 		r.Post("/auth/login", authMgr.HandleLogin)
 		r.Post("/auth/2fa/verify", authMgr.Handle2FAVerify)
+		r.Post("/auth/logout", authMgr.HandleLogout)
 		r.Get("/terminal/ws", termHandler.ServeWS) // Authenticates via ?token= query param
 
 		// Protected routes (JWT or VXPANEL_API_TOKEN required)
@@ -317,6 +322,10 @@ func (a *App) StartServer(jwtSecret string) {
 			r.Get("/files/read", fileMgr.HandleRead)
 			r.Post("/files/write", fileMgr.HandleWrite)
 			r.Post("/files/upload", fileMgr.HandleUpload)
+			r.Post("/files/extract", fileMgr.HandleExtract)
+			r.Post("/files/compress", fileMgr.HandleCompress)
+			r.Get("/files/download", fileMgr.HandleDownload)
+			r.Post("/files/chmod", fileMgr.HandleChmod)
 
 			// Backups & SSL
 			r.Get("/backups/config", a.handleGetBackupConfig)
@@ -407,6 +416,49 @@ func (a *App) StartServer(jwtSecret string) {
 }
 
 // --- Handlers ---
+
+func securityHeadersMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		h.Set("Permissions-Policy", "camera=(), display-capture=(), geolocation=(), microphone=(), payment=(), usb=()")
+		h.Set("Cross-Origin-Opener-Policy", "same-origin")
+		h.Set("Content-Security-Policy", "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; img-src 'self' data: blob:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' ws: wss:; worker-src 'self' blob:; manifest-src 'self';")
+		if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
+		if strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/" || !strings.Contains(r.URL.Path, ".") {
+			h.Set("Cache-Control", "no-store")
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func isValidDomain(d string) bool {
+	if len(d) == 0 || len(d) > 253 {
+		return false
+	}
+	for _, ch := range d {
+		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '-') {
+			return false
+		}
+	}
+	return strings.Contains(d, ".")
+}
+
+func isValidContainerName(c string) bool {
+	if len(c) == 0 || len(c) > 128 {
+		return false
+	}
+	for _, ch := range c {
+		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '-' || ch == '_') {
+			return false
+		}
+	}
+	return true
+}
 
 func (a *App) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -557,6 +609,11 @@ func (a *App) handleCreateSite(w http.ResponseWriter, r *http.Request) {
 	var cfg proxy.SiteConfig
 	if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid site payload"})
+		return
+	}
+	cfg.Domain = strings.ToLower(strings.TrimSpace(cfg.Domain))
+	if !isValidDomain(cfg.Domain) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid domain name"})
 		return
 	}
 	if cfg.Engine == "" {
@@ -1342,6 +1399,10 @@ func (a *App) handleCreateSiteRule(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "source_path and target_url are required"})
 		return
 	}
+	if strings.ContainsAny(req.SourcePath, "\r\n{};") || strings.ContainsAny(req.TargetURL, "\r\n{};") {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid characters in source_path or target_url"})
+		return
+	}
 	if req.RuleType == "" {
 		req.RuleType = "redirect_301"
 	}
@@ -1382,7 +1443,11 @@ func (a *App) handleGetSiteSettings(w http.ResponseWriter, r *http.Request) {
 		ClientMaxBody    string `json:"client_max_body"`
 		ProxyReadTimeout string `json:"proxy_read_timeout"`
 		GzipEnabled      bool   `json:"gzip_enabled"`
+		SecurityHeaders  bool   `json:"security_headers"`
+		ProxyBuffering   bool   `json:"proxy_buffering"`
+		IndexFiles       string `json:"index_files"`
 		CustomDirectives string `json:"custom_directives"`
+		ApacheDirectives string `json:"apache_directives"`
 	}
 	_ = json.Unmarshal([]byte(raw), &s)
 	if s.ClientMaxBody == "" {
@@ -1390,6 +1455,9 @@ func (a *App) handleGetSiteSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.ProxyReadTimeout == "" {
 		s.ProxyReadTimeout = "300s"
+	}
+	if s.IndexFiles == "" {
+		s.IndexFiles = "index.html index.htm index.php"
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"settings": s})
 }
@@ -1400,7 +1468,11 @@ func (a *App) handleSaveSiteSettings(w http.ResponseWriter, r *http.Request) {
 		ClientMaxBody    string `json:"client_max_body"`
 		ProxyReadTimeout string `json:"proxy_read_timeout"`
 		GzipEnabled      bool   `json:"gzip_enabled"`
+		SecurityHeaders  bool   `json:"security_headers"`
+		ProxyBuffering   bool   `json:"proxy_buffering"`
+		IndexFiles       string `json:"index_files"`
 		CustomDirectives string `json:"custom_directives"`
+		ApacheDirectives string `json:"apache_directives"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&s); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
@@ -1743,8 +1815,8 @@ func (a *App) handleUpdateDatabasePassword(w http.ResponseWriter, r *http.Reques
 		Username  string `json:"username"`
 		Password  string `json:"password"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Container == "" || len(req.Password) < 6 {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "container and password (min 6 chars) are required"})
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || !isValidContainerName(req.Container) || len(req.Password) < 6 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid container and password (min 6 chars) are required"})
 		return
 	}
 	cleanUser := strings.Map(func(r rune) rune {
@@ -1839,8 +1911,8 @@ func (a *App) handleCreateDatabase(w http.ResponseWriter, r *http.Request) {
 		Container string `json:"container"`
 		Database  string `json:"database"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Container == "" || req.Database == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "container and database are required"})
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || !isValidContainerName(req.Container) || req.Database == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid container and database are required"})
 		return
 	}
 	cleanDB := strings.Map(func(r rune) rune {
@@ -1881,8 +1953,8 @@ func (a *App) handleDeleteDatabase(w http.ResponseWriter, r *http.Request) {
 	if req.Database == "" {
 		req.Database = r.URL.Query().Get("database")
 	}
-	if req.Container == "" || req.Database == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "container and database are required"})
+	if !isValidContainerName(req.Container) || req.Database == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid container and database are required"})
 		return
 	}
 	cleanDB := strings.Map(func(r rune) rune {

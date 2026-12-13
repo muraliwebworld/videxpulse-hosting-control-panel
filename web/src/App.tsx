@@ -240,7 +240,12 @@ export function App() {
     return <LoginView onSuccess={(newToken) => setToken(newToken)} />;
   }
 
-  const logout = () => {
+  const logout = async () => {
+    try {
+      await apiFetch('/api/v1/auth/logout', { method: 'POST' });
+    } catch {
+      // ignore transient error
+    }
     localStorage.removeItem('vxpanel_token');
     setToken(null);
   };

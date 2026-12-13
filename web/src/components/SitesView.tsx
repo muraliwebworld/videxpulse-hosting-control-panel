@@ -67,7 +67,11 @@ export function SitesView() {
     client_max_body: '100M',
     proxy_read_timeout: '300s',
     gzip_enabled: true,
+    security_headers: true,
+    proxy_buffering: false,
+    index_files: 'index.html index.htm index.php',
     custom_directives: '',
+    apache_directives: '',
   });
 
   const loadSites = async () => {
@@ -560,14 +564,14 @@ export function SitesView() {
 
       {settingsDomain && (
         <div className="fixed inset-0 bg-black/70 flex items-center justify-center p-4 z-50">
-          <form onSubmit={saveSiteSettings} className="bg-slate-900 border border-slate-800 rounded-xl w-full max-w-lg p-5 space-y-4 text-xs">
+          <form onSubmit={saveSiteSettings} className="bg-slate-900 border border-slate-800 rounded-xl w-full max-w-2xl p-5 space-y-4 text-xs max-h-[85vh] overflow-y-auto">
             <div className="flex items-center justify-between text-white font-semibold">
-              <span>Server Settings — {settingsDomain}</span>
+              <span>Nginx &amp; Apache Settings — {settingsDomain}</span>
               <button type="button" onClick={() => setSettingsDomain(null)} className="text-slate-400 hover:text-white">
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div>
                 <label className="block text-slate-400 mb-1">Max Upload Size</label>
                 <input
@@ -586,23 +590,62 @@ export function SitesView() {
                   className="w-full px-3 py-2 rounded bg-slate-950 border border-slate-800 font-mono text-white"
                 />
               </div>
+              <div>
+                <label className="block text-slate-400 mb-1">Index Files</label>
+                <input
+                  type="text"
+                  value={siteSettings.index_files}
+                  onChange={(e) => setSiteSettings({ ...siteSettings, index_files: e.target.value })}
+                  className="w-full px-3 py-2 rounded bg-slate-950 border border-slate-800 font-mono text-white"
+                />
+              </div>
             </div>
-            <label className="flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={siteSettings.gzip_enabled}
-                onChange={(e) => setSiteSettings({ ...siteSettings, gzip_enabled: e.target.checked })}
-                className="accent-indigo-500"
-              />
-              <span className="text-slate-200">Enable Gzip Compression (Nginx)</span>
-            </label>
+            <div className="flex flex-wrap gap-4">
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={siteSettings.gzip_enabled}
+                  onChange={(e) => setSiteSettings({ ...siteSettings, gzip_enabled: e.target.checked })}
+                  className="accent-indigo-500"
+                />
+                <span className="text-slate-200">Enable Gzip Compression</span>
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={siteSettings.security_headers}
+                  onChange={(e) => setSiteSettings({ ...siteSettings, security_headers: e.target.checked })}
+                  className="accent-indigo-500"
+                />
+                <span className="text-slate-200">Strict Security Headers (HSTS &amp; Permissions-Policy)</span>
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={siteSettings.proxy_buffering}
+                  onChange={(e) => setSiteSettings({ ...siteSettings, proxy_buffering: e.target.checked })}
+                  className="accent-indigo-500"
+                />
+                <span className="text-slate-200">Enable Proxy Buffering</span>
+              </label>
+            </div>
             <div>
-              <label className="block text-slate-400 mb-1">Custom Directives (Nginx)</label>
+              <label className="block text-slate-400 mb-1">Additional Nginx Directives</label>
               <textarea
                 rows={4}
                 value={siteSettings.custom_directives}
                 onChange={(e) => setSiteSettings({ ...siteSettings, custom_directives: e.target.value })}
                 placeholder="# e.g. add_header Cache-Control 'public, max-age=3600';"
+                className="w-full p-2.5 rounded bg-slate-950 border border-slate-800 font-mono text-white"
+              />
+            </div>
+            <div>
+              <label className="block text-slate-400 mb-1">Additional Apache Directives</label>
+              <textarea
+                rows={3}
+                value={siteSettings.apache_directives}
+                onChange={(e) => setSiteSettings({ ...siteSettings, apache_directives: e.target.value })}
+                placeholder="# e.g. Header set X-Frame-Options SAMEORIGIN"
                 className="w-full p-2.5 rounded bg-slate-950 border border-slate-800 font-mono text-white"
               />
             </div>
