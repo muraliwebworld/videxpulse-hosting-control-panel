@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import {
   Activity,
+  ArrowUpCircle,
+  Bell,
   BookOpen,
   Bot,
   ChevronDown,
@@ -141,6 +143,14 @@ export function App() {
   const [settingsExpanded, setSettingsExpanded] = useState(() => window.location.pathname.startsWith('/settings'));
   const [sysInfo, setSysInfo] = useState<SystemInfo | null>(null);
   const [copilotOpen, setCopilotOpen] = useState(false);
+  const [notifOpen, setNotifOpen] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<{
+    current_version: string;
+    latest_version: string;
+    update_available: boolean;
+    error?: string;
+  } | null>(null);
+  const [upgrading, setUpgrading] = useState(false);
   const [deployJobs, setDeployJobs] = useState<DeployJob[]>([]);
   const [dismissedJobKeys, setDismissedJobKeys] = useState<Record<string, boolean>>(() => {
     try {
@@ -222,10 +232,41 @@ export function App() {
     }
   };
 
+  const checkForUpdates = async () => {
+    if (!token) return;
+    try {
+      const res = await apiFetch('/api/v1/system/update-check');
+      if (res.ok) setUpdateInfo(await res.json());
+    } catch {
+      // ignore transient error
+    }
+  };
+
+  const triggerUpgrade = async () => {
+    if (
+      !window.confirm(
+        `Upgrade VidexPulse Control Panel from ${updateInfo?.current_version} to ${updateInfo?.latest_version}? The panel will restart briefly (~3s).`
+      )
+    ) {
+      return;
+    }
+    setUpgrading(true);
+    setNotifOpen(false);
+    try {
+      const res = await apiFetch('/api/v1/system/upgrade', { method: 'POST' });
+      if (res.ok) {
+        await fetchJobs();
+      }
+    } finally {
+      setUpgrading(false);
+    }
+  };
+
   useEffect(() => {
     if (!token) return;
     fetchSystem();
     fetchJobs();
+    checkForUpdates();
     const hasActive = deployJobs.some((j) => j.status === 'deploying');
     const sysTimer = setInterval(fetchSystem, 10000);
     const jobTimer = setInterval(fetchJobs, hasActive ? 2500 : 10000);
@@ -301,7 +342,68 @@ export function App() {
           </button>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 relative">
+          <button
+            type="button"
+            onClick={() => {
+              setNotifOpen((v) => !v);
+              checkForUpdates();
+            }}
+            title="Notifications & Updates"
+            className="relative p-2 text-slate-300 hover:text-white rounded-lg hover:bg-slate-800 border border-slate-800"
+          >
+            <Bell className="w-4 h-4" />
+            {updateInfo?.update_available && (
+              <span className="absolute -top-1 -right-1 px-1.5 py-0.2 rounded-full bg-amber-500 text-slate-950 text-[9px] font-bold uppercase leading-tight shadow">
+                New
+              </span>
+            )}
+          </button>
+
+          {notifOpen && (
+            <div className="absolute right-0 top-11 w-80 bg-slate-900 border border-slate-700 rounded-xl shadow-2xl p-4 z-50 space-y-3 text-xs">
+              <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+                <span className="font-semibold text-white">Notifications</span>
+                <button
+                  type="button"
+                  onClick={checkForUpdates}
+                  className="text-[11px] text-indigo-400 hover:underline"
+                >
+                  Check Now
+                </button>
+              </div>
+              {updateInfo?.update_available ? (
+                <div className="bg-amber-500/10 border border-amber-500/30 rounded-lg p-3 space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-amber-300 flex items-center gap-1.5">
+                      <ArrowUpCircle className="w-4 h-4" />
+                      <span>Upgrade Available</span>
+                    </span>
+                    <span className="px-1.5 py-0.5 rounded bg-amber-500 text-slate-950 text-[10px] font-bold">
+                      NEW
+                    </span>
+                  </div>
+                  <p className="text-slate-300 text-[11px]">
+                    Latest version <code className="text-amber-300">{updateInfo.latest_version}</code> is ready on videxpulse.com (Current: <code className="text-slate-200">{updateInfo.current_version}</code>).
+                  </p>
+                  <button
+                    type="button"
+                    disabled={upgrading}
+                    onClick={triggerUpgrade}
+                    className="w-full flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold disabled:opacity-50"
+                  >
+                    <ArrowUpCircle className="w-3.5 h-3.5" />
+                    <span>{upgrading ? 'Upgrading...' : `Upgrade to ${updateInfo.latest_version}`}</span>
+                  </button>
+                </div>
+              ) : (
+                <div className="text-slate-400 py-2">
+                  You are running the latest version ({updateInfo?.current_version || sysInfo?.version || 'v1.0.5'}).
+                </div>
+              )}
+            </div>
+          )}
+
           <button
             onClick={() => setCopilotOpen(true)}
             className="flex items-center gap-2 px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-medium text-white"

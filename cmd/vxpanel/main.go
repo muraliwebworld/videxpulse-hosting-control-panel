@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -235,6 +236,8 @@ func (a *App) StartServer(jwtSecret string) {
 			r.Get("/auth/me", authMgr.HandleMe)
 			r.Post("/auth/change-password", authMgr.HandleChangePassword)
 			r.Get("/system/info", a.handleSystemInfo)
+			r.Get("/system/update-check", a.handleCheckUpdate)
+			r.Post("/system/upgrade", a.handleSelfUpgrade)
 			r.Get("/system/memory", a.handleSystemMemory)
 			r.Get("/system/storage", a.handleSystemStorage)
 			r.Post("/system/optimize-disk", a.handleOptimizeDisk)
@@ -486,6 +489,159 @@ func (a *App) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 			"crowdsec": crowdsecStatus,
 		},
 	})
+}
+
+type latestBuildMeta struct {
+	Version     string `json:"version"`
+	Filename    string `json:"filename"`
+	SizeBytes   int64  `json:"size_bytes"`
+	SHA256      string `json:"sha256"`
+	DownloadURL string `json:"download_url"`
+}
+
+func fetchLatestBuildMeta() (latestBuildMeta, error) {
+	url := getEnv("VXPANEL_UPDATE_URL", "https://www.videxpulse.com/api/builds/latest/version")
+	client := &http.Client{Timeout: 6 * time.Second}
+	resp, err := client.Get(url)
+	if err != nil {
+		return latestBuildMeta{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return latestBuildMeta{}, fmt.Errorf("update server returned HTTP %d", resp.StatusCode)
+	}
+	var meta latestBuildMeta
+	if err := json.NewDecoder(resp.Body).Decode(&meta); err != nil {
+		return latestBuildMeta{}, err
+	}
+	return meta, nil
+}
+
+func isNewerVersion(current, latest string) bool {
+	parse := func(v string) []int {
+		v = strings.TrimPrefix(strings.TrimSpace(v), "v")
+		if idx := strings.IndexByte(v, '-'); idx >= 0 {
+			v = v[:idx]
+		}
+		parts := strings.Split(v, ".")
+		out := make([]int, 3)
+		for i := 0; i < len(parts) && i < 3; i++ {
+			out[i], _ = strconv.Atoi(parts[i])
+		}
+		return out
+	}
+	c := parse(current)
+	l := parse(latest)
+	for i := 0; i < 3; i++ {
+		if l[i] > c[i] {
+			return true
+		}
+		if l[i] < c[i] {
+			return false
+		}
+	}
+	return false
+}
+
+func (a *App) handleCheckUpdate(w http.ResponseWriter, r *http.Request) {
+	meta, err := fetchLatestBuildMeta()
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"current_version":  Version,
+			"latest_version":   Version,
+			"update_available": false,
+			"error":            err.Error(),
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"current_version":  Version,
+		"latest_version":   meta.Version,
+		"update_available": isNewerVersion(Version, meta.Version),
+		"sha256":           meta.SHA256,
+		"size_bytes":       meta.SizeBytes,
+	})
+}
+
+func (a *App) handleSelfUpgrade(w http.ResponseWriter, r *http.Request) {
+	jobKey := "panel-upgrade"
+	if a.isBgJobRunning(jobKey) {
+		writeJSON(w, http.StatusAccepted, map[string]any{"status": "upgrading"})
+		return
+	}
+	job := a.startBgJob(jobKey, "panel-upgrade", "Checking latest VidexPulse Control Panel release...")
+	actor := auth.ActorFromContext(r)
+	go func() {
+		meta, err := fetchLatestBuildMeta()
+		if err != nil {
+			a.finishBgJob(jobKey, "failed", fmt.Sprintf("Update check failed: %v", err))
+			return
+		}
+		dlURL := meta.DownloadURL
+		if dlURL == "" {
+			dlURL = "https://www.videxpulse.com/api/builds/latest/download"
+		}
+		a.bgMu.Lock()
+		if j := a.bgJobs[jobKey]; j != nil {
+			j.Message = fmt.Sprintf("Downloading VidexPulse Control Panel %s...", meta.Version)
+		}
+		a.bgMu.Unlock()
+
+		client := &http.Client{Timeout: 120 * time.Second}
+		resp, err := client.Get(dlURL)
+		if err != nil {
+			a.finishBgJob(jobKey, "failed", fmt.Sprintf("Download failed: %v", err))
+			return
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			a.finishBgJob(jobKey, "failed", fmt.Sprintf("Download returned HTTP %d", resp.StatusCode))
+			return
+		}
+
+		tmpPath := "/tmp/vxpanel-upgrade.bin"
+		outFile, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0755)
+		if err != nil {
+			a.finishBgJob(jobKey, "failed", fmt.Sprintf("Failed to create temp file: %v", err))
+			return
+		}
+		hasher := sha256.New()
+		_, copyErr := io.Copy(io.MultiWriter(outFile, hasher), resp.Body)
+		_ = outFile.Close()
+		if copyErr != nil {
+			_ = os.Remove(tmpPath)
+			a.finishBgJob(jobKey, "failed", fmt.Sprintf("Download stream failed: %v", copyErr))
+			return
+		}
+
+		gotSHA := hex.EncodeToString(hasher.Sum(nil))
+		if meta.SHA256 != "" && !strings.EqualFold(gotSHA, meta.SHA256) {
+			_ = os.Remove(tmpPath)
+			a.finishBgJob(jobKey, "failed", fmt.Sprintf("SHA-256 mismatch (expected %s, got %s)", meta.SHA256, gotSHA))
+			return
+		}
+
+		if err := os.Chmod(tmpPath, 0755); err != nil {
+			_ = os.Remove(tmpPath)
+			a.finishBgJob(jobKey, "failed", fmt.Sprintf("chmod failed: %v", err))
+			return
+		}
+		if out, err := exec.Command("mv", "-f", tmpPath, "/usr/local/bin/vxpanel").CombinedOutput(); err != nil {
+			_ = os.Remove(tmpPath)
+			a.finishBgJob(jobKey, "failed", fmt.Sprintf("Replace binary failed: %v (%s)", err, strings.TrimSpace(string(out))))
+			return
+		}
+
+		db.RecordAudit(a.DB, actor, "panel.upgrade", meta.Version, gotSHA)
+		a.finishBgJob(jobKey, "running", fmt.Sprintf("Upgraded to %s! Restarting vxpanel service...", meta.Version))
+
+		go func() {
+			time.Sleep(1500 * time.Millisecond)
+			_ = exec.Command("systemctl", "restart", "vxpanel").Run()
+		}()
+	}()
+
+	writeJSON(w, http.StatusAccepted, map[string]any{"status": "upgrading", "job": job})
 }
 
 func (a *App) ensureDockerNetwork() {
