@@ -5,11 +5,13 @@ import {
   Bot,
   ChevronDown,
   ChevronRight,
+  Clock,
   Code2,
   Database,
   Eye,
   FolderOpen,
   Globe,
+  HardDrive,
   HardDriveUpload,
   Layers,
   Lock,
@@ -41,6 +43,9 @@ import { DatabasesView } from './components/DatabasesView';
 import { FTPView } from './components/FTPView';
 import { VisitorsView } from './components/VisitorsView';
 import { ScannerView } from './components/ScannerView';
+import { CronView } from './components/CronView';
+import { ResourcesView } from './components/ResourcesView';
+import { WebServerSettingsView } from './components/WebServerSettingsView';
 import { AICopilotDrawer } from './components/AICopilotDrawer';
 
 interface SystemInfo {
@@ -76,10 +81,13 @@ type TabKey =
   | 'visitors'
   | 'scanner'
   | 'backups'
+  | 'cron'
+  | 'resources'
   | 'events'
   | 'users'
   | 'profile'
   | 'settings:status'
+  | 'settings:webserver'
   | 'settings:firewall'
   | 'settings:banned'
   | 'settings:shield'
@@ -102,10 +110,13 @@ const TAB_TO_PATH: Record<TabKey, string> = {
   visitors: '/visitors',
   scanner: '/scanner',
   backups: '/backups',
+  cron: '/cron',
+  resources: '/resources',
   events: '/events',
   users: '/users',
   profile: '/profile',
   'settings:status': '/settings/status',
+  'settings:webserver': '/settings/webserver',
   'settings:firewall': '/settings/firewall',
   'settings:banned': '/settings/banned',
   'settings:shield': '/settings/shield',
@@ -393,6 +404,8 @@ export function App() {
           <NavBtn active={tab === 'visitors'} href={TAB_TO_PATH['visitors']} onClick={() => navigate('visitors')} icon={<Eye className="w-4 h-4" />} label="Visitors (10d)" />
           <NavBtn active={tab === 'scanner'} href={TAB_TO_PATH['scanner']} onClick={() => navigate('scanner')} icon={<ScanSearch className="w-4 h-4" />} label="Vuln Scanner" />
           <NavBtn active={tab === 'backups'} href={TAB_TO_PATH['backups']} onClick={() => navigate('backups')} icon={<HardDriveUpload className="w-4 h-4" />} label="Backups" />
+          <NavBtn active={tab === 'cron'} href={TAB_TO_PATH['cron']} onClick={() => navigate('cron')} icon={<Clock className="w-4 h-4" />} label="Cron Jobs" />
+          <NavBtn active={tab === 'resources'} href={TAB_TO_PATH['resources']} onClick={() => navigate('resources')} icon={<HardDrive className="w-4 h-4" />} label="System & Storage" />
           <NavBtn active={tab === 'events'} href={TAB_TO_PATH['events']} onClick={() => navigate('events')} icon={<Activity className="w-4 h-4" />} label="Events & n8n" />
           <NavBtn active={tab === 'users'} href={TAB_TO_PATH['users']} onClick={() => navigate('users')} icon={<Users className="w-4 h-4" />} label="Users" />
           <NavBtn active={tab === 'profile'} href={TAB_TO_PATH['profile']} onClick={() => navigate('profile')} icon={<UserCircle className="w-4 h-4" />} label="My Profile" />
@@ -423,6 +436,7 @@ export function App() {
             {settingsExpanded && (
               <div className="mt-1 ml-4 pl-2 border-l border-slate-800 space-y-0.5">
                 <SubNavBtn active={tab === 'settings:status'} href={TAB_TO_PATH['settings:status']} onClick={() => navigate('settings:status')} label="Server Status" />
+                <SubNavBtn active={tab === 'settings:webserver'} href={TAB_TO_PATH['settings:webserver']} onClick={() => navigate('settings:webserver')} label="Web Server & PHP" />
                 <SubNavBtn active={tab === 'settings:firewall'} href={TAB_TO_PATH['settings:firewall']} onClick={() => navigate('settings:firewall')} label="Firewall Rules" />
                 <SubNavBtn active={tab === 'settings:banned'} href={TAB_TO_PATH['settings:banned']} onClick={() => navigate('settings:banned')} label="Banned IPs" />
                 <SubNavBtn active={tab === 'settings:shield'} href={TAB_TO_PATH['settings:shield']} onClick={() => navigate('settings:shield')} label="Security Shield" />
@@ -445,7 +459,7 @@ export function App() {
               activeJobs={deployJobs}
             />
           )}
-          {tab === 'native-apps' && <NativeAppsView />}
+          {tab === 'native-apps' && <NativeAppsView onJobStarted={fetchJobs} />}
           {tab === 'databases' && (
             <DatabasesView
               onNavigate={(t) => navigate(t as TabKey)}
@@ -458,10 +472,15 @@ export function App() {
           {tab === 'visitors' && <VisitorsView />}
           {tab === 'scanner' && <ScannerView onJobStarted={fetchJobs} />}
           {tab === 'backups' && <BackupsView />}
+          {tab === 'cron' && <CronView onJobStarted={fetchJobs} />}
+          {tab === 'resources' && <ResourcesView onJobStarted={fetchJobs} />}
           {tab === 'events' && <EventsView />}
           {tab === 'users' && <UsersView />}
           {tab === 'profile' && <ProfileView />}
-          {tab.startsWith('settings:') && <SettingsView subPage={tab.replace('settings:', '') as SettingsSubPage} />}
+          {tab === 'settings:webserver' && <WebServerSettingsView />}
+          {tab.startsWith('settings:') && tab !== 'settings:webserver' && (
+            <SettingsView subPage={tab.replace('settings:', '') as SettingsSubPage} />
+          )}
           {tab === 'terminal' && <TerminalView />}
           {tab === 'help' && <HelpView />}
         </main>

@@ -28,6 +28,7 @@ import (
 	"github.com/muraliwebworld/vxpanel-web-panel/internal/apps"
 	"github.com/muraliwebworld/vxpanel-web-panel/internal/auth"
 	"github.com/muraliwebworld/vxpanel-web-panel/internal/backup"
+	"github.com/muraliwebworld/vxpanel-web-panel/internal/cron"
 	"github.com/muraliwebworld/vxpanel-web-panel/internal/db"
 	"github.com/muraliwebworld/vxpanel-web-panel/internal/docker"
 	"github.com/muraliwebworld/vxpanel-web-panel/internal/events"
@@ -53,6 +54,7 @@ type App struct {
 	Proxy    *proxy.DualProxyManager
 	Docker   *docker.Provisioner
 	FTP      *ftp.Manager
+	Cron     *cron.Manager
 	Events   *events.Bus
 	Backup   *backup.Scheduler
 	SSL      *ssl.Monitor
@@ -165,6 +167,7 @@ func main() {
 			Proxy:    proxy.NewDualProxyManager(),
 			Docker:   docker.NewProvisioner(dataDir+"/stacks", database),
 			FTP:      ftp.NewManager(database, driver.Info().Family),
+			Cron:     cron.NewManager(database),
 			Events:   eventBus,
 			Backup:   backup.NewScheduler(database, eventBus, dataDir+"/backups"),
 			SSL:      ssl.NewMonitor(database, eventBus),
@@ -227,6 +230,9 @@ func (a *App) StartServer(jwtSecret string) {
 			r.Get("/auth/me", authMgr.HandleMe)
 			r.Post("/auth/change-password", authMgr.HandleChangePassword)
 			r.Get("/system/info", a.handleSystemInfo)
+			r.Get("/system/memory", a.handleSystemMemory)
+			r.Get("/system/storage", a.handleSystemStorage)
+			r.Post("/system/optimize-disk", a.handleOptimizeDisk)
 
 			// Sites & Dual Proxy
 			r.Get("/sites", a.handleListSites)
@@ -234,6 +240,23 @@ func (a *App) StartServer(jwtSecret string) {
 			r.Delete("/sites/{domain}", a.handleDeleteSite)
 			r.Post("/sites/{domain}/waf", a.handleToggleSiteWAF)
 			r.Get("/sites/{domain}/logs", a.handleSiteLogs)
+			r.Delete("/sites/{domain}/logs", a.handleClearSiteLogs)
+			r.Get("/sites/{domain}/rules", a.handleListSiteRules)
+			r.Post("/sites/{domain}/rules", a.handleCreateSiteRule)
+			r.Delete("/sites/{domain}/rules/{id}", a.handleDeleteSiteRule)
+			r.Get("/sites/{domain}/settings", a.handleGetSiteSettings)
+			r.Put("/sites/{domain}/settings", a.handleSaveSiteSettings)
+
+			// Web Server & PHP Tuning
+			r.Get("/webserver/settings", a.handleGetWebServerSettings)
+			r.Put("/webserver/settings", a.handleSaveWebServerSettings)
+
+			// Cron Jobs
+			r.Get("/cron", a.handleListCron)
+			r.Post("/cron", a.handleCreateCron)
+			r.Put("/cron/{id}", a.handleUpdateCron)
+			r.Delete("/cron/{id}", a.handleDeleteCron)
+			r.Post("/cron/{id}/run", a.handleRunCron)
 
 			// Docker Stacks & Background Jobs
 			r.Get("/jobs", a.handleListAllJobs)
@@ -244,6 +267,10 @@ func (a *App) StartServer(jwtSecret string) {
 			r.Post("/stacks/{name}/{action}", a.handleControlStack)
 			r.Delete("/stacks/{name}", a.handleDeleteStack)
 			r.Get("/stacks/{name}/logs", a.handleStackLogs)
+			r.Delete("/stacks/{name}/logs", a.handleClearStackLogs)
+			r.Get("/stacks/{name}/env", a.handleGetStackEnv)
+			r.Put("/stacks/{name}/env", a.handleSaveStackEnv)
+			r.Delete("/stacks/{name}/env/{key}", a.handleDeleteStackEnvKey)
 
 			// Firewall, CrowdSec, Services & SSH Hardening
 			r.Get("/firewall/rules", a.handleFirewallRules)
@@ -259,11 +286,14 @@ func (a *App) StartServer(jwtSecret string) {
 			r.Post("/security/scan", a.handleSecurityScan)
 			r.Post("/security/install-trivy", a.handleInstallTrivy)
 
-			// Native Apps (No Docker)
+			// Native Apps (No Docker) & Runtime Versions
 			r.Get("/native-apps", a.handleListNativeApps)
 			r.Post("/native-apps", a.handleDeployNativeApp)
 			r.Post("/native-apps/{name}/{action}", a.handleControlNativeApp)
 			r.Get("/native-apps/{name}/logs", a.handleNativeAppLogs)
+			r.Delete("/native-apps/{name}/logs", a.handleClearNativeAppLogs)
+			r.Get("/native-apps/runtimes", a.handleListRuntimes)
+			r.Post("/native-apps/runtimes/install", a.handleInstallRuntime)
 
 			// Users, Databases & Visitors
 			r.Get("/users", a.handleListUsers)
@@ -298,6 +328,7 @@ func (a *App) StartServer(jwtSecret string) {
 
 			// Event Bus, SSE & n8n Webhooks
 			r.Get("/events", a.handleListEvents)
+			r.Delete("/events", a.handleClearEvents)
 			r.Get("/events/stream", a.handleEventStream)
 			r.Get("/webhooks", a.handleListWebhooks)
 			r.Post("/webhooks", a.handleRegisterWebhook)
@@ -1069,6 +1100,414 @@ func (a *App) handleStackLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"logs": logs})
+}
+
+func (a *App) handleClearSiteLogs(w http.ResponseWriter, r *http.Request) {
+	domain := chi.URLParam(r, "domain")
+	logType := r.URL.Query().Get("type")
+	var engine string
+	_ = a.DB.QueryRow(`SELECT proxy_engine FROM sites WHERE domain = ?`, domain).Scan(&engine)
+	if err := proxy.ClearSiteLogs(domain, engine, logType); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "site.logs.clear", domain, logType)
+	writeJSON(w, http.StatusOK, map[string]string{"status": "cleared"})
+}
+
+func (a *App) handleClearStackLogs(w http.ResponseWriter, r *http.Request) {
+	name := chi.URLParam(r, "name")
+	if err := a.Docker.ClearStackLogs(name); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "stack.logs.clear", name, "")
+	writeJSON(w, http.StatusOK, map[string]string{"status": "cleared"})
+}
+
+func (a *App) handleClearNativeAppLogs(w http.ResponseWriter, r *http.Request) {
+	name := chi.URLParam(r, "name")
+	if err := apps.ClearNativeAppLogs(name); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "native_app.logs.clear", name, "")
+	writeJSON(w, http.StatusOK, map[string]string{"status": "cleared"})
+}
+
+func (a *App) handleClearEvents(w http.ResponseWriter, r *http.Request) {
+	if _, err := a.DB.Exec(`DELETE FROM event_logs`); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "events.clear", "all", "")
+	writeJSON(w, http.StatusOK, map[string]string{"status": "cleared"})
+}
+
+func (a *App) handleGetStackEnv(w http.ResponseWriter, r *http.Request) {
+	name := chi.URLParam(r, "name")
+	vars, err := a.Docker.GetStackEnv(name)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"vars": vars})
+}
+
+func (a *App) handleSaveStackEnv(w http.ResponseWriter, r *http.Request) {
+	name := chi.URLParam(r, "name")
+	var req struct {
+		Vars         []docker.EnvVar `json:"vars"`
+		ApplyRestart bool            `json:"apply_restart"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
+		return
+	}
+	if !req.ApplyRestart {
+		if err := a.Docker.SaveStackEnv(name, req.Vars, false); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		db.RecordAudit(a.DB, auth.ActorFromContext(r), "stack.env.save", name, "")
+		writeJSON(w, http.StatusOK, map[string]string{"status": "saved"})
+		return
+	}
+	jobKey := "env-" + name
+	job := a.startBgJob(jobKey, "stack-env", fmt.Sprintf("Updating env vars & restarting '%s'...", name))
+	actor := auth.ActorFromContext(r)
+	go func() {
+		if err := a.Docker.SaveStackEnv(name, req.Vars, true); err != nil {
+			a.finishBgJob(jobKey, "failed", fmt.Sprintf("Env update for '%s' failed: %v", name, err))
+			return
+		}
+		db.RecordAudit(a.DB, actor, "stack.env.save_restart", name, "")
+		a.finishBgJob(jobKey, "running", fmt.Sprintf("Environment variables updated & '%s' restarted.", name))
+	}()
+	writeJSON(w, http.StatusAccepted, map[string]any{"status": "restarting", "job": job})
+}
+
+func (a *App) handleDeleteStackEnvKey(w http.ResponseWriter, r *http.Request) {
+	name := chi.URLParam(r, "name")
+	key := chi.URLParam(r, "key")
+	if err := a.Docker.DeleteStackEnvKey(name, key, false); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "stack.env.delete", name, key)
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+func (a *App) handleListCron(w http.ResponseWriter, r *http.Request) {
+	jobs, err := a.Cron.List()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"jobs": jobs})
+}
+
+func (a *App) handleCreateCron(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name     string `json:"name"`
+		Schedule string `json:"schedule"`
+		Command  string `json:"command"`
+		RunAs    string `json:"run_as"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
+		return
+	}
+	job, err := a.Cron.Create(req.Name, req.Schedule, req.Command, req.RunAs)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "cron.create", job.Name, job.Schedule)
+	writeJSON(w, http.StatusCreated, map[string]any{"job": job})
+}
+
+func (a *App) handleUpdateCron(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.Atoi(chi.URLParam(r, "id"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid id"})
+		return
+	}
+	var req struct {
+		Name     string `json:"name"`
+		Schedule string `json:"schedule"`
+		Command  string `json:"command"`
+		RunAs    string `json:"run_as"`
+		Enabled  bool   `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
+		return
+	}
+	if err := a.Cron.Update(id, req.Name, req.Schedule, req.Command, req.RunAs, req.Enabled); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "cron.update", req.Name, req.Schedule)
+	writeJSON(w, http.StatusOK, map[string]string{"status": "updated"})
+}
+
+func (a *App) handleDeleteCron(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.Atoi(chi.URLParam(r, "id"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid id"})
+		return
+	}
+	if err := a.Cron.Delete(id); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "cron.delete", strconv.Itoa(id), "")
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+func (a *App) handleRunCron(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.Atoi(chi.URLParam(r, "id"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid id"})
+		return
+	}
+	jobKey := fmt.Sprintf("cron-%d", id)
+	job := a.startBgJob(jobKey, "cron", fmt.Sprintf("Running cron job #%d...", id))
+	go func() {
+		out, rErr := a.Cron.RunNow(id)
+		if rErr != nil {
+			a.finishBgJob(jobKey, "failed", fmt.Sprintf("Cron #%d failed: %v", id, rErr))
+			return
+		}
+		a.finishBgJob(jobKey, "running", fmt.Sprintf("Cron #%d completed (%d bytes output).", id, len(out)))
+	}()
+	writeJSON(w, http.StatusAccepted, map[string]any{"status": "running", "job": job})
+}
+
+func (a *App) applySiteWithRules(domain string) error {
+	var engine, upstream, settingsJSON string
+	var sslEnabled, wafEnabled bool
+	err := a.DB.QueryRow(`SELECT proxy_engine, upstream_target, ssl_enabled, waf_enabled, COALESCE(site_settings, '{}') FROM sites WHERE domain = ?`, domain).
+		Scan(&engine, &upstream, &sslEnabled, &wafEnabled, &settingsJSON)
+	if err != nil {
+		return err
+	}
+
+	var cfg proxy.SiteConfig
+	_ = json.Unmarshal([]byte(settingsJSON), &cfg)
+	cfg.Domain = domain
+	cfg.Engine = proxy.EngineType(engine)
+	cfg.UpstreamTarget = upstream
+	cfg.SSLEnabled = sslEnabled
+	cfg.WAFEnabled = wafEnabled
+
+	_ = a.DB.QueryRow(`SELECT cert_path, key_path FROM custom_certs WHERE domain = ?`, domain).Scan(&cfg.CustomCertPath, &cfg.CustomKeyPath)
+
+	if rRows, rErr := a.DB.Query(`SELECT id, domain, rule_type, source_path, target_url, enabled FROM site_rules WHERE domain = ? ORDER BY id ASC`, domain); rErr == nil {
+		for rRows.Next() {
+			var sr proxy.SiteRule
+			if rRows.Scan(&sr.ID, &sr.Domain, &sr.RuleType, &sr.SourcePath, &sr.TargetURL, &sr.Enabled) == nil {
+				cfg.Rules = append(cfg.Rules, sr)
+			}
+		}
+		rRows.Close()
+	}
+	return a.Proxy.UpsertSite(cfg)
+}
+
+func (a *App) handleListSiteRules(w http.ResponseWriter, r *http.Request) {
+	domain := chi.URLParam(r, "domain")
+	rows, err := a.DB.Query(`SELECT id, domain, rule_type, source_path, target_url, enabled FROM site_rules WHERE domain = ? ORDER BY id ASC`, domain)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	defer rows.Close()
+	rules := make([]proxy.SiteRule, 0)
+	for rows.Next() {
+		var sr proxy.SiteRule
+		if rows.Scan(&sr.ID, &sr.Domain, &sr.RuleType, &sr.SourcePath, &sr.TargetURL, &sr.Enabled) == nil {
+			rules = append(rules, sr)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"rules": rules})
+}
+
+func (a *App) handleCreateSiteRule(w http.ResponseWriter, r *http.Request) {
+	domain := chi.URLParam(r, "domain")
+	var req proxy.SiteRule
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.SourcePath == "" || req.TargetURL == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "source_path and target_url are required"})
+		return
+	}
+	if req.RuleType == "" {
+		req.RuleType = "redirect_301"
+	}
+	if _, err := a.DB.Exec(`INSERT INTO site_rules (domain, rule_type, source_path, target_url, enabled) VALUES (?, ?, ?, ?, 1)`,
+		domain, req.RuleType, req.SourcePath, req.TargetURL); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := a.applySiteWithRules(domain); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "site.rule.create", domain, req.RuleType+" "+req.SourcePath)
+	writeJSON(w, http.StatusCreated, map[string]string{"status": "created"})
+}
+
+func (a *App) handleDeleteSiteRule(w http.ResponseWriter, r *http.Request) {
+	domain := chi.URLParam(r, "domain")
+	id, err := strconv.Atoi(chi.URLParam(r, "id"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid id"})
+		return
+	}
+	_, _ = a.DB.Exec(`DELETE FROM site_rules WHERE id = ? AND domain = ?`, id, domain)
+	if err := a.applySiteWithRules(domain); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "site.rule.delete", domain, strconv.Itoa(id))
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+func (a *App) handleGetSiteSettings(w http.ResponseWriter, r *http.Request) {
+	domain := chi.URLParam(r, "domain")
+	var raw string
+	_ = a.DB.QueryRow(`SELECT COALESCE(site_settings, '{}') FROM sites WHERE domain = ?`, domain).Scan(&raw)
+	var s struct {
+		ClientMaxBody    string `json:"client_max_body"`
+		ProxyReadTimeout string `json:"proxy_read_timeout"`
+		GzipEnabled      bool   `json:"gzip_enabled"`
+		CustomDirectives string `json:"custom_directives"`
+	}
+	_ = json.Unmarshal([]byte(raw), &s)
+	if s.ClientMaxBody == "" {
+		s.ClientMaxBody = "100M"
+	}
+	if s.ProxyReadTimeout == "" {
+		s.ProxyReadTimeout = "300s"
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"settings": s})
+}
+
+func (a *App) handleSaveSiteSettings(w http.ResponseWriter, r *http.Request) {
+	domain := chi.URLParam(r, "domain")
+	var s struct {
+		ClientMaxBody    string `json:"client_max_body"`
+		ProxyReadTimeout string `json:"proxy_read_timeout"`
+		GzipEnabled      bool   `json:"gzip_enabled"`
+		CustomDirectives string `json:"custom_directives"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&s); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
+		return
+	}
+	b, _ := json.Marshal(s)
+	_, _ = a.DB.Exec(`UPDATE sites SET site_settings = ? WHERE domain = ?`, string(b), domain)
+	if err := a.applySiteWithRules(domain); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "site.settings.save", domain, "")
+	writeJSON(w, http.StatusOK, map[string]string{"status": "saved"})
+}
+
+func (a *App) handleGetWebServerSettings(w http.ResponseWriter, r *http.Request) {
+	def := apps.DefaultWebServerSettings()
+	var raw string
+	if err := a.DB.QueryRow(`SELECT value FROM settings WHERE key = 'webserver_settings'`).Scan(&raw); err == nil && raw != "" {
+		_ = json.Unmarshal([]byte(raw), &def)
+		// Refresh live installed flags
+		live := apps.DefaultWebServerSettings()
+		def.NginxInstalled = live.NginxInstalled
+		def.ApacheInstalled = live.ApacheInstalled
+		def.PHPInstalled = live.PHPInstalled
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"settings": def})
+}
+
+func (a *App) handleSaveWebServerSettings(w http.ResponseWriter, r *http.Request) {
+	var s apps.WebServerSettings
+	if err := json.NewDecoder(r.Body).Decode(&s); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
+		return
+	}
+	if err := apps.ApplyWebServerSettings(s); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	b, _ := json.Marshal(s)
+	_, _ = a.DB.Exec(`INSERT INTO settings (key, value) VALUES ('webserver_settings', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, string(b))
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "webserver.settings.save", "global", "")
+	writeJSON(w, http.StatusOK, map[string]string{"status": "applied"})
+}
+
+func (a *App) handleSystemMemory(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, monitor.GetMemoryBreakdown())
+}
+
+func (a *App) handleSystemStorage(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, monitor.GetStorageStats(a.Docker.BaseDir))
+}
+
+func (a *App) handleOptimizeDisk(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ClearLogs   bool `json:"clear_logs"`
+		DockerPrune bool `json:"docker_prune"`
+		PkgClean    bool `json:"pkg_clean"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
+		return
+	}
+	jobKey := "disk-optimize"
+	job := a.startBgJob(jobKey, "disk-optimize", "Running disk optimization & log cleanup...")
+	actor := auth.ActorFromContext(r)
+	go func() {
+		summary, err := monitor.OptimizeDisk(req.ClearLogs, req.DockerPrune, req.PkgClean)
+		if err != nil {
+			a.finishBgJob(jobKey, "failed", fmt.Sprintf("Disk optimization failed: %v", err))
+			return
+		}
+		db.RecordAudit(a.DB, actor, "system.optimize_disk", "disk", summary)
+		a.finishBgJob(jobKey, "running", summary)
+	}()
+	writeJSON(w, http.StatusAccepted, map[string]any{"status": "running", "job": job})
+}
+
+func (a *App) handleListRuntimes(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"runtimes": apps.ListRuntimes()})
+}
+
+func (a *App) handleInstallRuntime(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Language string `json:"language"`
+		Version  string `json:"version"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Language == "" || req.Version == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "language and version are required"})
+		return
+	}
+	jobKey := fmt.Sprintf("runtime-%s-%s", req.Language, req.Version)
+	if a.isBgJobRunning(jobKey) {
+		writeJSON(w, http.StatusAccepted, map[string]any{"status": "installing"})
+		return
+	}
+	job := a.startBgJob(jobKey, "runtime-install", fmt.Sprintf("Installing %s %s...", req.Language, req.Version))
+	actor := auth.ActorFromContext(r)
+	go func() {
+		msg, err := apps.InstallRuntime(req.Language, req.Version)
+		if err != nil {
+			a.finishBgJob(jobKey, "failed", err.Error())
+			return
+		}
+		db.RecordAudit(a.DB, actor, "runtime.install", req.Language, req.Version)
+		a.finishBgJob(jobKey, "running", msg)
+	}()
+	writeJSON(w, http.StatusAccepted, map[string]any{"status": "installing", "job": job})
 }
 
 func (a *App) handleFirewallRules(w http.ResponseWriter, r *http.Request) {

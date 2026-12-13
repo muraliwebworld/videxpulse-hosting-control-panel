@@ -10,6 +10,7 @@ import {
   Lock,
   Play,
   RotateCw,
+  SlidersHorizontal,
   Square,
   Trash2,
   UserPlus,
@@ -117,6 +118,11 @@ export function StackDetailView({
   const [logTarget, setLogTarget] = useState<string | null>(null);
   const [logText, setLogText] = useState('');
   const [logLoading, setLogLoading] = useState(false);
+
+  // Env vars modal
+  const [envTarget, setEnvTarget] = useState<string | null>(null);
+  const [envVars, setEnvVars] = useState<Array<{ key: string; value: string }>>([]);
+  const [envSaving, setEnvSaving] = useState(false);
 
   // WordPress Multi-Stack state
   const [wpName, setWpName] = useState('wordpress');
@@ -316,6 +322,48 @@ export function StackDetailView({
       setLogText(res.ok ? data.logs || '(no logs yet)' : `Error: ${data.error}`);
     } finally {
       setLogLoading(false);
+    }
+  };
+
+  const clearLogs = async (name: string) => {
+    if (!window.confirm(`Permanently clear container logs for '${name}'?`)) return;
+    const res = await apiFetch(`/api/v1/stacks/${encodeURIComponent(name)}/logs`, { method: 'DELETE' });
+    if (res.ok) setLogText('(logs cleared)');
+  };
+
+  const openEnvModal = async (name: string) => {
+    setEnvTarget(name);
+    setEnvVars([]);
+    const res = await apiFetch(`/api/v1/stacks/${encodeURIComponent(name)}/env`);
+    if (res.ok) {
+      const data = await res.json();
+      setEnvVars(data.vars?.length ? data.vars : [{ key: '', value: '' }]);
+    }
+  };
+
+  const saveEnvVars = async (applyRestart: boolean) => {
+    if (!envTarget) return;
+    setEnvSaving(true);
+    try {
+      const cleaned = envVars.filter((v) => v.key.trim() !== '');
+      const res = await apiFetch(`/api/v1/stacks/${encodeURIComponent(envTarget)}/env`, {
+        method: 'PUT',
+        body: JSON.stringify({ vars: cleaned, apply_restart: applyRestart }),
+      });
+      if (res.ok) {
+        if (applyRestart) {
+          onDeployStarted?.();
+          setFeedback(`Updated env vars & restarting '${envTarget}' in background...`);
+        } else {
+          setFeedback(`Saved .env for '${envTarget}'.`);
+        }
+        setEnvTarget(null);
+      } else {
+        const d = await res.json().catch(() => ({}));
+        setFeedback(`Env save failed: ${d.error || res.statusText}`);
+      }
+    } finally {
+      setEnvSaving(false);
     }
   };
 
@@ -801,6 +849,14 @@ export function StackDetailView({
                     )}
                     <button
                       type="button"
+                      onClick={() => openEnvModal(st.name)}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 hover:border-indigo-500/40 text-slate-200"
+                    >
+                      <SlidersHorizontal className="w-3.5 h-3.5 text-amber-400" />
+                      <span>Env Vars</span>
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => openLogs(st.name)}
                       className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 hover:border-indigo-500/40 text-slate-200"
                     >
@@ -823,6 +879,13 @@ export function StackDetailView({
               <span className="font-mono text-xs text-white font-semibold">Container Logs: {logTarget}</span>
               <div className="flex items-center gap-2">
                 <button
+                  type="button"
+                  onClick={() => clearLogs(logTarget)}
+                  className="px-2.5 py-1 rounded bg-rose-600/20 hover:bg-rose-600/40 text-xs text-rose-300"
+                >
+                  Clear Log
+                </button>
+                <button
                   onClick={() => openLogs(logTarget)}
                   disabled={logLoading}
                   className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-xs text-slate-200"
@@ -837,6 +900,79 @@ export function StackDetailView({
             <pre className="p-4 text-[11px] font-mono text-slate-200 bg-slate-950 overflow-auto flex-1 whitespace-pre-wrap">
               {logText}
             </pre>
+          </div>
+        </div>
+      )}
+      {envTarget && (
+        <div className="fixed inset-0 bg-black/70 flex items-center justify-center p-4 z-50">
+          <div className="bg-slate-900 border border-slate-800 rounded-xl w-full max-w-2xl flex flex-col max-h-[85vh]">
+            <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between">
+              <span className="font-mono text-xs text-white font-semibold">Environment Variables (.env): {envTarget}</span>
+              <button type="button" onClick={() => setEnvTarget(null)} className="text-slate-400 hover:text-white">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-4 space-y-2.5 overflow-y-auto flex-1 text-xs">
+              {envVars.map((v, idx) => (
+                <div key={idx} className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    placeholder="KEY"
+                    value={v.key}
+                    onChange={(e) => {
+                      const next = [...envVars];
+                      next[idx] = { ...next[idx], key: e.target.value };
+                      setEnvVars(next);
+                    }}
+                    className="w-48 px-2.5 py-1.5 rounded bg-slate-950 border border-slate-800 font-mono text-white"
+                  />
+                  <input
+                    type="text"
+                    placeholder="VALUE"
+                    value={v.value}
+                    onChange={(e) => {
+                      const next = [...envVars];
+                      next[idx] = { ...next[idx], value: e.target.value };
+                      setEnvVars(next);
+                    }}
+                    className="flex-1 px-2.5 py-1.5 rounded bg-slate-950 border border-slate-800 font-mono text-white"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setEnvVars(envVars.filter((_, i) => i !== idx))}
+                    className="p-1.5 rounded bg-slate-800 hover:bg-rose-600/40 text-rose-300"
+                    title="Remove variable"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ))}
+              <button
+                type="button"
+                onClick={() => setEnvVars([...envVars, { key: '', value: '' }])}
+                className="px-3 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-indigo-300 font-medium"
+              >
+                + Add Variable
+              </button>
+            </div>
+            <div className="px-4 py-3 border-t border-slate-800 flex items-center justify-end gap-2 text-xs">
+              <button
+                type="button"
+                disabled={envSaving}
+                onClick={() => saveEnvVars(false)}
+                className="px-3 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-white"
+              >
+                Save Only
+              </button>
+              <button
+                type="button"
+                disabled={envSaving}
+                onClick={() => saveEnvVars(true)}
+                className="px-3.5 py-1.5 rounded bg-indigo-600 hover:bg-indigo-500 text-white font-medium"
+              >
+                {envSaving ? 'Saving...' : 'Save & Restart Stack'}
+              </button>
+            </div>
           </div>
         </div>
       )}

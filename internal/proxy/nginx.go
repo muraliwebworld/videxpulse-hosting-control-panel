@@ -32,6 +32,10 @@ server {
     server_name {{ .Domain }};
 
     client_max_body_size {{ .ClientMaxBody }};
+    {{- if .GzipEnabled }}
+    gzip on;
+    gzip_types text/plain text/css application/json application/javascript text/xml application/xml;
+    {{- end }}
 
     # Security Headers
     add_header X-Frame-Options "SAMEORIGIN" always;
@@ -41,6 +45,22 @@ server {
     # Access & Error Logs for CrowdSec & AI Log Diagnostics
     access_log /var/log/nginx/{{ .SafeName }}.access.log;
     error_log  /var/log/nginx/{{ .SafeName }}.error.log warn;
+
+    {{- range .Rules }}
+    {{- if .Enabled }}
+    {{- if eq .RuleType "redirect_301" }}
+    location {{ .SourcePath }} { return 301 {{ .TargetURL }}; }
+    {{- else if eq .RuleType "redirect_302" }}
+    location {{ .SourcePath }} { return 302 {{ .TargetURL }}; }
+    {{- else if eq .RuleType "rewrite" }}
+    rewrite ^{{ .SourcePath }}(.*)$ {{ .TargetURL }} last;
+    {{- end }}
+    {{- end }}
+    {{- end }}
+
+    {{- if .CustomDirectives }}
+    {{ .CustomDirectives }}
+    {{- end }}
 
     location / {
         proxy_pass {{ .UpstreamURL }};
@@ -58,8 +78,8 @@ server {
         proxy_set_header X-Forwarded-Proto $scheme;
 
         proxy_connect_timeout 60s;
-        proxy_send_timeout 300s;
-        proxy_read_timeout 300s;
+        proxy_send_timeout {{ .ProxyReadTimeout }};
+        proxy_read_timeout {{ .ProxyReadTimeout }};
     }
 }
 `
@@ -86,13 +106,22 @@ func (n *NginxDriver) UpsertSite(cfg SiteConfig) error {
 		return fmt.Errorf("parse nginx template: %w", err)
 	}
 
+	readTimeout := cfg.ProxyReadTimeout
+	if readTimeout == "" {
+		readTimeout = "300s"
+	}
+
 	data := map[string]any{
-		"Domain":         cfg.Domain,
-		"SafeName":       safeName,
-		"UpstreamURL":    normalizeHTTPURL(cfg.UpstreamTarget),
-		"ClientMaxBody":  cfg.ClientMaxBody,
-		"CustomCertPath": cfg.CustomCertPath,
-		"CustomKeyPath":  cfg.CustomKeyPath,
+		"Domain":           cfg.Domain,
+		"SafeName":         safeName,
+		"UpstreamURL":      normalizeHTTPURL(cfg.UpstreamTarget),
+		"ClientMaxBody":    cfg.ClientMaxBody,
+		"ProxyReadTimeout": readTimeout,
+		"GzipEnabled":      cfg.GzipEnabled,
+		"CustomDirectives": cfg.CustomDirectives,
+		"Rules":            cfg.Rules,
+		"CustomCertPath":   cfg.CustomCertPath,
+		"CustomKeyPath":    cfg.CustomKeyPath,
 	}
 
 	var rendered bytes.Buffer

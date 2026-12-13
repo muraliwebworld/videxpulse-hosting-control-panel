@@ -1,21 +1,32 @@
 import React, { useEffect, useState } from 'react';
-import { Code2, FileText, Play, RotateCw, Square, X } from 'lucide-react';
+import { Code2, Download, FileText, Play, RefreshCw, RotateCw, Square, Trash2, X } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 
 interface NativeApp {
   id: number;
   name: string;
   runtime: string;
+  runtime_version?: string;
   root_dir: string;
   port: number;
   start_cmd: string;
   status: string;
 }
 
-export function NativeAppsView() {
+interface RuntimeInfo {
+  language: 'php' | 'nodejs';
+  version: string;
+  latest_patch: string;
+  installed: boolean;
+  active: boolean;
+}
+
+export function NativeAppsView({ onJobStarted }: { onJobStarted?: () => void }) {
   const [apps, setApps] = useState<NativeApp[]>([]);
+  const [runtimes, setRuntimes] = useState<RuntimeInfo[]>([]);
   const [name, setName] = useState('');
   const [runtime, setRuntime] = useState<'nodejs' | 'php' | 'joomla' | 'static'>('nodejs');
+  const [runtimeVersion, setRuntimeVersion] = useState('');
   const [port, setPort] = useState(3100);
   const [repoUrl, setRepoUrl] = useState('');
   const [startCmd, setStartCmd] = useState('');
@@ -26,16 +37,36 @@ export function NativeAppsView() {
   const [logText, setLogText] = useState('');
 
   const loadApps = async () => {
-    const res = await apiFetch('/api/v1/native-apps');
-    if (res.ok) {
-      const data = await res.json();
+    const [aRes, rRes] = await Promise.all([
+      apiFetch('/api/v1/native-apps'),
+      apiFetch('/api/v1/native-apps/runtimes'),
+    ]);
+    if (aRes.ok) {
+      const data = await aRes.json();
       setApps(data.apps || []);
+    }
+    if (rRes.ok) {
+      const rData = await rRes.json();
+      setRuntimes(rData.runtimes || []);
     }
   };
 
   useEffect(() => {
     loadApps();
   }, []);
+
+  const installRuntime = async (language: string, version: string) => {
+    setMsg('');
+    const res = await apiFetch('/api/v1/native-apps/runtimes/install', {
+      method: 'POST',
+      body: JSON.stringify({ language, version }),
+    });
+    if (res.ok) {
+      onJobStarted?.();
+      setMsg(`Installing ${language.toUpperCase()} ${version} in background...`);
+      setTimeout(loadApps, 5000);
+    }
+  };
 
   const handleDeploy = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -47,6 +78,7 @@ export function NativeAppsView() {
         body: JSON.stringify({
           name,
           runtime,
+          runtime_version: runtimeVersion,
           port: Number(port),
           repo_url: repoUrl,
           start_cmd: startCmd,
@@ -96,6 +128,67 @@ export function NativeAppsView() {
         </p>
       </div>
 
+      <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-semibold text-white">Runtime Versions (PHP 8.2–Latest &amp; Node.js up to Latest)</h3>
+            <p className="text-[11px] text-slate-400">
+              Install multiple PHP and Node.js versions directly on the host for Native Apps.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={loadApps}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200"
+          >
+            <RefreshCw className="w-3 h-3" />
+            <span>Refresh</span>
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+          {(['php', 'nodejs'] as const).map((lang) => (
+            <div key={lang} className="bg-slate-950 border border-slate-800 rounded-lg p-3 space-y-2">
+              <div className="font-semibold text-slate-200 uppercase">
+                {lang === 'php' ? 'PHP Versions' : 'Node.js Versions'}
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {runtimes
+                  .filter((r) => r.language === lang)
+                  .map((r) => (
+                    <div
+                      key={`${r.language}-${r.version}`}
+                      className={`flex items-center gap-2 px-2.5 py-1.5 rounded-lg border ${
+                        r.installed
+                          ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                          : 'bg-slate-900 border-slate-800 text-slate-300'
+                      }`}
+                    >
+                      <span className="font-mono font-medium">
+                        {lang === 'php' ? `PHP ${r.version}` : `v${r.latest_patch || r.version}`}
+                      </span>
+                      {r.installed ? (
+                        <span className="text-[10px] text-emerald-400">
+                          {r.active ? 'Active' : 'Installed'}
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => installRuntime(r.language, r.version)}
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-600 hover:bg-indigo-500 text-white text-[10px]"
+                        >
+                          <Download className="w-2.5 h-2.5" />
+                          <span>Install</span>
+                        </button>
+                      )}
+                    </div>
+                  ))}
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+
       <form onSubmit={handleDeploy} className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4 text-xs">
         <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
           <div>
@@ -113,7 +206,10 @@ export function NativeAppsView() {
             <label className="block text-slate-400 mb-1">Runtime / CMS</label>
             <select
               value={runtime}
-              onChange={(e) => setRuntime(e.target.value as 'nodejs' | 'php' | 'joomla' | 'static')}
+              onChange={(e) => {
+                setRuntime(e.target.value as 'nodejs' | 'php' | 'joomla' | 'static');
+                setRuntimeVersion('');
+              }}
               className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-white"
             >
               <option value="nodejs">Node.js (systemd)</option>
@@ -122,6 +218,25 @@ export function NativeAppsView() {
               <option value="static">Static HTML / SPA</option>
             </select>
           </div>
+          {runtime !== 'static' && (
+            <div>
+              <label className="block text-slate-400 mb-1">Version (optional)</label>
+              <select
+                value={runtimeVersion}
+                onChange={(e) => setRuntimeVersion(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-white"
+              >
+                <option value="">System Default</option>
+                {runtimes
+                  .filter((r) => r.installed && r.language === (runtime === 'nodejs' ? 'nodejs' : 'php'))
+                  .map((r) => (
+                    <option key={r.version} value={r.version}>
+                      {r.language === 'php' ? `PHP ${r.latest_patch}` : `Node v${r.latest_patch}`}
+                    </option>
+                  ))}
+              </select>
+            </div>
+          )}
           <div>
             <label className="block text-slate-400 mb-1">Localhost Port (127.0.0.1)</label>
             <input
@@ -239,9 +354,23 @@ export function NativeAppsView() {
           <div className="bg-slate-900 border border-slate-800 rounded-xl w-full max-w-4xl flex flex-col max-h-[80vh]">
             <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between">
               <span className="font-mono text-xs text-white font-semibold">App Logs: {logTarget}</span>
-              <button onClick={() => setLogTarget(null)} className="text-slate-400 hover:text-white">
-                <X className="w-4 h-4" />
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    if (!window.confirm(`Permanently clear logs for '${logTarget}'?`)) return;
+                    const res = await apiFetch(`/api/v1/native-apps/${encodeURIComponent(logTarget)}/logs`, { method: 'DELETE' });
+                    if (res.ok) setLogText('(logs cleared)');
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-rose-600/20 hover:bg-rose-600/40 text-rose-300 text-xs"
+                >
+                  <Trash2 className="w-3 h-3" />
+                  <span>Clear Log</span>
+                </button>
+                <button onClick={() => setLogTarget(null)} className="text-slate-400 hover:text-white">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
             </div>
             <pre className="p-4 text-[11px] font-mono text-slate-200 bg-slate-950 overflow-auto flex-1 whitespace-pre-wrap">
               {logText}

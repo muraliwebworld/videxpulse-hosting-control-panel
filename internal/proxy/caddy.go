@@ -117,6 +117,46 @@ func (c *CaddyDriver) UpsertSite(cfg SiteConfig) error {
 		reverseProxyHandler,
 	}
 
+	subroutes := []map[string]any{}
+	for _, r := range cfg.Rules {
+		if !r.Enabled || r.SourcePath == "" || r.TargetURL == "" {
+			continue
+		}
+		src := r.SourcePath
+		if !strings.HasPrefix(src, "/") {
+			src = "/" + src
+		}
+		switch r.RuleType {
+		case "redirect_301":
+			subroutes = append(subroutes, map[string]any{
+				"match": []map[string]any{{"path": []string{src}}},
+				"handle": []map[string]any{{
+					"handler":     "static_response",
+					"status_code": 301,
+					"headers":     map[string][]string{"Location": {r.TargetURL}},
+				}},
+			})
+		case "redirect_302":
+			subroutes = append(subroutes, map[string]any{
+				"match": []map[string]any{{"path": []string{src}}},
+				"handle": []map[string]any{{
+					"handler":     "static_response",
+					"status_code": 302,
+					"headers":     map[string][]string{"Location": {r.TargetURL}},
+				}},
+			})
+		case "rewrite":
+			subroutes = append(subroutes, map[string]any{
+				"match": []map[string]any{{"path": []string{src}}},
+				"handle": []map[string]any{{
+					"handler": "rewrite",
+					"uri":     r.TargetURL,
+				}},
+			})
+		}
+	}
+	subroutes = append(subroutes, map[string]any{"handle": handlers})
+
 	routePayload := map[string]any{
 		"@id": routeID,
 		"match": []map[string]any{
@@ -125,9 +165,7 @@ func (c *CaddyDriver) UpsertSite(cfg SiteConfig) error {
 		"handle": []map[string]any{
 			{
 				"handler": "subroute",
-				"routes": []map[string]any{
-					{"handle": handlers},
-				},
+				"routes":  subroutes,
 			},
 		},
 		"terminal": true,

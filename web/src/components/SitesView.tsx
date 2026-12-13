@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Globe, Plus, CheckCircle2, Trash2, FileText, X } from 'lucide-react';
+import { ArrowRightLeft, Globe, Plus, CheckCircle2, SlidersHorizontal, Trash2, FileText, X } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 
 interface SiteRecord {
@@ -57,6 +57,18 @@ export function SitesView() {
   const [status, setStatus] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [logModal, setLogModal] = useState<{ domain: string; type: 'access' | 'error'; text: string } | null>(null);
+  const [rulesDomain, setRulesDomain] = useState<string | null>(null);
+  const [rules, setRules] = useState<Array<{ id: number; rule_type: string; source_path: string; target_url: string }>>([]);
+  const [newRuleType, setNewRuleType] = useState<'redirect_301' | 'redirect_302' | 'rewrite'>('redirect_301');
+  const [newRuleSource, setNewRuleSource] = useState('/old-path');
+  const [newRuleTarget, setNewRuleTarget] = useState('https://example.com/new-path');
+  const [settingsDomain, setSettingsDomain] = useState<string | null>(null);
+  const [siteSettings, setSiteSettings] = useState({
+    client_max_body: '100M',
+    proxy_read_timeout: '300s',
+    gzip_enabled: true,
+    custom_directives: '',
+  });
 
   const loadSites = async () => {
     try {
@@ -199,6 +211,67 @@ export function SitesView() {
     });
   };
 
+  const clearSiteLog = async () => {
+    if (!logModal) return;
+    if (!window.confirm(`Permanently clear ${logModal.type} logs for ${logModal.domain}?`)) return;
+    const res = await apiFetch(
+      `/api/v1/sites/${encodeURIComponent(logModal.domain)}/logs?type=${logModal.type}`,
+      { method: 'DELETE' }
+    );
+    if (res.ok) {
+      setLogModal({ ...logModal, text: '(logs cleared)' });
+    }
+  };
+
+  const openRulesModal = async (targetDomain: string) => {
+    setRulesDomain(targetDomain);
+    const res = await apiFetch(`/api/v1/sites/${encodeURIComponent(targetDomain)}/rules`);
+    if (res.ok) {
+      const data = await res.json();
+      setRules(data.rules || []);
+    }
+  };
+
+  const addRule = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!rulesDomain) return;
+    const res = await apiFetch(`/api/v1/sites/${encodeURIComponent(rulesDomain)}/rules`, {
+      method: 'POST',
+      body: JSON.stringify({ rule_type: newRuleType, source_path: newRuleSource, target_url: newRuleTarget }),
+    });
+    if (res.ok) {
+      await openRulesModal(rulesDomain);
+    }
+  };
+
+  const deleteRule = async (id: number) => {
+    if (!rulesDomain) return;
+    const res = await apiFetch(`/api/v1/sites/${encodeURIComponent(rulesDomain)}/rules/${id}`, { method: 'DELETE' });
+    if (res.ok) await openRulesModal(rulesDomain);
+  };
+
+  const openSettingsModal = async (targetDomain: string) => {
+    setSettingsDomain(targetDomain);
+    const res = await apiFetch(`/api/v1/sites/${encodeURIComponent(targetDomain)}/settings`);
+    if (res.ok) {
+      const data = await res.json();
+      if (data.settings) setSiteSettings(data.settings);
+    }
+  };
+
+  const saveSiteSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!settingsDomain) return;
+    const res = await apiFetch(`/api/v1/sites/${encodeURIComponent(settingsDomain)}/settings`, {
+      method: 'PUT',
+      body: JSON.stringify(siteSettings),
+    });
+    if (res.ok) {
+      setStatus(`Updated server settings for ${settingsDomain}`);
+      setSettingsDomain(null);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div>
@@ -339,6 +412,22 @@ export function SitesView() {
                   <td className="py-3 px-4 text-right">
                     <div className="inline-flex items-center gap-1.5">
                       <button
+                        onClick={() => openRulesModal(s.domain)}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-indigo-300"
+                        title="Redirects & Rewrites"
+                      >
+                        <ArrowRightLeft className="w-3 h-3" />
+                        <span>Redirects</span>
+                      </button>
+                      <button
+                        onClick={() => openSettingsModal(s.domain)}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200"
+                        title="Site Server Settings"
+                      >
+                        <SlidersHorizontal className="w-3 h-3" />
+                        <span>Settings</span>
+                      </button>
+                      <button
                         onClick={() => openSiteLog(s.domain, 'access')}
                         className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200"
                         title="Access Log"
@@ -377,14 +466,155 @@ export function SitesView() {
               <span className="font-mono text-xs text-white font-semibold">
                 {logModal.domain} — {logModal.type.toUpperCase()} LOG
               </span>
-              <button onClick={() => setLogModal(null)} className="text-slate-400 hover:text-white">
-                <X className="w-4 h-4" />
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={clearSiteLog}
+                  className="px-2.5 py-1 rounded bg-rose-600/20 hover:bg-rose-600/40 text-xs text-rose-300"
+                >
+                  Clear Log
+                </button>
+                <button onClick={() => setLogModal(null)} className="text-slate-400 hover:text-white">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
             </div>
             <pre className="p-4 text-[11px] font-mono text-slate-200 bg-slate-950 overflow-auto flex-1 whitespace-pre-wrap">
               {logModal.text}
             </pre>
           </div>
+        </div>
+      )}
+
+      {rulesDomain && (
+        <div className="fixed inset-0 bg-black/70 flex items-center justify-center p-4 z-50">
+          <div className="bg-slate-900 border border-slate-800 rounded-xl w-full max-w-2xl flex flex-col max-h-[85vh]">
+            <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between text-xs text-white font-semibold">
+              <span>Redirects &amp; Rewrites — {rulesDomain}</span>
+              <button type="button" onClick={() => setRulesDomain(null)} className="text-slate-400 hover:text-white">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-4 space-y-4 overflow-y-auto text-xs">
+              <form onSubmit={addRule} className="grid grid-cols-1 md:grid-cols-4 gap-2 items-end">
+                <div>
+                  <label className="block text-slate-400 mb-1">Rule Type</label>
+                  <select
+                    value={newRuleType}
+                    onChange={(e) => setNewRuleType(e.target.value as 'redirect_301' | 'redirect_302' | 'rewrite')}
+                    className="w-full px-2.5 py-1.5 rounded bg-slate-950 border border-slate-800 text-white"
+                  >
+                    <option value="redirect_301">301 Permanent</option>
+                    <option value="redirect_302">302 Temporary</option>
+                    <option value="rewrite">Internal Rewrite</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-slate-400 mb-1">Source Path</label>
+                  <input
+                    type="text"
+                    required
+                    value={newRuleSource}
+                    onChange={(e) => setNewRuleSource(e.target.value)}
+                    className="w-full px-2.5 py-1.5 rounded bg-slate-950 border border-slate-800 font-mono text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-400 mb-1">Target URL / URI</label>
+                  <input
+                    type="text"
+                    required
+                    value={newRuleTarget}
+                    onChange={(e) => setNewRuleTarget(e.target.value)}
+                    className="w-full px-2.5 py-1.5 rounded bg-slate-950 border border-slate-800 font-mono text-white"
+                  />
+                </div>
+                <button className="px-3 py-1.5 rounded bg-indigo-600 hover:bg-indigo-500 text-white font-medium">
+                  + Add Rule
+                </button>
+              </form>
+
+              <div className="divide-y divide-slate-800 border border-slate-800 rounded-lg">
+                {rules.length === 0 ? (
+                  <div className="p-4 text-center text-slate-500">No redirect or rewrite rules configured.</div>
+                ) : (
+                  rules.map((r) => (
+                    <div key={r.id} className="px-3 py-2 flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 font-mono">
+                        <span className="px-2 py-0.5 rounded bg-indigo-500/10 text-indigo-300 text-[10px]">{r.rule_type}</span>
+                        <span className="text-white">{r.source_path}</span>
+                        <span className="text-slate-500">→</span>
+                        <span className="text-emerald-300">{r.target_url}</span>
+                      </div>
+                      <button type="button" onClick={() => deleteRule(r.id)} className="text-rose-400 hover:text-rose-300 p-1">
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {settingsDomain && (
+        <div className="fixed inset-0 bg-black/70 flex items-center justify-center p-4 z-50">
+          <form onSubmit={saveSiteSettings} className="bg-slate-900 border border-slate-800 rounded-xl w-full max-w-lg p-5 space-y-4 text-xs">
+            <div className="flex items-center justify-between text-white font-semibold">
+              <span>Server Settings — {settingsDomain}</span>
+              <button type="button" onClick={() => setSettingsDomain(null)} className="text-slate-400 hover:text-white">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-slate-400 mb-1">Max Upload Size</label>
+                <input
+                  type="text"
+                  value={siteSettings.client_max_body}
+                  onChange={(e) => setSiteSettings({ ...siteSettings, client_max_body: e.target.value })}
+                  className="w-full px-3 py-2 rounded bg-slate-950 border border-slate-800 font-mono text-white"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-400 mb-1">Proxy Read Timeout</label>
+                <input
+                  type="text"
+                  value={siteSettings.proxy_read_timeout}
+                  onChange={(e) => setSiteSettings({ ...siteSettings, proxy_read_timeout: e.target.value })}
+                  className="w-full px-3 py-2 rounded bg-slate-950 border border-slate-800 font-mono text-white"
+                />
+              </div>
+            </div>
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={siteSettings.gzip_enabled}
+                onChange={(e) => setSiteSettings({ ...siteSettings, gzip_enabled: e.target.checked })}
+                className="accent-indigo-500"
+              />
+              <span className="text-slate-200">Enable Gzip Compression (Nginx)</span>
+            </label>
+            <div>
+              <label className="block text-slate-400 mb-1">Custom Directives (Nginx)</label>
+              <textarea
+                rows={4}
+                value={siteSettings.custom_directives}
+                onChange={(e) => setSiteSettings({ ...siteSettings, custom_directives: e.target.value })}
+                placeholder="# e.g. add_header Cache-Control 'public, max-age=3600';"
+                className="w-full p-2.5 rounded bg-slate-950 border border-slate-800 font-mono text-white"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setSettingsDomain(null)} className="px-3 py-1.5 rounded bg-slate-800 text-slate-200">
+                Cancel
+              </button>
+              <button type="submit" className="px-4 py-1.5 rounded bg-indigo-600 hover:bg-indigo-500 text-white font-medium">
+                Save &amp; Apply
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>

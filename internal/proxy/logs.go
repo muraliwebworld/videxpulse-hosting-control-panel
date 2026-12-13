@@ -52,3 +52,21 @@ func ReadSiteLogs(domain, engine, logType string, lines int) (string, error) {
 	}
 	return strings.Join(filtered, "\n"), nil
 }
+
+// ClearSiteLogs permanently truncates Nginx site log files or vacuums Caddy journal logs.
+func ClearSiteLogs(domain, engine, logType string) error {
+	if logType != "error" {
+		logType = "access"
+	}
+	if engine == string(EngineNginx) {
+		safeName := sanitizeDomainFilename(domain)
+		logPath := filepath.Join("/var/log/nginx", fmt.Sprintf("%s.%s.log", safeName, logType))
+		if _, err := os.Stat(logPath); os.IsNotExist(err) {
+			return nil
+		}
+		return os.Truncate(logPath, 0)
+	}
+	_ = exec.Command("journalctl", "--rotate").Run()
+	_ = exec.Command("journalctl", "--vacuum-time=1s", "-u", "caddy").Run()
+	return nil
+}

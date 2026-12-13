@@ -132,10 +132,34 @@ func migrate(db *sql.DB) error {
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
 		name TEXT UNIQUE NOT NULL,
 		runtime TEXT NOT NULL,
+		runtime_version TEXT NOT NULL DEFAULT '',
 		root_dir TEXT NOT NULL,
 		port INTEGER NOT NULL,
 		start_cmd TEXT NOT NULL DEFAULT '',
 		status TEXT NOT NULL DEFAULT 'running',
+		created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+	);
+
+	CREATE TABLE IF NOT EXISTS cron_jobs (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		name TEXT NOT NULL,
+		schedule TEXT NOT NULL,
+		command TEXT NOT NULL,
+		run_as TEXT NOT NULL DEFAULT 'root',
+		enabled BOOLEAN NOT NULL DEFAULT 1,
+		last_run_at TEXT NOT NULL DEFAULT '',
+		last_status TEXT NOT NULL DEFAULT '',
+		last_output TEXT NOT NULL DEFAULT '',
+		created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+	);
+
+	CREATE TABLE IF NOT EXISTS site_rules (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		domain TEXT NOT NULL,
+		rule_type TEXT NOT NULL,
+		source_path TEXT NOT NULL,
+		target_url TEXT NOT NULL,
+		enabled BOOLEAN NOT NULL DEFAULT 1,
 		created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 	);
 	`
@@ -150,6 +174,8 @@ func migrate(db *sql.DB) error {
 	_, _ = db.Exec(`ALTER TABLE stacks ADD COLUMN db_name TEXT NOT NULL DEFAULT ''`)
 	_, _ = db.Exec(`ALTER TABLE stacks ADD COLUMN db_user TEXT NOT NULL DEFAULT ''`)
 	_, _ = db.Exec(`ALTER TABLE stacks ADD COLUMN domain TEXT NOT NULL DEFAULT ''`)
+	_, _ = db.Exec(`ALTER TABLE sites ADD COLUMN site_settings TEXT NOT NULL DEFAULT '{}'`)
+	_, _ = db.Exec(`ALTER TABLE native_apps ADD COLUMN runtime_version TEXT NOT NULL DEFAULT ''`)
 	return nil
 }
 

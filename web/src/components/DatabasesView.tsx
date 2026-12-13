@@ -147,6 +147,12 @@ export function DatabasesView({
     }
   };
 
+  const clearPMALogs = async () => {
+    if (!window.confirm('Permanently clear phpMyAdmin container logs?')) return;
+    const res = await apiFetch('/api/v1/stacks/phpmyadmin/logs', { method: 'DELETE' });
+    if (res.ok) setPmaLogs('(logs cleared)');
+  };
+
   const deleteDB = async (dbContainer: string, dbName: string, stackName?: string) => {
     if (stackName) {
       setMsg(
@@ -455,6 +461,13 @@ export function DatabasesView({
             <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between">
               <span className="font-mono text-xs text-white font-semibold">phpMyAdmin Container Logs</span>
               <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={clearPMALogs}
+                  className="px-2.5 py-1 rounded bg-rose-600/20 hover:bg-rose-600/40 text-xs text-rose-300"
+                >
+                  Clear Log
+                </button>
                 <button
                   type="button"
                   onClick={openPMALogs}

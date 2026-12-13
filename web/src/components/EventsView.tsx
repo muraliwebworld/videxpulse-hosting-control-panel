@@ -76,6 +76,12 @@ export function EventsView() {
     if (res.ok) await loadData();
   };
 
+  const clearEvents = async () => {
+    if (!window.confirm('Permanently delete all recent event logs?')) return;
+    const res = await apiFetch('/api/v1/events', { method: 'DELETE' });
+    if (res.ok) setEvents([]);
+  };
+
   return (
     <div className="space-y-6">
       <div>
@@ -130,9 +136,21 @@ export function EventsView() {
       )}
 
       <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden">
-        <div className="px-4 py-3 border-b border-slate-800 flex items-center gap-2 text-xs font-semibold text-slate-300">
-          <Activity className="w-4 h-4 text-indigo-400" />
-          <span>Recent Event Logs</span>
+        <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between gap-2 text-xs font-semibold text-slate-300">
+          <div className="flex items-center gap-2">
+            <Activity className="w-4 h-4 text-indigo-400" />
+            <span>Recent Event Logs</span>
+          </div>
+          {events.length > 0 && (
+            <button
+              type="button"
+              onClick={clearEvents}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-rose-600/20 hover:bg-rose-600/40 text-rose-300 text-[11px] font-medium"
+            >
+              <Trash2 className="w-3 h-3" />
+              <span>Clear All Events</span>
+            </button>
+          )}
         </div>
         <div className="divide-y divide-slate-800/70 max-h-[380px] overflow-y-auto text-xs">
           {events.length === 0 ? (

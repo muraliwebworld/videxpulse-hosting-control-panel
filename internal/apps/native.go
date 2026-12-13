@@ -12,23 +12,25 @@ import (
 )
 
 type NativeAppRequest struct {
-	Name        string `json:"name"`
-	Runtime     string `json:"runtime"`      // "nodejs", "php", "joomla", "static"
-	Port        int    `json:"port"`         // Localhost port (e.g. 3100, 8100)
-	RepoURL     string `json:"repo_url"`     // Optional git repo URL
-	StartCmd    string `json:"start_cmd"`    // Optional override (e.g. "npm start")
-	InstallDeps bool   `json:"install_deps"` // Auto-install nodejs/php/unzip if missing
+	Name           string `json:"name"`
+	Runtime        string `json:"runtime"`         // "nodejs", "php", "joomla", "static"
+	RuntimeVersion string `json:"runtime_version"` // e.g. "8.3", "26"
+	Port           int    `json:"port"`            // Localhost port (e.g. 3100, 8100)
+	RepoURL        string `json:"repo_url"`        // Optional git repo URL
+	StartCmd       string `json:"start_cmd"`       // Optional override (e.g. "npm start")
+	InstallDeps    bool   `json:"install_deps"`    // Auto-install nodejs/php/unzip if missing
 }
 
 type NativeAppRecord struct {
-	ID        int    `json:"id"`
-	Name      string `json:"name"`
-	Runtime   string `json:"runtime"`
-	RootDir   string `json:"root_dir"`
-	Port      int    `json:"port"`
-	StartCmd  string `json:"start_cmd"`
-	Status    string `json:"status"`
-	CreatedAt string `json:"created_at"`
+	ID             int    `json:"id"`
+	Name           string `json:"name"`
+	Runtime        string `json:"runtime"`
+	RuntimeVersion string `json:"runtime_version"`
+	RootDir        string `json:"root_dir"`
+	Port           int    `json:"port"`
+	StartCmd       string `json:"start_cmd"`
+	Status         string `json:"status"`
+	CreatedAt      string `json:"created_at"`
 }
 
 // DeployNativeApp provisions a non-Docker web app (Node.js, PHP/Joomla, or Static) under /var/www/<name>
@@ -57,6 +59,20 @@ func DeployNativeApp(db *sql.DB, driver osdriver.OSDriver, req NativeAppRequest)
 	}
 
 	startCmd := strings.TrimSpace(req.StartCmd)
+	rtVer := strings.TrimSpace(req.RuntimeVersion)
+	extraPath := "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+	phpBin := "php"
+	if (req.Runtime == "php" || req.Runtime == "joomla") && rtVer != "" {
+		if _, err := os.Stat("/usr/bin/php" + rtVer); err == nil {
+			phpBin = "/usr/bin/php" + rtVer
+		}
+	}
+	if req.Runtime == "nodejs" && rtVer != "" {
+		nodeBinDir := filepath.Join(nodeInstallBase, "v"+strings.Split(rtVer, ".")[0], "bin")
+		if _, err := os.Stat(nodeBinDir); err == nil {
+			extraPath = nodeBinDir + ":" + extraPath
+		}
+	}
 
 	switch req.Runtime {
 	case "nodejs":
@@ -64,7 +80,7 @@ func DeployNativeApp(db *sql.DB, driver osdriver.OSDriver, req NativeAppRequest)
 			_ = driver.InstallPackages("nodejs", "npm")
 		}
 		if _, err := os.Stat(filepath.Join(rootDir, "package.json")); err == nil {
-			_ = exec.Command("sh", "-c", fmt.Sprintf("cd %q && npm install --omit=dev", rootDir)).Run()
+			_ = exec.Command("sh", "-c", fmt.Sprintf("PATH=%q cd %q && npm install --omit=dev", extraPath, rootDir)).Run()
 		} else {
 			// Create a starter Node.js HTTP server if directory is empty
 			starter := fmt.Sprintf("const http = require('http');\nconst port = process.env.PORT || %d;\nhttp.createServer((req, res) => { res.end('VidexPulse Node.js App (%s) running!'); }).listen(port, '127.0.0.1');\n", req.Port, safeName)
@@ -90,7 +106,7 @@ func DeployNativeApp(db *sql.DB, driver osdriver.OSDriver, req NativeAppRequest)
 			}
 		}
 		if startCmd == "" {
-			startCmd = fmt.Sprintf("php -S 127.0.0.1:%d -t %s", req.Port, rootDir)
+			startCmd = fmt.Sprintf("%s -S 127.0.0.1:%d -t %s", phpBin, req.Port, rootDir)
 		}
 
 	case "php":
@@ -102,7 +118,7 @@ func DeployNativeApp(db *sql.DB, driver osdriver.OSDriver, req NativeAppRequest)
 			_ = os.WriteFile(indexFile, []byte("<?php echo 'VidexPulse PHP App ("+safeName+") running on PHP ' . phpversion(); ?>\n"), 0644)
 		}
 		if startCmd == "" {
-			startCmd = fmt.Sprintf("php -S 127.0.0.1:%d -t %s", req.Port, rootDir)
+			startCmd = fmt.Sprintf("%s -S 127.0.0.1:%d -t %s", phpBin, req.Port, rootDir)
 		}
 
 	case "static":
@@ -126,6 +142,7 @@ After=network.target
 [Service]
 Type=simple
 WorkingDirectory=%s
+Environment=PATH=%s
 Environment=PORT=%d
 Environment=NODE_ENV=production
 ExecStart=/bin/sh -c %q
@@ -134,7 +151,7 @@ RestartSec=3
 
 [Install]
 WantedBy=multi-user.target
-`, safeName, rootDir, req.Port, startCmd)
+`, safeName, rootDir, extraPath, req.Port, startCmd)
 
 	if err := os.WriteFile(filepath.Join("/etc/systemd/system", unitName), []byte(unitContent), 0644); err != nil {
 		return NativeAppRecord{}, fmt.Errorf("write systemd unit: %w", err)
@@ -145,31 +162,33 @@ WantedBy=multi-user.target
 	}
 
 	_, err := db.Exec(`
-		INSERT INTO native_apps (name, runtime, root_dir, port, start_cmd, status)
-		VALUES (?, ?, ?, ?, ?, 'running')
+		INSERT INTO native_apps (name, runtime, runtime_version, root_dir, port, start_cmd, status)
+		VALUES (?, ?, ?, ?, ?, ?, 'running')
 		ON CONFLICT(name) DO UPDATE SET
 			runtime = excluded.runtime,
+			runtime_version = excluded.runtime_version,
 			root_dir = excluded.root_dir,
 			port = excluded.port,
 			start_cmd = excluded.start_cmd,
 			status = 'running'
-	`, safeName, req.Runtime, rootDir, req.Port, startCmd)
+	`, safeName, req.Runtime, rtVer, rootDir, req.Port, startCmd)
 	if err != nil {
 		return NativeAppRecord{}, err
 	}
 
 	return NativeAppRecord{
-		Name:     safeName,
-		Runtime:  req.Runtime,
-		RootDir:  rootDir,
-		Port:     req.Port,
-		StartCmd: startCmd,
-		Status:   "running",
+		Name:           safeName,
+		Runtime:        req.Runtime,
+		RuntimeVersion: rtVer,
+		RootDir:        rootDir,
+		Port:           req.Port,
+		StartCmd:       startCmd,
+		Status:         "running",
 	}, nil
 }
 
 func ListNativeApps(db *sql.DB) ([]NativeAppRecord, error) {
-	rows, err := db.Query(`SELECT id, name, runtime, root_dir, port, start_cmd, status, created_at FROM native_apps ORDER BY id DESC`)
+	rows, err := db.Query(`SELECT id, name, runtime, runtime_version, root_dir, port, start_cmd, status, created_at FROM native_apps ORDER BY id DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -178,7 +197,7 @@ func ListNativeApps(db *sql.DB) ([]NativeAppRecord, error) {
 	res := make([]NativeAppRecord, 0)
 	for rows.Next() {
 		var a NativeAppRecord
-		if err := rows.Scan(&a.ID, &a.Name, &a.Runtime, &a.RootDir, &a.Port, &a.StartCmd, &a.Status, &a.CreatedAt); err == nil {
+		if err := rows.Scan(&a.ID, &a.Name, &a.Runtime, &a.RuntimeVersion, &a.RootDir, &a.Port, &a.StartCmd, &a.Status, &a.CreatedAt); err == nil {
 			res = append(res, a)
 		}
 	}
@@ -213,6 +232,13 @@ func NativeAppLogs(name string, lines int) (string, error) {
 		return "", fmt.Errorf("journalctl failed: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
 	return string(out), nil
+}
+
+func ClearNativeAppLogs(name string) error {
+	unitName := "videxpulse-app-" + sanitizeAppName(name) + ".service"
+	_ = exec.Command("journalctl", "--rotate").Run()
+	_ = exec.Command("journalctl", "--vacuum-time=1s", "-u", unitName).Run()
+	return nil
 }
 
 func sanitizeAppName(name string) string {

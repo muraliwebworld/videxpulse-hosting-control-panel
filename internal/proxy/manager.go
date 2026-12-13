@@ -12,15 +12,28 @@ const (
 	EngineNginx EngineType = "nginx"
 )
 
+type SiteRule struct {
+	ID         int    `json:"id"`
+	Domain     string `json:"domain"`
+	RuleType   string `json:"rule_type"` // "redirect_301", "redirect_302", "rewrite"
+	SourcePath string `json:"source_path"`
+	TargetURL  string `json:"target_url"`
+	Enabled    bool   `json:"enabled"`
+}
+
 type SiteConfig struct {
-	Domain         string     `json:"domain"`
-	Engine         EngineType `json:"proxy_engine"`    // "caddy" or "nginx"
-	UpstreamTarget string     `json:"upstream_target"` // e.g. "127.0.0.1:5678" or "http://127.0.0.1:3000"
-	SSLEnabled     bool       `json:"ssl_enabled"`
-	WAFEnabled     bool       `json:"waf_enabled"`
-	ClientMaxBody  string     `json:"client_max_body"` // e.g. "100M" for n8n/AI
-	CustomCertPath string     `json:"custom_cert_path,omitempty"`
-	CustomKeyPath  string     `json:"custom_key_path,omitempty"`
+	Domain           string     `json:"domain"`
+	Engine           EngineType `json:"proxy_engine"`    // "caddy" or "nginx"
+	UpstreamTarget   string     `json:"upstream_target"` // e.g. "127.0.0.1:5678" or "http://127.0.0.1:3000"
+	SSLEnabled       bool       `json:"ssl_enabled"`
+	WAFEnabled       bool       `json:"waf_enabled"`
+	ClientMaxBody    string     `json:"client_max_body"` // e.g. "100M" for n8n/AI
+	ProxyReadTimeout string     `json:"proxy_read_timeout,omitempty"`
+	GzipEnabled      bool       `json:"gzip_enabled,omitempty"`
+	CustomDirectives string     `json:"custom_directives,omitempty"`
+	Rules            []SiteRule `json:"rules,omitempty"`
+	CustomCertPath   string     `json:"custom_cert_path,omitempty"`
+	CustomKeyPath    string     `json:"custom_key_path,omitempty"`
 }
 
 type Driver interface {

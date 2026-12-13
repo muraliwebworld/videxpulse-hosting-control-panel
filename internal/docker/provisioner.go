@@ -502,6 +502,143 @@ func (p *Provisioner) StackLogs(name string, tail int) (string, error) {
 	return string(out), nil
 }
 
+type EnvVar struct {
+	Key   string `json:"key"`
+	Value string `json:"value"`
+}
+
+func (p *Provisioner) resolveComposePath(name string) (string, string) {
+	cleanName := sanitizeName(name)
+	var dbCompose string
+	if p.DB != nil {
+		_ = p.DB.QueryRow(`SELECT compose_path FROM stacks WHERE name = ? OR name = ? LIMIT 1`, cleanName, name).Scan(&dbCompose)
+	}
+	if dbCompose != "" {
+		if _, err := os.Stat(dbCompose); err == nil {
+			return dbCompose, filepath.Dir(dbCompose)
+		}
+	}
+	stackDir := filepath.Join(p.BaseDir, cleanName)
+	return filepath.Join(stackDir, "docker-compose.yml"), stackDir
+}
+
+// ClearStackLogs permanently truncates the container JSON log files for a stack.
+func (p *Provisioner) ClearStackLogs(name string) error {
+	composePath, _ := p.resolveComposePath(name)
+	if _, err := os.Stat(composePath); err != nil {
+		return fmt.Errorf("stack not found: %s", name)
+	}
+	out, err := exec.Command("docker", "compose", "-f", composePath, "ps", "-aq").CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("list containers failed: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	for _, cid := range strings.Fields(string(out)) {
+		lpOut, lErr := exec.Command("docker", "inspect", "--format={{.LogPath}}", cid).CombinedOutput()
+		if lErr != nil {
+			continue
+		}
+		logPath := strings.TrimSpace(string(lpOut))
+		if logPath != "" && logPath != "<no value>" {
+			_ = os.Truncate(logPath, 0)
+		}
+	}
+	return nil
+}
+
+// GetStackEnv reads the stack's .env file (and returns key/value pairs).
+func (p *Provisioner) GetStackEnv(name string) ([]EnvVar, error) {
+	composePath, dir := p.resolveComposePath(name)
+	if _, err := os.Stat(composePath); err != nil {
+		return nil, fmt.Errorf("stack not found: %s", name)
+	}
+	envPath := filepath.Join(dir, ".env")
+	raw, err := os.ReadFile(envPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return []EnvVar{}, nil
+		}
+		return nil, err
+	}
+	var vars []EnvVar
+	for _, line := range strings.Split(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if idx := strings.IndexByte(trimmed, '='); idx > 0 {
+			k := strings.TrimSpace(trimmed[:idx])
+			v := strings.TrimSpace(trimmed[idx+1:])
+			vars = append(vars, EnvVar{Key: k, Value: v})
+		}
+	}
+	return vars, nil
+}
+
+// SaveStackEnv writes .env, ensures docker-compose.yml loads .env, and optionally restarts the stack.
+func (p *Provisioner) SaveStackEnv(name string, vars []EnvVar, restart bool) error {
+	composePath, dir := p.resolveComposePath(name)
+	if _, err := os.Stat(composePath); err != nil {
+		return fmt.Errorf("stack not found: %s", name)
+	}
+	var buf strings.Builder
+	for _, v := range vars {
+		k := strings.TrimSpace(v.Key)
+		if k == "" || strings.ContainsAny(k, "=\n\r ") {
+			continue
+		}
+		val := strings.ReplaceAll(v.Value, "\n", "")
+		buf.WriteString(k)
+		buf.WriteByte('=')
+		buf.WriteString(val)
+		buf.WriteByte('\n')
+	}
+	envPath := filepath.Join(dir, ".env")
+	if err := os.WriteFile(envPath, []byte(buf.String()), 0600); err != nil {
+		return fmt.Errorf("write .env: %w", err)
+	}
+
+	// Ensure docker-compose.yml injects .env into containers via env_file
+	if rawCompose, err := os.ReadFile(composePath); err == nil {
+		content := string(rawCompose)
+		if !strings.Contains(content, "env_file:") && strings.Contains(content, "image:") {
+			lines := strings.Split(content, "\n")
+			var outLines []string
+			for _, ln := range lines {
+				outLines = append(outLines, ln)
+				trimmed := strings.TrimSpace(ln)
+				if strings.HasPrefix(trimmed, "image:") || strings.HasPrefix(trimmed, "build:") {
+					indent := ln[:len(ln)-len(strings.TrimLeft(ln, " "))]
+					outLines = append(outLines, indent+"env_file:", indent+"  - .env")
+				}
+			}
+			_ = os.WriteFile(composePath, []byte(strings.Join(outLines, "\n")), 0600)
+		}
+	}
+
+	if restart {
+		cmd := exec.Command("docker", "compose", "-f", composePath, "up", "-d", "--remove-orphans")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("restart with updated env failed: %w (%s)", err, strings.TrimSpace(string(out)))
+		}
+	}
+	return nil
+}
+
+// DeleteStackEnvKey removes a single key from the stack's .env file.
+func (p *Provisioner) DeleteStackEnvKey(name, key string, restart bool) error {
+	vars, err := p.GetStackEnv(name)
+	if err != nil {
+		return err
+	}
+	var kept []EnvVar
+	for _, v := range vars {
+		if v.Key != key {
+			kept = append(kept, v)
+		}
+	}
+	return p.SaveStackEnv(name, kept, restart)
+}
+
 func (p *Provisioner) ListStacks() ([]StackRecord, error) {
 	// Map upstream port -> domain from sites table first (single SQLite connection in pool!)
 	siteByTarget := map[string]string{}
