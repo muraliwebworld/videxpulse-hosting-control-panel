@@ -23,6 +23,7 @@ import {
   Lock,
   LogOut,
   MessageSquare,
+  Palette,
   Power,
   RefreshCw,
   RotateCw,
@@ -60,6 +61,8 @@ import { ResourcesView } from './components/ResourcesView';
 import { WebServerSettingsView } from './components/WebServerSettingsView';
 import { ServerPowerView } from './components/ServerPowerView';
 import { SelfUpgradeView } from './components/SelfUpgradeView';
+import { UtilitiesSettingsView } from './components/UtilitiesSettingsView';
+import { CustomBrandView, type BrandConfig } from './components/CustomBrandView';
 import { AICopilotDrawer } from './components/AICopilotDrawer';
 
 interface SystemInfo {
@@ -99,12 +102,14 @@ type TabKey =
   | 'events'
   | 'users'
   | 'profile'
+  | 'settings'
   | 'settings:status'
   | 'settings:webserver'
   | 'settings:resources'
   | 'settings:restart'
   | 'settings:stop'
   | 'settings:upgrade'
+  | 'settings:brand'
   | 'settings:firewall'
   | 'settings:banned'
   | 'settings:shield'
@@ -131,12 +136,14 @@ const TAB_TO_PATH: Record<TabKey, string> = {
   events: '/events',
   users: '/users',
   profile: '/profile',
+  settings: '/settings',
   'settings:status': '/settings/status',
   'settings:webserver': '/settings/webserver',
   'settings:resources': '/settings/resources',
   'settings:restart': '/settings/restart',
   'settings:stop': '/settings/stop',
   'settings:upgrade': '/settings/upgrade',
+  'settings:brand': '/settings/brand',
   'settings:firewall': '/settings/firewall',
   'settings:banned': '/settings/banned',
   'settings:shield': '/settings/shield',
@@ -165,6 +172,8 @@ export function App() {
   });
   const [sysInfo, setSysInfo] = useState<SystemInfo | null>(null);
   const [copilotOpen, setCopilotOpen] = useState(false);
+  const [brand, setBrand] = useState<BrandConfig | null>(null);
+  const [brandBust, setBrandBust] = useState(Date.now());
   const [notifOpen, setNotifOpen] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<{
     current_version: string;
@@ -284,6 +293,33 @@ export function App() {
     }
   };
 
+  const fetchBrand = async () => {
+    try {
+      const res = await fetch('/api/v1/brand');
+      if (res.ok) {
+        const data: BrandConfig = await res.json();
+        setBrand(data);
+        setBrandBust(Date.now());
+        document.title = data.enabled && data.title ? data.title : 'VidexPulse — Web Hosting Control Panel';
+        if (data.enabled && data.has_favicon) {
+          let link = document.querySelector("link[rel='icon']") as HTMLLinkElement | null;
+          if (!link) {
+            link = document.createElement('link');
+            link.rel = 'icon';
+            document.head.appendChild(link);
+          }
+          link.href = `/api/v1/brand/favicon?t=${Date.now()}`;
+        }
+      }
+    } catch {
+      // ignore transient error
+    }
+  };
+
+  useEffect(() => {
+    fetchBrand();
+  }, []);
+
   useEffect(() => {
     if (!token) return;
     fetchSystem();
@@ -300,7 +336,7 @@ export function App() {
   }, [token, deployJobs.some((j) => j.status === 'deploying')]);
 
   if (!token) {
-    return <LoginView onSuccess={(newToken) => setToken(newToken)} />;
+    return <LoginView onSuccess={(newToken) => setToken(newToken)} brand={brand} />;
   }
 
   const logout = async () => {
@@ -321,12 +357,26 @@ export function App() {
     <div className="min-h-screen flex flex-col">
       <header className="border-b border-slate-800 bg-slate-900/80 backdrop-blur px-6 py-3 flex items-center justify-between">
         <div className="flex items-center gap-3">
-          <div className="h-9 w-9 rounded-lg bg-indigo-600 flex items-center justify-center font-bold text-white">
-            VP
-          </div>
+          {brand?.enabled && brand.has_logo ? (
+            <img
+              src={`/api/v1/brand/logo?t=${brandBust}`}
+              alt={brand.title || 'Logo'}
+              className="h-9 w-auto max-w-[160px] object-contain"
+            />
+          ) : (
+            <div className="h-9 w-9 rounded-lg bg-indigo-600 flex items-center justify-center font-bold text-white">
+              VP
+            </div>
+          )}
           <div>
             <h1 className="font-semibold text-base tracking-tight text-white">
-              VidexPulse <span className="text-xs font-normal text-slate-400">Control Panel</span>
+              {brand?.enabled && brand.title ? (
+                brand.title
+              ) : (
+                <>
+                  VidexPulse <span className="text-xs font-normal text-slate-400">Control Panel</span>
+                </>
+              )}
             </h1>
             <p className="text-xs text-slate-400">
               {sysInfo
@@ -533,16 +583,16 @@ export function App() {
           {/* Expand/Collapse Utilities & Settings */}
           <div>
             <a
-              href={TAB_TO_PATH['settings:status']}
+              href={TAB_TO_PATH['settings']}
               onClick={(e) => {
                 if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0) {
                   e.preventDefault();
+                  navigate('settings');
                   setSettingsExpanded((v) => !v);
-                  if (!tab.startsWith('settings:')) navigate('settings:status');
                 }
               }}
               className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-sm font-medium transition ${
-                tab.startsWith('settings:') || ['scanner', 'ssl', 'cron', 'events', 'backups'].includes(tab)
+                tab === 'settings' || tab.startsWith('settings:') || ['scanner', 'ssl', 'cron', 'events', 'backups'].includes(tab)
                   ? 'bg-indigo-600/15 text-indigo-300 border border-indigo-500/30'
                   : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
               }`}
@@ -597,7 +647,15 @@ export function App() {
                   />
                 </div>
 
-                {/* 1.d Help and Support */}
+                {/* 1.d Custom Brand */}
+                <div className="space-y-0.5">
+                  <div className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                    Custom Brand
+                  </div>
+                  <SubNavBtn active={tab === 'settings:brand'} href={TAB_TO_PATH['settings:brand']} onClick={() => navigate('settings:brand')} icon={<Palette className="w-3.5 h-3.5 text-indigo-400" />} label="Custom Brand" />
+                </div>
+
+                {/* 1.e Help and Support */}
                 <div className="space-y-0.5">
                   <div className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
                     Help and Support
@@ -646,6 +704,13 @@ export function App() {
           {tab === 'events' && <EventsView />}
           {tab === 'users' && <UsersView />}
           {tab === 'profile' && <ProfileView />}
+          {tab === 'settings' && (
+            <UtilitiesSettingsView
+              onNavigate={(t) => navigate(t as TabKey)}
+              updateAvailable={updateInfo?.update_available}
+            />
+          )}
+          {tab === 'settings:brand' && <CustomBrandView onBrandUpdated={fetchBrand} />}
           {tab === 'settings:webserver' && <WebServerSettingsView />}
           {tab === 'settings:resources' && <ResourcesView onJobStarted={fetchJobs} />}
           {tab === 'settings:restart' && <ServerPowerView mode="restart" />}
@@ -659,7 +724,7 @@ export function App() {
             />
           )}
           {tab.startsWith('settings:') &&
-            !['settings:webserver', 'settings:resources', 'settings:restart', 'settings:stop', 'settings:upgrade'].includes(tab) && (
+            !['settings:webserver', 'settings:resources', 'settings:restart', 'settings:stop', 'settings:upgrade', 'settings:brand'].includes(tab) && (
               <SettingsView subPage={tab.replace('settings:', '') as SettingsSubPage} />
             )}
           {tab === 'terminal' && <TerminalView />}

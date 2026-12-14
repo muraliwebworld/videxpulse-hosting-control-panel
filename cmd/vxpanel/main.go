@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -224,6 +225,9 @@ func (a *App) StartServer(jwtSecret string) {
 	r.Route("/api/v1", func(r chi.Router) {
 		// Public routes
 		r.Get("/health", a.handleHealth)
+		r.Get("/brand", a.handleGetBrand)
+		r.Get("/brand/logo", a.handleServeBrandAsset("logo"))
+		r.Get("/brand/favicon", a.handleServeBrandAsset("favicon"))
 		r.Post("/auth/login", authMgr.HandleLogin)
 		r.Post("/auth/2fa/verify", authMgr.Handle2FAVerify)
 		r.Post("/auth/logout", authMgr.HandleLogout)
@@ -259,6 +263,11 @@ func (a *App) StartServer(jwtSecret string) {
 			// Web Server & PHP Tuning
 			r.Get("/webserver/settings", a.handleGetWebServerSettings)
 			r.Put("/webserver/settings", a.handleSaveWebServerSettings)
+
+			// Custom Brand
+			r.Put("/brand", a.handleSaveBrand)
+			r.Post("/brand/upload", a.handleUploadBrandAsset)
+			r.Delete("/brand/asset/{kind}", a.handleDeleteBrandAsset)
 
 			// Cron Jobs
 			r.Get("/cron", a.handleListCron)
@@ -1699,6 +1708,193 @@ func (a *App) handleSaveWebServerSettings(w http.ResponseWriter, r *http.Request
 	_, _ = a.DB.Exec(`INSERT INTO settings (key, value) VALUES ('webserver_settings', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, string(b))
 	db.RecordAudit(a.DB, auth.ActorFromContext(r), "webserver.settings.save", "global", "")
 	writeJSON(w, http.StatusOK, map[string]string{"status": "applied"})
+}
+
+type BrandConfig struct {
+	Enabled      bool   `json:"enabled"`
+	Title        string `json:"title"`
+	LoginBgColor string `json:"login_bg_color"`
+	HasLogo      bool   `json:"has_logo"`
+	HasFavicon   bool   `json:"has_favicon"`
+	LogoPath     string `json:"logo_path,omitempty"`
+	FaviconPath  string `json:"favicon_path,omitempty"`
+}
+
+func (a *App) loadBrandConfig() BrandConfig {
+	cfg := BrandConfig{
+		Enabled:      false,
+		Title:        "VidexPulse Control Panel",
+		LoginBgColor: "#020617",
+	}
+	var raw string
+	if err := a.DB.QueryRow(`SELECT value FROM settings WHERE key = 'custom_brand'`).Scan(&raw); err == nil && raw != "" {
+		_ = json.Unmarshal([]byte(raw), &cfg)
+	}
+	if cfg.LogoPath != "" {
+		if _, err := os.Stat(cfg.LogoPath); err != nil {
+			cfg.HasLogo = false
+		}
+	}
+	if cfg.FaviconPath != "" {
+		if _, err := os.Stat(cfg.FaviconPath); err != nil {
+			cfg.HasFavicon = false
+		}
+	}
+	return cfg
+}
+
+func (a *App) saveBrandConfig(cfg BrandConfig) error {
+	b, _ := json.Marshal(cfg)
+	_, err := a.DB.Exec(
+		`INSERT INTO settings (key, value) VALUES ('custom_brand', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+		string(b),
+	)
+	return err
+}
+
+func (a *App) handleGetBrand(w http.ResponseWriter, r *http.Request) {
+	cfg := a.loadBrandConfig()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"enabled":        cfg.Enabled,
+		"title":          cfg.Title,
+		"login_bg_color": cfg.LoginBgColor,
+		"has_logo":       cfg.HasLogo,
+		"has_favicon":    cfg.HasFavicon,
+		"logo_url":       "/api/v1/brand/logo",
+		"favicon_url":    "/api/v1/brand/favicon",
+	})
+}
+
+func (a *App) handleSaveBrand(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Enabled      bool   `json:"enabled"`
+		Title        string `json:"title"`
+		LoginBgColor string `json:"login_bg_color"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
+		return
+	}
+	cfg := a.loadBrandConfig()
+	cfg.Enabled = req.Enabled
+	cfg.Title = strings.TrimSpace(req.Title)
+	if cfg.Title == "" {
+		cfg.Title = "VidexPulse Control Panel"
+	}
+	bg := strings.TrimSpace(req.LoginBgColor)
+	if bg != "" && (len(bg) == 7 || len(bg) == 4) && strings.HasPrefix(bg, "#") {
+		cfg.LoginBgColor = bg
+	} else if bg == "" {
+		cfg.LoginBgColor = "#020617"
+	}
+	if err := a.saveBrandConfig(cfg); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "brand.save", cfg.Title, "")
+	writeJSON(w, http.StatusOK, map[string]string{"status": "saved"})
+}
+
+func (a *App) handleUploadBrandAsset(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseMultipartForm(8 << 20); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid multipart upload"})
+		return
+	}
+	kind := strings.ToLower(strings.TrimSpace(r.FormValue("kind")))
+	if kind != "logo" && kind != "favicon" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "kind must be logo or favicon"})
+		return
+	}
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing file"})
+		return
+	}
+	defer file.Close()
+
+	ext := strings.ToLower(filepath.Ext(header.Filename))
+	switch ext {
+	case ".png", ".jpg", ".jpeg", ".webp", ".svg", ".ico":
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "allowed formats: png, jpg, webp, svg, ico"})
+		return
+	}
+
+	brandDir := filepath.Join(getEnv("VXPANEL_DATA_DIR", "/var/lib/vxpanel"), "brand")
+	if err := os.MkdirAll(brandDir, 0755); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	destPath := filepath.Join(brandDir, kind+ext)
+	out, err := os.OpenFile(destPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	_, copyErr := io.Copy(out, io.LimitReader(file, 5<<20))
+	_ = out.Close()
+	if copyErr != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": copyErr.Error()})
+		return
+	}
+
+	cfg := a.loadBrandConfig()
+	if kind == "logo" {
+		cfg.HasLogo = true
+		cfg.LogoPath = destPath
+	} else {
+		cfg.HasFavicon = true
+		cfg.FaviconPath = destPath
+	}
+	if err := a.saveBrandConfig(cfg); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "brand.upload", kind, filepath.Base(destPath))
+	writeJSON(w, http.StatusOK, map[string]string{"status": "uploaded", "kind": kind})
+}
+
+func (a *App) handleDeleteBrandAsset(w http.ResponseWriter, r *http.Request) {
+	kind := chi.URLParam(r, "kind")
+	cfg := a.loadBrandConfig()
+	if kind == "logo" {
+		if cfg.LogoPath != "" {
+			_ = os.Remove(cfg.LogoPath)
+		}
+		cfg.HasLogo = false
+		cfg.LogoPath = ""
+	} else if kind == "favicon" {
+		if cfg.FaviconPath != "" {
+			_ = os.Remove(cfg.FaviconPath)
+		}
+		cfg.HasFavicon = false
+		cfg.FaviconPath = ""
+	} else {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid asset kind"})
+		return
+	}
+	_ = a.saveBrandConfig(cfg)
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+func (a *App) handleServeBrandAsset(kind string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		cfg := a.loadBrandConfig()
+		p := cfg.LogoPath
+		if kind == "favicon" {
+			p = cfg.FaviconPath
+		}
+		if p == "" {
+			http.NotFound(w, r)
+			return
+		}
+		if _, err := os.Stat(p); err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		http.ServeFile(w, r, p)
+	}
 }
 
 func (a *App) handleSystemMemory(w http.ResponseWriter, r *http.Request) {

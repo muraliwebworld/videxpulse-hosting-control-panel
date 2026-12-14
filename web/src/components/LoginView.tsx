@@ -1,14 +1,17 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Lock, ShieldAlert, ShieldCheck, Terminal, KeyRound } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
+import type { BrandConfig } from './CustomBrandView';
 
 interface LoginViewProps {
   onSuccess: (token: string, username: string) => void;
+  brand?: BrandConfig | null;
 }
 
 type AuthStep = 'credentials' | 'setup_2fa' | 'verify_2fa';
 
-export function LoginView({ onSuccess }: LoginViewProps) {
+export function LoginView({ onSuccess, brand: initialBrand }: LoginViewProps) {
+  const [brand, setBrand] = useState<BrandConfig | null>(initialBrand || null);
   const [step, setStep] = useState<AuthStep>('credentials');
   const [username, setUsername] = useState('admin');
   const [password, setPassword] = useState('');
@@ -18,6 +21,17 @@ export function LoginView({ onSuccess }: LoginViewProps) {
   const [code, setCode] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    if (initialBrand) {
+      setBrand(initialBrand);
+      return;
+    }
+    fetch('/api/v1/brand')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => d && setBrand(d))
+      .catch(() => {});
+  }, [initialBrand]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -87,14 +101,22 @@ export function LoginView({ onSuccess }: LoginViewProps) {
     }
   };
 
+  const customActive = Boolean(brand?.enabled);
+  const bgStyle = customActive && brand?.login_bg_color ? { backgroundColor: brand.login_bg_color } : undefined;
+  const brandTitle = customActive && brand?.title ? brand.title : 'VidexPulse';
+
   return (
-    <div className="min-h-screen flex items-center justify-center bg-slate-950 px-4">
+    <div className="min-h-screen flex items-center justify-center bg-slate-950 px-4" style={bgStyle}>
       <div className="w-full max-w-sm bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-6 shadow-xl">
         <div className="flex flex-col items-center text-center space-y-1.5">
-          <div className="h-12 w-12 rounded-xl bg-indigo-600 flex items-center justify-center font-bold text-white text-lg mb-1">
-            VP
-          </div>
-          <h1 className="text-xl font-bold text-white tracking-wider">VidexPulse</h1>
+          {customActive && brand?.has_logo ? (
+            <img src="/api/v1/brand/logo" alt={brandTitle} className="h-12 w-auto object-contain mb-1" />
+          ) : (
+            <div className="h-12 w-12 rounded-xl bg-indigo-600 flex items-center justify-center font-bold text-white text-lg mb-1">
+              VP
+            </div>
+          )}
+          <h1 className="text-xl font-bold text-white tracking-wider">{brandTitle}</h1>
           <p className="text-xs text-slate-400">Web hosting control panel</p>
         </div>
 
