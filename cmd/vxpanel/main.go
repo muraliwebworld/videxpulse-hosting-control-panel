@@ -238,6 +238,7 @@ func (a *App) StartServer(jwtSecret string) {
 			r.Get("/system/info", a.handleSystemInfo)
 			r.Get("/system/update-check", a.handleCheckUpdate)
 			r.Post("/system/upgrade", a.handleSelfUpgrade)
+			r.Post("/system/power", a.handleSystemPower)
 			r.Get("/system/memory", a.handleSystemMemory)
 			r.Get("/system/storage", a.handleSystemStorage)
 			r.Post("/system/optimize-disk", a.handleOptimizeDisk)
@@ -642,6 +643,32 @@ func (a *App) handleSelfUpgrade(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	writeJSON(w, http.StatusAccepted, map[string]any{"status": "upgrading", "job": job})
+}
+
+func (a *App) handleSystemPower(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Action string `json:"action"` // "restart" or "stop"
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
+		return
+	}
+	var sysCmd string
+	switch req.Action {
+	case "restart", "reboot":
+		sysCmd = "reboot"
+	case "stop", "poweroff":
+		sysCmd = "poweroff"
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "action must be restart or stop"})
+		return
+	}
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "system."+sysCmd, "host", "")
+	go func() {
+		time.Sleep(1500 * time.Millisecond)
+		_ = exec.Command("systemctl", sysCmd).Run()
+	}()
+	writeJSON(w, http.StatusAccepted, map[string]string{"status": sysCmd})
 }
 
 func (a *App) ensureDockerNetwork() {

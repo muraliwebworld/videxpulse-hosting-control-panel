@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import {
   Activity,
   ArrowUpCircle,
+  Ban,
   Bell,
   BookOpen,
   Bot,
@@ -10,16 +11,26 @@ import {
   Clock,
   Code2,
   Database,
+  Download,
   Eye,
+  Flame,
   FolderOpen,
   Globe,
+  HardDrive,
   HardDriveUpload,
   Layers,
+  LifeBuoy,
   Lock,
   LogOut,
+  MessageSquare,
+  Power,
   RefreshCw,
+  RotateCw,
   ScanSearch,
+  Server,
+  ServerCog,
   Settings,
+  ShieldCheck,
   Terminal,
   UserCircle,
   UserPlus,
@@ -47,6 +58,8 @@ import { ScannerView } from './components/ScannerView';
 import { CronView } from './components/CronView';
 import { ResourcesView } from './components/ResourcesView';
 import { WebServerSettingsView } from './components/WebServerSettingsView';
+import { ServerPowerView } from './components/ServerPowerView';
+import { SelfUpgradeView } from './components/SelfUpgradeView';
 import { AICopilotDrawer } from './components/AICopilotDrawer';
 
 interface SystemInfo {
@@ -89,6 +102,9 @@ type TabKey =
   | 'settings:status'
   | 'settings:webserver'
   | 'settings:resources'
+  | 'settings:restart'
+  | 'settings:stop'
+  | 'settings:upgrade'
   | 'settings:firewall'
   | 'settings:banned'
   | 'settings:shield'
@@ -118,6 +134,9 @@ const TAB_TO_PATH: Record<TabKey, string> = {
   'settings:status': '/settings/status',
   'settings:webserver': '/settings/webserver',
   'settings:resources': '/settings/resources',
+  'settings:restart': '/settings/restart',
+  'settings:stop': '/settings/stop',
+  'settings:upgrade': '/settings/upgrade',
   'settings:firewall': '/settings/firewall',
   'settings:banned': '/settings/banned',
   'settings:shield': '/settings/shield',
@@ -140,7 +159,10 @@ export function App() {
   const [token, setToken] = useState<string | null>(() => localStorage.getItem('vxpanel_token'));
   const [tab, setTab] = useState<TabKey>(() => tabFromPath(window.location.pathname));
   const [stacksExpanded, setStacksExpanded] = useState(true);
-  const [settingsExpanded, setSettingsExpanded] = useState(() => window.location.pathname.startsWith('/settings'));
+  const [settingsExpanded, setSettingsExpanded] = useState(() => {
+    const p = window.location.pathname;
+    return p.startsWith('/settings') || ['/scanner', '/ssl', '/cron', '/events', '/backups'].includes(p);
+  });
   const [sysInfo, setSysInfo] = useState<SystemInfo | null>(null);
   const [copilotOpen, setCopilotOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
@@ -507,11 +529,8 @@ export function App() {
           <NavBtn active={tab === 'databases'} href={TAB_TO_PATH['databases']} onClick={() => navigate('databases')} icon={<Database className="w-4 h-4" />} label="Databases" />
           <NavBtn active={tab === 'files'} href={TAB_TO_PATH['files']} onClick={() => navigate('files')} icon={<FolderOpen className="w-4 h-4" />} label="File Manager" />
           <NavBtn active={tab === 'ftp'} href={TAB_TO_PATH['ftp']} onClick={() => navigate('ftp')} icon={<UserPlus className="w-4 h-4" />} label="FTP Users" />
-          <NavBtn active={tab === 'ssl'} href={TAB_TO_PATH['ssl']} onClick={() => navigate('ssl')} icon={<Lock className="w-4 h-4" />} label="SSL Monitor" />
-          <NavBtn active={tab === 'visitors'} href={TAB_TO_PATH['visitors']} onClick={() => navigate('visitors')} icon={<Eye className="w-4 h-4" />} label="Visitors (10d)" />
-          <NavBtn active={tab === 'scanner'} href={TAB_TO_PATH['scanner']} onClick={() => navigate('scanner')} icon={<ScanSearch className="w-4 h-4" />} label="Vuln Scanner" />
 
-          {/* Expand/Collapse System settings */}
+          {/* Expand/Collapse Utilities & Settings */}
           <div>
             <a
               href={TAB_TO_PATH['settings:status']}
@@ -523,32 +542,76 @@ export function App() {
                 }
               }}
               className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-sm font-medium transition ${
-                tab.startsWith('settings:')
+                tab.startsWith('settings:') || ['scanner', 'ssl', 'cron', 'events', 'backups'].includes(tab)
                   ? 'bg-indigo-600/15 text-indigo-300 border border-indigo-500/30'
                   : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
               }`}
             >
               <span className="flex items-center gap-2.5">
                 <Settings className="w-4 h-4" />
-                <span>System settings</span>
+                <span>Utilities &amp; Settings</span>
               </span>
               {settingsExpanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
             </a>
             {settingsExpanded && (
-              <div className="mt-1 ml-4 pl-2 border-l border-slate-800 space-y-0.5">
-                <SubNavBtn active={tab === 'settings:status'} href={TAB_TO_PATH['settings:status']} onClick={() => navigate('settings:status')} label="Server Status" />
-                <SubNavBtn active={tab === 'settings:webserver'} href={TAB_TO_PATH['settings:webserver']} onClick={() => navigate('settings:webserver')} label="Web Server & PHP" />
-                <SubNavBtn active={tab === 'settings:resources'} href={TAB_TO_PATH['settings:resources']} onClick={() => navigate('settings:resources')} label="System & Storage" />
-                <SubNavBtn active={tab === 'settings:firewall'} href={TAB_TO_PATH['settings:firewall']} onClick={() => navigate('settings:firewall')} label="Firewall Rules" />
-                <SubNavBtn active={tab === 'settings:banned'} href={TAB_TO_PATH['settings:banned']} onClick={() => navigate('settings:banned')} label="Banned IPs" />
-                <SubNavBtn active={tab === 'settings:shield'} href={TAB_TO_PATH['settings:shield']} onClick={() => navigate('settings:shield')} label="Security Shield" />
+              <div className="mt-1.5 ml-3 pl-2.5 border-l border-slate-800 space-y-3">
+                {/* 1.a Server settings */}
+                <div className="space-y-0.5">
+                  <div className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                    Server settings
+                  </div>
+                  <SubNavBtn active={tab === 'settings:status'} href={TAB_TO_PATH['settings:status']} onClick={() => navigate('settings:status')} icon={<Server className="w-3.5 h-3.5 text-indigo-400" />} label="Server Status" />
+                  <SubNavBtn active={tab === 'settings:resources'} href={TAB_TO_PATH['settings:resources']} onClick={() => navigate('settings:resources')} icon={<HardDrive className="w-3.5 h-3.5 text-sky-400" />} label="System & Storage" />
+                  <SubNavBtn active={tab === 'settings:restart'} href={TAB_TO_PATH['settings:restart']} onClick={() => navigate('settings:restart')} icon={<RotateCw className="w-3.5 h-3.5 text-amber-400" />} label="Restart Server" />
+                  <SubNavBtn active={tab === 'settings:stop'} href={TAB_TO_PATH['settings:stop']} onClick={() => navigate('settings:stop')} icon={<Power className="w-3.5 h-3.5 text-rose-400" />} label="Stop Server" />
+                </div>
+
+                {/* 1.b Security */}
+                <div className="space-y-0.5">
+                  <div className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                    Security
+                  </div>
+                  <SubNavBtn active={tab === 'settings:firewall'} href={TAB_TO_PATH['settings:firewall']} onClick={() => navigate('settings:firewall')} icon={<Flame className="w-3.5 h-3.5 text-orange-400" />} label="Firewall Rules" />
+                  <SubNavBtn active={tab === 'settings:banned'} href={TAB_TO_PATH['settings:banned']} onClick={() => navigate('settings:banned')} icon={<Ban className="w-3.5 h-3.5 text-rose-400" />} label="Banned IPs" />
+                  <SubNavBtn active={tab === 'settings:shield'} href={TAB_TO_PATH['settings:shield']} onClick={() => navigate('settings:shield')} icon={<ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />} label="Security Shield" />
+                  <SubNavBtn active={tab === 'scanner'} href={TAB_TO_PATH['scanner']} onClick={() => navigate('scanner')} icon={<ScanSearch className="w-3.5 h-3.5 text-indigo-400" />} label="Vuln Scanner" />
+                </div>
+
+                {/* 1.c Utilities */}
+                <div className="space-y-0.5">
+                  <div className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                    Utilities
+                  </div>
+                  <SubNavBtn active={tab === 'settings:webserver'} href={TAB_TO_PATH['settings:webserver']} onClick={() => navigate('settings:webserver')} icon={<ServerCog className="w-3.5 h-3.5 text-indigo-400" />} label="Web Server & PHP" />
+                  <SubNavBtn active={tab === 'ssl'} href={TAB_TO_PATH['ssl']} onClick={() => navigate('ssl')} icon={<Lock className="w-3.5 h-3.5 text-emerald-400" />} label="SSL Monitor" />
+                  <SubNavBtn active={tab === 'cron'} href={TAB_TO_PATH['cron']} onClick={() => navigate('cron')} icon={<Clock className="w-3.5 h-3.5 text-sky-400" />} label="Cron Jobs" />
+                  <SubNavBtn active={tab === 'events'} href={TAB_TO_PATH['events']} onClick={() => navigate('events')} icon={<Activity className="w-3.5 h-3.5 text-amber-400" />} label="Events & n8n" />
+                  <SubNavBtn active={tab === 'backups'} href={TAB_TO_PATH['backups']} onClick={() => navigate('backups')} icon={<HardDriveUpload className="w-3.5 h-3.5 text-indigo-400" />} label="Backups" />
+                  <SubNavBtn
+                    active={tab === 'settings:upgrade'}
+                    href={TAB_TO_PATH['settings:upgrade']}
+                    onClick={() => navigate('settings:upgrade')}
+                    icon={<ArrowUpCircle className="w-3.5 h-3.5 text-amber-400" />}
+                    label="Self Upgrade Notification"
+                    badge={updateInfo?.update_available ? 'NEW' : undefined}
+                  />
+                </div>
+
+                {/* 1.d Help and Support */}
+                <div className="space-y-0.5">
+                  <div className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                    Help and Support
+                  </div>
+                  <SubNavBtn active={false} href="https://www.videxpulse.com/community" external icon={<MessageSquare className="w-3.5 h-3.5 text-sky-400" />} label="Forum" />
+                  <SubNavBtn active={false} href="https://www.videxpulse.com/support" external icon={<LifeBuoy className="w-3.5 h-3.5 text-emerald-400" />} label="Support" />
+                  <SubNavBtn active={false} href="https://www.videxpulse.com/products/control-panel/docs" external icon={<BookOpen className="w-3.5 h-3.5 text-indigo-400" />} label="Documentation" />
+                  <SubNavBtn active={false} href="https://www.videxpulse.com/products/control-panel" external icon={<Download className="w-3.5 h-3.5 text-amber-400" />} label="Installation instructions" />
+                </div>
               </div>
             )}
           </div>
 
-          <NavBtn active={tab === 'backups'} href={TAB_TO_PATH['backups']} onClick={() => navigate('backups')} icon={<HardDriveUpload className="w-4 h-4" />} label="Backups" />
-          <NavBtn active={tab === 'cron'} href={TAB_TO_PATH['cron']} onClick={() => navigate('cron')} icon={<Clock className="w-4 h-4" />} label="Cron Jobs" />
-          <NavBtn active={tab === 'events'} href={TAB_TO_PATH['events']} onClick={() => navigate('events')} icon={<Activity className="w-4 h-4" />} label="Events & n8n" />
+          <NavBtn active={tab === 'visitors'} href={TAB_TO_PATH['visitors']} onClick={() => navigate('visitors')} icon={<Eye className="w-4 h-4" />} label="Visitors (10d)" />
           <NavBtn active={tab === 'terminal'} href={TAB_TO_PATH['terminal']} onClick={() => navigate('terminal')} icon={<Terminal className="w-4 h-4" />} label="Browser Terminal" />
           <NavBtn active={tab === 'users'} href={TAB_TO_PATH['users']} onClick={() => navigate('users')} icon={<Users className="w-4 h-4" />} label="Users" />
           <NavBtn active={tab === 'profile'} href={TAB_TO_PATH['profile']} onClick={() => navigate('profile')} icon={<UserCircle className="w-4 h-4" />} label="My Profile" />
@@ -585,9 +648,20 @@ export function App() {
           {tab === 'profile' && <ProfileView />}
           {tab === 'settings:webserver' && <WebServerSettingsView />}
           {tab === 'settings:resources' && <ResourcesView onJobStarted={fetchJobs} />}
-          {tab.startsWith('settings:') && tab !== 'settings:webserver' && tab !== 'settings:resources' && (
-            <SettingsView subPage={tab.replace('settings:', '') as SettingsSubPage} />
+          {tab === 'settings:restart' && <ServerPowerView mode="restart" />}
+          {tab === 'settings:stop' && <ServerPowerView mode="stop" />}
+          {tab === 'settings:upgrade' && (
+            <SelfUpgradeView
+              updateInfo={updateInfo}
+              upgrading={upgrading}
+              onCheck={checkForUpdates}
+              onUpgrade={triggerUpgrade}
+            />
           )}
+          {tab.startsWith('settings:') &&
+            !['settings:webserver', 'settings:resources', 'settings:restart', 'settings:stop', 'settings:upgrade'].includes(tab) && (
+              <SettingsView subPage={tab.replace('settings:', '') as SettingsSubPage} />
+            )}
           {tab === 'terminal' && <TerminalView />}
           {tab === 'help' && <HelpView />}
         </main>
@@ -632,21 +706,47 @@ function NavBtn({
   );
 }
 
-function SubNavBtn({ active, href, onClick, label }: { active: boolean; href: string; onClick: () => void; label: string }) {
+function SubNavBtn({
+  active,
+  href,
+  onClick,
+  icon,
+  label,
+  badge,
+  external,
+}: {
+  active: boolean;
+  href: string;
+  onClick?: () => void;
+  icon?: React.ReactNode;
+  label: string;
+  badge?: string;
+  external?: boolean;
+}) {
   return (
     <a
       href={href}
+      target={external ? '_blank' : undefined}
+      rel={external ? 'noopener noreferrer' : undefined}
       onClick={(e) => {
-        if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0) {
+        if (!external && onClick && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0) {
           e.preventDefault();
           onClick();
         }
       }}
-      className={`block w-full text-left px-2.5 py-1.5 rounded-md text-xs transition ${
+      className={`flex items-center justify-between gap-2 w-full text-left px-2.5 py-1.5 rounded-md text-xs transition ${
         active ? 'bg-indigo-600/20 text-indigo-300 font-medium' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/50'
       }`}
     >
-      {label}
+      <span className="flex items-center gap-2 min-w-0">
+        {icon && <span className="shrink-0">{icon}</span>}
+        <span className="truncate">{label}</span>
+      </span>
+      {badge && (
+        <span className="px-1.5 py-0.5 rounded bg-amber-500 text-slate-950 text-[9px] font-bold shrink-0">
+          {badge}
+        </span>
+      )}
     </a>
   );
 }
