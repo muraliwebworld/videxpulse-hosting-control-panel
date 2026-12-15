@@ -14,7 +14,7 @@ VXPANEL_VERSION="${VXPANEL_VERSION:-latest}"
 VXPANEL_PORT="${VXPANEL_PORT:-8443}"
 INSTALL_NGINX=false
 SKIP_FIREWALL=false
-GITHUB_REPO="muraliwebworld/vxpanel-web-panel"
+GITHUB_REPO="muraliwebworld/videxpulse-hosting-control-panel"
 
 BIN_PATH="/usr/local/bin/vxpanel"
 DATA_DIR="/var/lib/vxpanel"

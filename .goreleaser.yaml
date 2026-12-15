@@ -54,7 +54,7 @@ changelog:
 release:
   github:
     owner: muraliwebworld
-    name: vxpanel-web-panel
+    name: videxpulse-hosting-control-panel
   draft: false
   prerelease: auto
   name_template: "VXPanel v{{.Version}}"
