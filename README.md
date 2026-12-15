@@ -1,66 +1,70 @@
-# VXPanel — AI-Native, Event-Driven Web Control Panel
+# VidexPulse (vxpanel) — AI Web Hosting Control Panel
 
-**VXPanel (Videxpulse Web Panel)** is a lightweight, single-binary **Go** server control panel built for **Ubuntu (22.04 / 24.04 LTS)** and **AlmaLinux / Rocky / RHEL (8 & 9)**.
+**VidexPulse (`vxpanel`)** is a lightweight, single-binary **Go** web hosting control panel for **Ubuntu (22.04 / 24.04 / 26.04 LTS)** and **AlmaLinux / Rocky / RHEL (8–10)**. It bridges traditional hosting (Nginx, Apache, PHP, Joomla, WordPress, Node.js, MariaDB, phpMyAdmin, chrooted FTP) with modern Docker Compose stacks, Caddy Auto-SSL, n8n event automation, **VidexPulse AI-Pilot** (MCP), CrowdSec IPS, and Trivy CVE scanning.
 
-> 📖 **Full Step-by-Step Guide & Project Recipes:** See [docs/GUIDE.md](docs/GUIDE.md) (also built into the panel's **Help & Docs** menu) for deploying custom Docker images, Node.js/Next.js, Python/FastAPI, PHP/Laravel, WordPress + Redis, static SPAs, and n8n workflow integrations.
-
----
-
-## Core Capabilities
-
-* **Single Static Binary (`CGO_ENABLED=0`):** React + TypeScript + Tailwind UI bundled directly via `//go:embed`.
-* **Cross-Distro OS Abstraction (`OSDriver`):** Native support for **Ubuntu (`apt-get`, `ufw`)** and **AlmaLinux (`dnf`, `firewalld`, SELinux)**.
-* **Dual Reverse Proxy Engine:**
-  * **Caddy (Default):** Zero-downtime live routing via Caddy's local Admin API (`:2019`) with automatic HTTPS & HTTP/3.
-  * **Nginx (Atomic Vhosts):** Template-generated configs verified with `nginx -t` prior to atomic swap & reload.
-* **One-Click AI & Workflow Stacks:** Pre-hardened Docker Compose deployments isolated on `videxpulse_net`:
-  * **n8n (Redis Queue Mode):** Main webhook node + scalable `n8n-worker` replicas + PostgreSQL + Redis AOF.
-  * **Ollama:** Local LLM inference runtime wired directly to VXPanel diagnostics.
-  * **Qdrant:** Vector database for local RAG pipelines.
-  * **WordPress + MariaDB + Redis Object Cache:** Tuned `allkeys-lru` ephemeral cache with `WP_REDIS_HOST` & `WP_CACHE_KEY_SALT`.
-* **Event-Driven Automation Bus:** Emits HMAC-SHA256 signed JSON webhooks (`proxy.502.spike`, `server.cpu.high`, `waf.attack.blocked`, `ssl.expiring_soon`, `backup.completed`) to n8n and live SSE streams.
-* **Built-In MCP Server & AI Ops Co-Pilot:** Exposes safe diagnostic and firewall tools over Streamable HTTP (`/api/v1/mcp`) and stdio (`vxpanel mcp`).
-* **Security First ("Shield Mode"):** Automated **CrowdSec** IPS installation, kernel `sysctl` SYN-flood hardening, UFW/Firewalld, Coraza/WAF toggles, SSH hardening, and auto-TLS on `:8443`.
+- **Product Page & Downloads:** https://www.videxpulse.com/products/control-panel
+- **Menu-by-Menu Documentation:** https://www.videxpulse.com/products/control-panel/docs
+- **GitHub Repository:** https://github.com/muraliwebworld/videxpulse-hosting-control-panel
+- **Community Forum:** https://www.videxpulse.com/community
+- **Support:** https://www.videxpulse.com/support
 
 ---
 
-## System Architecture
+## Key Features
 
-```text
-+-------------------------------------------------------------------+
-|                     VXPanel Web UI (React)                        |
-|  (Bundled inside Go binary via //go:embed for 1-file              |
-|   deployment + optional standalone Vite dev server)               |
-+---------------------------------+---------------------------------+
-                                  | REST / WebSockets / SSE
-+---------------------------------v---------------------------------+
-|                 vxpanel-daemon (Go Single Binary)                 |
-|  +---------------+  +---------------+  +-----------------------+  |
-|  | OS Driver     |  | Proxy Driver  |  | Internal Event Bus    |  |
-|  | - Ubuntu      |  | - Caddy API   |  | (SQLite Event Log +   |  |
-|  | - AlmaLinux   |  | - Nginx Conf  |  |  HMAC Webhook Engine) |  |
-|  +---------------+  +---------------+  +-----------+-----------+  |
-+---------+-------------------+----------------------+--------------+
-          |                   |                      |
-          v                   v                      v
-[Systemd / Firewall]  [Docker Engine]        [n8n & AI MCP Bridge]
-(UFW / Firewalld,     (Managed Stacks:       (Webhook triggers,
- CrowdSec, SSL)        n8n, Redis, DBs,       Ollama / OpenRouter,
-                       Qdrant, Apps)          Read/Write System MCP)
-```
+### 1. Websites & Dual Reverse Proxy
+- **Caddy (Default):** Zero-downtime routing via Caddy's Admin API (`:2019`) with automatic Let's Encrypt HTTPS & HTTP/3.
+- **Nginx (Atomic Vhosts):** Configs verified with `nginx -t` before atomic swap & reload.
+- **Stack / App Category Selector:** Quick-map domains to `n8n`, `WordPress + Redis`, `phpMyAdmin`, `Custom Docker`, `Qdrant`, `Ollama`, or `Native Apps` with editable ports.
+- **Redirects & Rewrites:** Per-domain `301` permanent redirects, `302` temporary redirects, and internal URL rewrites.
+- **Nginx & Apache Per-Site Settings:** Configure `client_max_body_size`, proxy read timeouts, index files, Gzip, strict security headers, proxy buffering, and custom Nginx/Apache directives.
+
+### 2. AI & App Stacks (Async Docker Compose)
+All stack deployments, `Start` / `Restart` / `Stop` actions, and deletions run asynchronously with a global top progress bar:
+- **Custom Docker Apps:** Deploy via Docker Hub/GHCR image, custom `docker-compose.yml`, or directly from a **GitHub Repository** (`docker-compose.yml` or `Dockerfile`).
+- **WordPress + MariaDB + Redis:** Deploy multiple isolated WordPress 6 (PHP 8.3) + MariaDB 11.4 + Redis 7 object-cache stacks on dedicated ports.
+- **n8n Automation:** Lite mode (SQLite WAL on `:5678`) or Queue mode (PostgreSQL + Redis + workers on `:5679`).
+- **Ollama Local AI:** Self-hosted LLM inference (`:11434`) wired to VidexPulse AI-Pilot & MCP.
+- **Qdrant Vector DB:** High-speed vector similarity database (`:6333` / `:6334`).
+- **Environment Variables (`.env`) Manager:** Add, edit, and delete stack environment variables from the UI with optional container restart.
+
+### 3. Native Apps (No Docker) & Runtime Version Manager
+- Deploy **Node.js**, **PHP**, **Joomla 5**, or **Static** sites directly on the host via `systemd` under `/var/www/<name>`.
+- **PHP & Node.js Version Manager:** Install and uninstall multiple **PHP versions (`8.2`–`8.6`/latest)** and **Node.js versions (up to `26.14.0`/latest)** side-by-side and bind a specific version per app.
+
+### 4. MariaDB Databases & phpMyAdmin
+- Inspect databases across running MariaDB containers, create or delete standalone databases, reset DB user passwords, view connection info, and deploy/stop/inspect logs for **phpMyAdmin** (`:8088`).
+
+### 5. Chrooted File Manager & FTP Users (`vsftpd`)
+- **File Manager:** Browse, edit, **Upload & Unzip**, **Extract** existing `.zip` archives, **Compress** multiple files/folders into `.zip`, **Download**, and modify Unix **Permissions (`chmod`)** recursively or per-item.
+- **FTP Users:** Create and manage chrooted `vsftpd` FTP accounts scoped to stack or website directories.
+
+### 6. Utilities & Settings (4-Block Hub)
+- **Server settings:** **Server Status** (Caddy, Nginx, Docker, CrowdSec), **System & Storage** (per-container/process RAM breakdown, per-stack disk stats, and async **Disk Optimization** to clear logs & prune Docker/package caches), **Restart Server**, and **Stop Server**.
+- **Security:** **Firewall Rules** (UFW/Firewalld), **Banned IPs** (CrowdSec IPS), **Security Shield** (SSH posture hardening), and **Vuln Scanner** (OS updates + async **Trivy** CVE scanner).
+- **Utilities:** **Web Server & PHP** global limits, **SSL Monitor** (Auto-SSL + custom PEM upload), **Cron Jobs** (`/etc/cron.d/vxpanel-managed`), **Events & n8n** (HMAC-SHA256 webhooks, full JSON inspector, clear logs), **Backups** (AES-256-GCM encrypted S3 backups), and **Self Upgrade Notification** (1-click SHA-256 verified upgrade from `videxpulse.com`).
+- **Custom Brand:** Enable/disable white-label branding with custom logo, favicon, panel title, and login background color.
+
+### 7. Security, Terminal & AI-Pilot
+- **Hardened Panel Access:** Mandatory TOTP 2FA, 5-attempt IP lockout, `HttpOnly; SameSite=Strict` cookies, strict CSP/HSTS/X-Frame-Options headers, same-origin CORS & WebSocket origin validation.
+- **Browser Terminal & VidexPulse AI-Pilot:** Interactive root WebSocket terminal and MCP-backed AI diagnostic drawer (OpenRouter or local Ollama).
 
 ---
 
-## Quickstart Installation
+## Quickstart Installation & Upgrading
 
-Run the universal bootstrap script as `root` on a fresh **Ubuntu 22.04/24.04** or **AlmaLinux 8/9** server:
+### Fresh Installation
+Run as `root` / `sudo` on a fresh **Ubuntu 22.04/24.04 LTS** or **AlmaLinux / Rocky / RHEL 8–10** server:
 
 ```bash
-# Default installation (Caddy proxy + Docker + CrowdSec + Firewall + VXPanel on port 8443)
-curl -fsSL https://github.com/muraliwebworld/vxpanel-web-panel/releases/latest/download/install.sh | sudo bash
+curl -fsSL https://www.videxpulse.com/install-scripts/install.sh -o install.sh && sudo bash install.sh --with-nginx
+```
 
-# Optional: Install Nginx alongside Caddy & customize panel port
-curl -fsSL https://github.com/muraliwebworld/vxpanel-web-panel/releases/latest/download/install.sh | sudo bash -s -- --with-nginx --port 8443
+### Upgrading to a New Version
+Use the **Self Upgrade Notification** bell in the panel UI, or run:
+
+```bash
+sudo systemctl stop vxpanel && curl -fsSL https://www.videxpulse.com/install-scripts/install.sh -o install.sh && sudo bash install.sh --with-nginx && sudo systemctl restart caddy
 ```
 
 ---
@@ -69,76 +73,18 @@ curl -fsSL https://github.com/muraliwebworld/vxpanel-web-panel/releases/latest/d
 
 ```bash
 vxpanel version                              # Print version, Go OS/Arch
-vxpanel serve                                # Start the control plane HTTP/WebSocket server
-vxpanel reset-password <password>            # Reset the admin user password in SQLite
-vxpanel mcp                                  # Run the MCP server over stdio (for local AI clients)
-vxpanel upgrade                              # Download latest release binary and restart systemd unit
-vxpanel decrypt-backup <file.enc> <pass>     # Decrypt an AES-256-GCM offsite backup archive
+vxpanel serve                                # Start the control panel server
+vxpanel reset-password <password>            # Reset the admin password in SQLite
+vxpanel mcp                                  # Run the MCP server over stdio
+vxpanel upgrade                              # Download latest release and restart systemd unit
+vxpanel decrypt-backup <file.enc> <pass>     # Decrypt an AES-256-GCM backup archive
 ```
 
 ---
 
-## n8n Event Bus & Webhook Integration
+## Contributing & License
 
-VXPanel signs every outbound event payload with `X-VXPanel-Signature` (HMAC-SHA256 using `VXPANEL_JWT_SECRET`) so your n8n workflows can verify authenticity before triggering automated actions.
-
-### Built-In Event Types
-
-| Event Type | Severity | Trigger Condition |
-| :--- | :--- | :--- |
-| `proxy.502.spike` | `critical` | Upstream reverse proxy returns repeated `502 Bad Gateway` errors |
-| `server.cpu.high` / `server.ram.high` / `server.disk.high` | `warning` / `critical` | Host resource utilization exceeds configured thresholds |
-| `waf.attack.blocked` | `warning` | CrowdSec / WAF detects repeated malicious requests from an IP |
-| `ssl.expiring_soon` | `warning` | Live TLS probe detects a domain certificate expiring in less than 14 days |
-| `ssl.probe_failed` | `critical` | TLS handshake or certificate chain validation fails |
-| `backup.completed` | `info` | Encrypted `.tar.gz.enc` archive successfully uploaded to S3 / Backblaze B2 |
-| `backup.failed` | `critical` | Backup archival, encryption, or S3 upload encountered an error |
-
----
-
-## Model Context Protocol (MCP) Setup
-
-### Connecting External MCP Clients (VS Code / Claude Desktop / n8n)
-
-Via Streamable HTTP:
-```json
-{
-  "mcpServers": {
-    "vxpanel": {
-      "url": "https://your-server-ip:8443/api/v1/mcp",
-      "headers": {
-        "Authorization": "Bearer YOUR_VXPANEL_API_TOKEN"
-      }
-    }
-  }
-}
-```
-
-Via Local Stdio (over SSH):
-```json
-{
-  "mcpServers": {
-    "vxpanel-ssh": {
-      "command": "ssh",
-      "args": ["root@your-server-ip", "/usr/local/bin/vxpanel", "mcp"]
-    }
-  }
-}
-```
-
----
-
-## Building from Source
-
-```bash
-# 1. Build the React + Tailwind frontend
-cd web && npm install && npm run build && cd ..
-
-# 2. Cross-compile static Linux binaries (no CGO required)
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o dist/vxpanel-linux-amd64 ./cmd/vxpanel
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o dist/vxpanel-linux-arm64 ./cmd/vxpanel
-```
-
-## License
-
-MIT License — built by **Videxpulse**.
+- **Contributing:** See [CONTRIBUTING.md](CONTRIBUTING.md)
+- **Code of Conduct:** See [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
+- **Security Policy:** See [SECURITY.md](SECURITY.md)
+- **License:** [Sustainable Use License](LICENSE.md) — Copyright (c) 2026 [VidexPulse](https://www.videxpulse.com).

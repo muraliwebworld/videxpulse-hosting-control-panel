@@ -2508,7 +2508,7 @@ func selfUpgrade() error {
 	}
 
 	binName := fmt.Sprintf("vxpanel-linux-%s", arch)
-	baseURL := "https://github.com/muraliwebworld/vxpanel-web-panel/releases/latest/download"
+	baseURL := "https://github.com/muraliwebworld/videxpulse-hosting-control-panel/releases/latest/download"
 
 	tmpBin := "/usr/local/bin/vxpanel.new"
 	resp, err := http.Get(baseURL + "/" + binName)

@@ -86,7 +86,7 @@ func (c *CoPilot) Ask(cfg CoPilotConfig, userPrompt string) (string, error) {
 			req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
 		}
 		if strings.Contains(endpoint, "openrouter.ai") {
-			req.Header.Set("HTTP-Referer", "https://github.com/muraliwebworld/vxpanel-web-panel")
+			req.Header.Set("HTTP-Referer", "https://github.com/muraliwebworld/videxpulse-hosting-control-panel")
 			req.Header.Set("X-Title", "VXPanel AI Ops Co-Pilot")
 		}
 
