@@ -2287,18 +2287,20 @@ func (a *App) handleListDatabases(w http.ResponseWriter, r *http.Request) {
 	var dbs []dbItem
 
 	// Load known stack db_user/db_name metadata
-	stackByDB := map[string]struct {
-		Name string
-		User string
-	}{}
-	if sRows, sErr := a.DB.Query(`SELECT name, db_name, db_user FROM stacks WHERE db_name != ''`); sErr == nil {
+	type stackDBMeta struct {
+		Name     string
+		DBName   string
+		User     string
+		Template string
+	}
+	stackByDB := map[string]stackDBMeta{}
+	var allStackDBs []stackDBMeta
+	if sRows, sErr := a.DB.Query(`SELECT name, db_name, db_user, template FROM stacks WHERE db_name != ''`); sErr == nil {
 		for sRows.Next() {
-			var sName, dName, dUser string
-			if sRows.Scan(&sName, &dName, &dUser) == nil {
-				stackByDB[dName] = struct {
-					Name string
-					User string
-				}{Name: sName, User: dUser}
+			var m stackDBMeta
+			if sRows.Scan(&m.Name, &m.DBName, &m.User, &m.Template) == nil {
+				stackByDB[m.DBName] = m
+				allStackDBs = append(allStackDBs, m)
 			}
 		}
 		sRows.Close()
@@ -2308,6 +2310,7 @@ func (a *App) handleListDatabases(w http.ResponseWriter, r *http.Request) {
 	pmaDomain := ""
 	_ = a.DB.QueryRow(`SELECT domain FROM sites WHERE upstream_target IN ('127.0.0.1:8088', 'localhost:8088', 'http://127.0.0.1:8088', 'https://127.0.0.1:8088') LIMIT 1`).Scan(&pmaDomain)
 
+	seenDBs := map[string]bool{}
 	for _, name := range strings.Split(string(out), "\n") {
 		name = strings.TrimSpace(name)
 		if name == "" {
@@ -2328,6 +2331,7 @@ func (a *App) handleListDatabases(w http.ResponseWriter, r *http.Request) {
 						if dbUser == "" {
 							dbUser = "root"
 						}
+						seenDBs[dbName] = true
 						dbs = append(dbs, dbItem{
 							Container: name,
 							Database:  dbName,
@@ -2338,6 +2342,31 @@ func (a *App) handleListDatabases(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+	}
+
+	// Ensure databases for deployed stacks (e.g. WordPress + Redis) are always listed
+	// even if the DB container is still initializing or root credentials were changed.
+	for _, m := range allStackDBs {
+		if seenDBs[m.DBName] {
+			continue
+		}
+		matchedContainer := m.Name + "-db-1"
+		for _, c := range containers {
+			if strings.HasPrefix(c, m.Name+"-") || strings.HasPrefix(c, m.Name+"_") {
+				matchedContainer = c
+				break
+			}
+		}
+		dbUser := m.User
+		if dbUser == "" {
+			dbUser = "root"
+		}
+		dbs = append(dbs, dbItem{
+			Container: matchedContainer,
+			Database:  m.DBName,
+			DBUser:    dbUser,
+			StackName: m.Name,
+		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"containers":         containers,
