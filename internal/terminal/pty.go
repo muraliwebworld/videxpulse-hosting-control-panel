@@ -18,13 +18,19 @@ import (
 )
 
 type Handler struct {
-	JWTSecret []byte
-	Upgrader  websocket.Upgrader
+	JWTSecret     []byte
+	ValidateToken func(string) (*auth.Claims, error)
+	Upgrader      websocket.Upgrader
 }
 
-func NewHandler(jwtSecret string) *Handler {
+func NewHandler(jwtSecret string, validateFn ...func(string) (*auth.Claims, error)) *Handler {
+	var fn func(string) (*auth.Claims, error)
+	if len(validateFn) > 0 {
+		fn = validateFn[0]
+	}
 	return &Handler{
-		JWTSecret: []byte(jwtSecret),
+		JWTSecret:     []byte(jwtSecret),
+		ValidateToken: fn,
 		Upgrader: websocket.Upgrader{
 			ReadBufferSize:  4096,
 			WriteBufferSize: 4096,
@@ -46,25 +52,42 @@ type controlMessage struct {
 	Rows uint16 `json:"rows"`
 }
 
-// ServeWS authenticates the ?token= JWT, spawns a login shell inside a Linux PTY,
+// ServeWS authenticates the session cookie (or Bearer token), spawns a login shell inside a Linux PTY,
 // and bridges bidirectional I/O over WebSocket.
 func (h *Handler) ServeWS(w http.ResponseWriter, r *http.Request) {
-	rawToken := r.URL.Query().Get("token")
+	var rawToken string
+	if c, err := r.Cookie("vxpanel_session"); err == nil && strings.TrimSpace(c.Value) != "" {
+		rawToken = strings.TrimSpace(c.Value)
+	} else if authHdr := r.Header.Get("Authorization"); strings.HasPrefix(authHdr, "Bearer ") {
+		rawToken = strings.TrimSpace(strings.TrimPrefix(authHdr, "Bearer "))
+	} else {
+		rawToken = strings.TrimSpace(r.URL.Query().Get("token"))
+	}
 	if rawToken == "" {
-		http.Error(w, "missing token query param", http.StatusUnauthorized)
+		http.Error(w, "missing authentication token", http.StatusUnauthorized)
 		return
 	}
 
-	claims := &auth.Claims{}
-	parsed, err := jwt.ParseWithClaims(rawToken, claims, func(t *jwt.Token) (any, error) {
-		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, errors.New("unexpected signing method")
+	var claims *auth.Claims
+	if h.ValidateToken != nil {
+		var err error
+		claims, err = h.ValidateToken(rawToken)
+		if err != nil || claims.Role != "admin" || claims.TokenType != "access" {
+			http.Error(w, "unauthorized terminal session", http.StatusUnauthorized)
+			return
 		}
-		return h.JWTSecret, nil
-	})
-	if err != nil || !parsed.Valid || claims.Role != "admin" {
-		http.Error(w, "unauthorized terminal session", http.StatusUnauthorized)
-		return
+	} else {
+		claims = &auth.Claims{}
+		parsed, err := jwt.ParseWithClaims(rawToken, claims, func(t *jwt.Token) (any, error) {
+			if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
+				return nil, errors.New("unexpected signing method")
+			}
+			return h.JWTSecret, nil
+		})
+		if err != nil || !parsed.Valid || claims.Role != "admin" || claims.TokenType != "access" {
+			http.Error(w, "unauthorized terminal session", http.StatusUnauthorized)
+			return
+		}
 	}
 
 	conn, err := h.Upgrader.Upgrade(w, r, nil)

@@ -9,7 +9,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
+	"strings"
 	"sync"
 	"time"
 )
@@ -61,7 +64,12 @@ func NewBus(db *sql.DB, secretKey string) *Bus {
 	b := &Bus{
 		DB:         db,
 		SecretKey:  secretKey,
-		HTTPClient: &http.Client{Timeout: 8 * time.Second},
+		HTTPClient: &http.Client{
+			Timeout: 8 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 	}
 	b.loadWebhooksFromDB()
 	return b
@@ -88,14 +96,40 @@ func (b *Bus) loadWebhooksFromDB() {
 	}
 }
 
-func (b *Bus) RegisterWebhook(name, url string) error {
+// ValidateWebhookURL blocks cloud metadata endpoints and non-HTTP(S) schemes (SSRF protection).
+func ValidateWebhookURL(rawURL string) error {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return fmt.Errorf("webhook url must be a valid http(s) URL")
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "metadata.google.internal" || host == "169.254.169.254" {
+		return fmt.Errorf("cloud metadata endpoints are blocked")
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLinkLocalUnicast() {
+		return fmt.Errorf("link-local metadata addresses are blocked")
+	}
+	if ips, err := net.LookupIP(host); err == nil {
+		for _, ip := range ips {
+			if ip.IsLinkLocalUnicast() {
+				return fmt.Errorf("webhook host resolves to blocked link-local address")
+			}
+		}
+	}
+	return nil
+}
+
+func (b *Bus) RegisterWebhook(name, rawURL string) error {
+	if err := ValidateWebhookURL(rawURL); err != nil {
+		return err
+	}
 	if b.DB != nil {
 		if name == "" {
 			name = "n8n-webhook"
 		}
 		_, err := b.DB.Exec(
 			`INSERT INTO webhooks (name, url, enabled) VALUES (?, ?, 1) ON CONFLICT(url) DO UPDATE SET name = excluded.name, enabled = 1`,
-			name, url,
+			name, rawURL,
 		)
 		if err != nil {
 			return err
@@ -105,11 +139,11 @@ func (b *Bus) RegisterWebhook(name, url string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for _, existing := range b.webhooks {
-		if existing == url {
+		if existing == rawURL {
 			return nil
 		}
 	}
-	b.webhooks = append(b.webhooks, url)
+	b.webhooks = append(b.webhooks, rawURL)
 	return nil
 }
 

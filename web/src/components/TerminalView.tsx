@@ -32,9 +32,8 @@ export function TerminalView() {
     term.open(containerRef.current);
     fitAddon.fit();
 
-    const token = localStorage.getItem('vxpanel_token') || '';
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${proto}//${window.location.host}/api/v1/terminal/ws?token=${encodeURIComponent(token)}`;
+    const wsUrl = `${proto}//${window.location.host}/api/v1/terminal/ws`;
 
     setStatus('connecting');
     const ws = new WebSocket(wsUrl);

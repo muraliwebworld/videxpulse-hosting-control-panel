@@ -131,13 +131,26 @@ func sanitizeHomeDir(homeDir string) (string, error) {
 	return clean, nil
 }
 
+func validateFTPPassword(password string) error {
+	if len(password) < 8 {
+		return fmt.Errorf("password must be at least 8 characters")
+	}
+	for i := 0; i < len(password); i++ {
+		b := password[i]
+		if b < 0x20 || b == 0x7f || b == ':' {
+			return fmt.Errorf("password must not contain control characters, newlines, or ':'")
+		}
+	}
+	return nil
+}
+
 func (m *Manager) CreateUser(username, password, homeDir, stackName string) (*FTPUser, error) {
 	cleanUser := strings.ToLower(strings.TrimSpace(username))
 	if !validUserRe.MatchString(cleanUser) {
 		return nil, fmt.Errorf("username must be 3-25 lowercase letters, digits, _ or -")
 	}
-	if len(password) < 8 {
-		return nil, fmt.Errorf("password must be at least 8 characters")
+	if err := validateFTPPassword(password); err != nil {
+		return nil, err
 	}
 	cleanHome, err := sanitizeHomeDir(homeDir)
 	if err != nil {
@@ -187,8 +200,8 @@ func (m *Manager) CreateUser(username, password, homeDir, stackName string) (*FT
 }
 
 func (m *Manager) UpdatePassword(id int, password string) error {
-	if len(password) < 8 {
-		return fmt.Errorf("password must be at least 8 characters")
+	if err := validateFTPPassword(password); err != nil {
+		return err
 	}
 	var username string
 	if err := m.DB.QueryRow(`SELECT username FROM ftp_users WHERE id = ?`, id).Scan(&username); err != nil {
@@ -208,6 +221,9 @@ func (m *Manager) DeleteUser(id int) error {
 }
 
 func setOSPassword(username, password string) error {
+	if err := validateFTPPassword(password); err != nil {
+		return err
+	}
 	cmd := exec.Command("chpasswd")
 	cmd.Stdin = strings.NewReader(fmt.Sprintf("%s:%s\n", username, password))
 	if out, err := cmd.CombinedOutput(); err != nil {

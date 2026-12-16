@@ -27,10 +27,11 @@ const (
 )
 
 type Claims struct {
-	UserID    int    `json:"uid"`
-	Username  string `json:"sub"`
-	Role      string `json:"role"`
-	TokenType string `json:"typ,omitempty"` // "access", "2fa-setup", "2fa-verify"
+	UserID       int    `json:"uid"`
+	Username     string `json:"sub"`
+	Role         string `json:"role"`
+	TokenType    string `json:"typ,omitempty"` // "access", "2fa-setup", "2fa-verify"
+	TokenVersion int    `json:"tv,omitempty"`
 	jwt.RegisteredClaims
 }
 
@@ -80,6 +81,24 @@ func (m *Manager) recordFailure(ip, username string) bool {
 	m.rateMu.Lock()
 	defer m.rateMu.Unlock()
 
+	// Evict expired entries if the map grows large to prevent unbounded memory growth
+	if len(m.attempts) > 1000 {
+		now := time.Now()
+		for k, v := range m.attempts {
+			if !v.lockedUntil.IsZero() && now.After(v.lockedUntil) {
+				delete(m.attempts, k)
+			}
+		}
+		if len(m.attempts) >= 10000 {
+			for k := range m.attempts {
+				delete(m.attempts, k)
+				if len(m.attempts) < 8000 {
+					break
+				}
+			}
+		}
+	}
+
 	st, ok := m.attempts[ip]
 	if !ok {
 		st = &lockoutState{}
@@ -122,28 +141,35 @@ func (m *Manager) logLogin(username, ip, ua string, success bool, reason string)
 }
 
 func clientIP(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		parts := strings.Split(xff, ",")
-		if len(parts) > 0 && strings.TrimSpace(parts[0]) != "" {
-			return strings.TrimSpace(parts[0])
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	// Only trust forwarding headers when the direct peer is a local reverse proxy (Caddy/Nginx)
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			parts := strings.Split(xff, ",")
+			if len(parts) > 0 {
+				if first := strings.TrimSpace(parts[0]); net.ParseIP(first) != nil {
+					return first
+				}
+			}
+		}
+		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" && net.ParseIP(xri) != nil {
+			return xri
 		}
 	}
-	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
-		return xri
-	}
-	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
-		return host
-	}
-	return r.RemoteAddr
+	return host
 }
 
-func (m *Manager) signToken(userID int, username, role, tokenType string, ttl time.Duration) (string, error) {
+func (m *Manager) signToken(userID int, username, role, tokenType string, tokenVersion int, ttl time.Duration) (string, error) {
 	now := time.Now().UTC()
 	claims := Claims{
-		UserID:    userID,
-		Username:  username,
-		Role:      role,
-		TokenType: tokenType,
+		UserID:       userID,
+		Username:     username,
+		Role:         role,
+		TokenType:    tokenType,
+		TokenVersion: tokenVersion,
 		RegisteredClaims: jwt.RegisteredClaims{
 			Issuer:    "vxpanel",
 			Subject:   username,
@@ -239,7 +265,7 @@ func (m *Manager) HandleLogin(w http.ResponseWriter, r *http.Request) {
 			totpSecret = secret
 			_, _ = m.DB.Exec(`UPDATE users SET totp_secret = ? WHERE id = ?`, totpSecret, userID)
 		}
-		tempToken, err := m.signToken(userID, req.Username, role, "2fa-setup", 10*time.Minute)
+		tempToken, err := m.signToken(userID, req.Username, "pending", "2fa-setup", 0, 10*time.Minute)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to sign setup token"})
 			return
@@ -254,7 +280,7 @@ func (m *Manager) HandleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Require 2FA code verification
-	tempToken, err := m.signToken(userID, req.Username, role, "2fa-verify", 5*time.Minute)
+	tempToken, err := m.signToken(userID, req.Username, "pending", "2fa-verify", 0, 5*time.Minute)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to sign 2FA token"})
 		return
@@ -290,9 +316,10 @@ func (m *Manager) Handle2FAVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var totpSecret string
+	var totpSecret, userRole string
 	var totpEnabled bool
-	err = m.DB.QueryRow(`SELECT totp_secret, totp_enabled FROM users WHERE id = ?`, claims.UserID).Scan(&totpSecret, &totpEnabled)
+	var tokenVersion int
+	err = m.DB.QueryRow(`SELECT totp_secret, totp_enabled, role, COALESCE(token_version, 1) FROM users WHERE id = ?`, claims.UserID).Scan(&totpSecret, &totpEnabled, &userRole, &tokenVersion)
 	if err != nil {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "user not found"})
 		return
@@ -312,7 +339,7 @@ func (m *Manager) Handle2FAVerify(w http.ResponseWriter, r *http.Request) {
 	m.clearFailures(ip)
 	m.logLogin(claims.Username, ip, ua, true, "login_2fa_ok")
 
-	accessToken, err := m.signToken(claims.UserID, claims.Username, claims.Role, "access", 24*time.Hour)
+	accessToken, err := m.signToken(claims.UserID, claims.Username, userRole, "access", tokenVersion, 24*time.Hour)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to sign access token"})
 		return
@@ -335,7 +362,7 @@ func (m *Manager) Handle2FAVerify(w http.ResponseWriter, r *http.Request) {
 		"user": map[string]any{
 			"id":           claims.UserID,
 			"username":     claims.Username,
-			"role":         claims.Role,
+			"role":         userRole,
 			"totp_enabled": true,
 		},
 	})
@@ -373,7 +400,7 @@ func (m *Manager) HandleChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "hash failed"})
 		return
 	}
-	if _, err := m.DB.Exec(`UPDATE users SET password_hash = ? WHERE id = ?`, string(newHash), claims.UserID); err != nil {
+	if _, err := m.DB.Exec(`UPDATE users SET password_hash = ?, token_version = COALESCE(token_version, 1) + 1 WHERE id = ?`, string(newHash), claims.UserID); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
@@ -398,8 +425,13 @@ func (m *Manager) HandleMe(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// HandleLogout clears the HttpOnly session cookie.
+// HandleLogout revokes the current user's active JWTs and clears the HttpOnly session cookie.
 func (m *Manager) HandleLogout(w http.ResponseWriter, r *http.Request) {
+	if rawToken := extractBearerOrCookie(r); rawToken != "" {
+		if claims, err := m.parseToken(rawToken); err == nil && claims.UserID > 0 {
+			_, _ = m.DB.Exec(`UPDATE users SET token_version = COALESCE(token_version, 1) + 1 WHERE id = ?`, claims.UserID)
+		}
+	}
 	isHTTPS := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
 	http.SetCookie(w, &http.Cookie{
 		Name:     "vxpanel_session",
@@ -413,16 +445,54 @@ func (m *Manager) HandleLogout(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "logged out"})
 }
 
+func extractBearerOrCookie(r *http.Request) string {
+	authHeader := r.Header.Get("Authorization")
+	if strings.HasPrefix(authHeader, "Bearer ") {
+		return strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
+	}
+	if c, err := r.Cookie("vxpanel_session"); err == nil {
+		return strings.TrimSpace(c.Value)
+	}
+	return ""
+}
+
+// ValidateAccessToken validates a raw JWT string as a non-revoked access token.
+func (m *Manager) ValidateAccessToken(rawToken string) (*Claims, error) {
+	claims, err := m.parseToken(rawToken)
+	if err != nil || claims.TokenType != "access" {
+		return nil, errors.New("invalid or expired token")
+	}
+	if claims.UserID > 0 && m.DB != nil {
+		var dbVersion int
+		if err := m.DB.QueryRow(`SELECT COALESCE(token_version, 1) FROM users WHERE id = ?`, claims.UserID).Scan(&dbVersion); err != nil || claims.TokenVersion != dbVersion {
+			return nil, errors.New("session revoked")
+		}
+	}
+	return claims, nil
+}
+
+// RequireRole restricts a route group to users with one of the specified roles.
+func (m *Manager) RequireRole(roles ...string) func(http.Handler) http.Handler {
+	allowed := make(map[string]bool, len(roles))
+	for _, role := range roles {
+		allowed[role] = true
+	}
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			claims, ok := r.Context().Value(UserContextKey).(*Claims)
+			if !ok || !allowed[claims.Role] {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "insufficient privileges"})
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
 // RequireAuth protects all administrative, proxy, Docker, firewall, and MCP routes.
 func (m *Manager) RequireAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var rawToken string
-		authHeader := r.Header.Get("Authorization")
-		if strings.HasPrefix(authHeader, "Bearer ") {
-			rawToken = strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
-		} else if c, err := r.Cookie("vxpanel_session"); err == nil {
-			rawToken = strings.TrimSpace(c.Value)
-		}
+		rawToken := extractBearerOrCookie(r)
 		if rawToken == "" {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "missing authentication token"})
 			return
@@ -441,10 +511,10 @@ func (m *Manager) RequireAuth(next http.Handler) http.Handler {
 			return
 		}
 
-		// 2. Validate signed user access JWT (reject 2fa-setup / 2fa-verify temp tokens)
-		claims, err := m.parseToken(rawToken)
-		if err != nil || (claims.TokenType != "" && claims.TokenType != "access") {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid or expired token"})
+		// 2. Validate signed user access JWT (reject 2fa-setup / 2fa-verify temp tokens and revoked sessions)
+		claims, err := m.ValidateAccessToken(rawToken)
+		if err != nil {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": err.Error()})
 			return
 		}
 

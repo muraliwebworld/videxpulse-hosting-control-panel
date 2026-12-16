@@ -41,6 +41,7 @@ func migrate(db *sql.DB) error {
 		role TEXT NOT NULL DEFAULT 'admin',
 		totp_secret TEXT NOT NULL DEFAULT '',
 		totp_enabled BOOLEAN NOT NULL DEFAULT 0,
+		token_version INTEGER NOT NULL DEFAULT 1,
 		created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 	);
 
@@ -170,6 +171,7 @@ func migrate(db *sql.DB) error {
 	// Safe idempotent column migrations for existing databases
 	_, _ = db.Exec(`ALTER TABLE users ADD COLUMN totp_secret TEXT NOT NULL DEFAULT ''`)
 	_, _ = db.Exec(`ALTER TABLE users ADD COLUMN totp_enabled BOOLEAN NOT NULL DEFAULT 0`)
+	_, _ = db.Exec(`ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1`)
 	_, _ = db.Exec(`ALTER TABLE stacks ADD COLUMN host_port INTEGER NOT NULL DEFAULT 0`)
 	_, _ = db.Exec(`ALTER TABLE stacks ADD COLUMN db_name TEXT NOT NULL DEFAULT ''`)
 	_, _ = db.Exec(`ALTER TABLE stacks ADD COLUMN db_user TEXT NOT NULL DEFAULT ''`)

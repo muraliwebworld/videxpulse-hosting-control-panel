@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -56,19 +57,31 @@ func (m *Manager) List() ([]Job, error) {
 	return jobs, nil
 }
 
+var validCronUserRe = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
+
+func validateCronFields(name, schedule, command, runAs string) error {
+	if strings.ContainsAny(name+schedule+command+runAs, "\r\n\x00") {
+		return fmt.Errorf("cron fields must not contain newlines or control characters")
+	}
+	if !validCronUserRe.MatchString(runAs) {
+		return fmt.Errorf("invalid run_as username: %s", runAs)
+	}
+	return validateSchedule(schedule)
+}
+
 func (m *Manager) Create(name, schedule, command, runAs string) (Job, error) {
 	name = strings.TrimSpace(name)
 	schedule = strings.TrimSpace(schedule)
 	command = strings.TrimSpace(command)
 	runAs = strings.TrimSpace(runAs)
+	if runAs == "" {
+		runAs = "root"
+	}
 	if name == "" || command == "" {
 		return Job{}, fmt.Errorf("name and command are required")
 	}
-	if err := validateSchedule(schedule); err != nil {
+	if err := validateCronFields(name, schedule, command, runAs); err != nil {
 		return Job{}, err
-	}
-	if runAs == "" {
-		runAs = "root"
 	}
 	res, err := m.DB.Exec(
 		`INSERT INTO cron_jobs (name, schedule, command, run_as, enabled) VALUES (?, ?, ?, ?, 1)`,
@@ -83,15 +96,22 @@ func (m *Manager) Create(name, schedule, command, runAs string) (Job, error) {
 }
 
 func (m *Manager) Update(id int, name, schedule, command, runAs string, enabled bool) error {
-	if err := validateSchedule(schedule); err != nil {
-		return err
-	}
-	if strings.TrimSpace(runAs) == "" {
+	name = strings.TrimSpace(name)
+	schedule = strings.TrimSpace(schedule)
+	command = strings.TrimSpace(command)
+	runAs = strings.TrimSpace(runAs)
+	if runAs == "" {
 		runAs = "root"
+	}
+	if name == "" || command == "" {
+		return fmt.Errorf("name and command are required")
+	}
+	if err := validateCronFields(name, schedule, command, runAs); err != nil {
+		return err
 	}
 	_, err := m.DB.Exec(
 		`UPDATE cron_jobs SET name = ?, schedule = ?, command = ?, run_as = ?, enabled = ? WHERE id = ?`,
-		strings.TrimSpace(name), strings.TrimSpace(schedule), strings.TrimSpace(command), strings.TrimSpace(runAs), enabled, id,
+		name, schedule, command, runAs, enabled, id,
 	)
 	if err != nil {
 		return err
@@ -141,9 +161,11 @@ func (m *Manager) SyncCronFile() error {
 		if !j.Enabled {
 			continue
 		}
-		cleanCmd := strings.ReplaceAll(j.Command, "\n", " ")
+		if strings.ContainsAny(j.Name+j.Schedule+j.RunAs+j.Command, "\r\n\x00") || !validCronUserRe.MatchString(j.RunAs) {
+			continue
+		}
 		buf.WriteString(fmt.Sprintf("# %s (id=%d)\n", j.Name, j.ID))
-		buf.WriteString(fmt.Sprintf("%s %s %s\n", j.Schedule, j.RunAs, cleanCmd))
+		buf.WriteString(fmt.Sprintf("%s %s %s\n", j.Schedule, j.RunAs, j.Command))
 	}
-	return os.WriteFile(managedCronFile, []byte(buf.String()), 0644)
+	return os.WriteFile(managedCronFile, []byte(buf.String()), 0600)
 }

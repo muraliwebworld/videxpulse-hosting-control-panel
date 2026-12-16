@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -10,10 +11,13 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -45,7 +49,7 @@ import (
 )
 
 var (
-	Version   = "v1.0.6"
+	Version   = "v1.0.8"
 	Commit    = "dev"
 	BuildDate = "unknown"
 )
@@ -159,8 +163,8 @@ func main() {
 			log.Fatalf("OS driver detection failed (running on non-Linux dev?): %v", err)
 		}
 
-		jwtSecret := getEnv("VXPANEL_JWT_SECRET", "change-me-in-config-env")
 		dataDir := getEnv("VXPANEL_DATA_DIR", "/var/lib/vxpanel")
+		jwtSecret := resolveJWTSecret(dataDir)
 
 		eventBus := events.NewBus(database, jwtSecret)
 		app := &App{
@@ -201,12 +205,11 @@ func (a *App) StartServer(jwtSecret string) {
 	authMgr := auth.NewManager(a.DB, jwtSecret, apiToken, a.Events)
 	mcpSrv := ai.NewMCPServer(a.OSDriver)
 	copilot := ai.NewCoPilot(mcpSrv)
-	termHandler := terminal.NewHandler(jwtSecret)
-	fileMgr := files.NewManager("/var/www", "/var/lib/vxpanel/stacks", "/etc/vxpanel")
+	termHandler := terminal.NewHandler(jwtSecret, authMgr.ValidateAccessToken)
+	fileMgr := files.NewManager("/var/www", "/var/lib/vxpanel/stacks")
 
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
-	r.Use(middleware.RealIP)
 	r.Use(middleware.Logger)
 	r.Use(middleware.Recoverer)
 	r.Use(middleware.Timeout(60 * time.Second))
@@ -241,166 +244,176 @@ func (a *App) StartServer(jwtSecret string) {
 			r.Post("/auth/change-password", authMgr.HandleChangePassword)
 			r.Get("/system/info", a.handleSystemInfo)
 			r.Get("/system/update-check", a.handleCheckUpdate)
-			r.Post("/system/upgrade", a.handleSelfUpgrade)
-			r.Post("/system/power", a.handleSystemPower)
 			r.Get("/system/memory", a.handleSystemMemory)
 			r.Get("/system/storage", a.handleSystemStorage)
-			r.Post("/system/optimize-disk", a.handleOptimizeDisk)
-
-			// Sites & Dual Proxy
 			r.Get("/sites", a.handleListSites)
-			r.Post("/sites", a.handleCreateSite)
-			r.Delete("/sites/{domain}", a.handleDeleteSite)
-			r.Post("/sites/{domain}/waf", a.handleToggleSiteWAF)
 			r.Get("/sites/{domain}/logs", a.handleSiteLogs)
-			r.Delete("/sites/{domain}/logs", a.handleClearSiteLogs)
 			r.Get("/sites/{domain}/rules", a.handleListSiteRules)
-			r.Post("/sites/{domain}/rules", a.handleCreateSiteRule)
-			r.Delete("/sites/{domain}/rules/{id}", a.handleDeleteSiteRule)
 			r.Get("/sites/{domain}/settings", a.handleGetSiteSettings)
-			r.Put("/sites/{domain}/settings", a.handleSaveSiteSettings)
-
-			// Web Server & PHP Tuning
 			r.Get("/webserver/settings", a.handleGetWebServerSettings)
-			r.Put("/webserver/settings", a.handleSaveWebServerSettings)
-
-			// Custom Brand
-			r.Put("/brand", a.handleSaveBrand)
-			r.Post("/brand/upload", a.handleUploadBrandAsset)
-			r.Delete("/brand/asset/{kind}", a.handleDeleteBrandAsset)
-
-			// Cron Jobs
 			r.Get("/cron", a.handleListCron)
-			r.Post("/cron", a.handleCreateCron)
-			r.Put("/cron/{id}", a.handleUpdateCron)
-			r.Delete("/cron/{id}", a.handleDeleteCron)
-			r.Post("/cron/{id}/run", a.handleRunCron)
-
-			// Docker Stacks & Background Jobs
 			r.Get("/jobs", a.handleListAllJobs)
-			r.Post("/jobs/dismiss", a.handleDismissJob)
 			r.Get("/stacks", a.handleListStacks)
 			r.Get("/stacks/jobs", a.handleListStackJobs)
-			r.Post("/stacks/deploy", a.handleDeployStack)
-			r.Post("/stacks/{name}/{action}", a.handleControlStack)
-			r.Delete("/stacks/{name}", a.handleDeleteStack)
 			r.Get("/stacks/{name}/logs", a.handleStackLogs)
-			r.Delete("/stacks/{name}/logs", a.handleClearStackLogs)
 			r.Get("/stacks/{name}/env", a.handleGetStackEnv)
-			r.Put("/stacks/{name}/env", a.handleSaveStackEnv)
-			r.Delete("/stacks/{name}/env/{key}", a.handleDeleteStackEnvKey)
-
-			// Firewall, CrowdSec, Services & SSH Hardening
 			r.Get("/firewall/rules", a.handleFirewallRules)
-			r.Post("/firewall/allow", a.handleFirewallAllow)
-			r.Post("/firewall/deny", a.handleFirewallDeny)
-			r.Post("/firewall/block-ip", a.handleFirewallBlockIP)
-			r.Post("/services/{name}/{action}", a.handleServiceAction)
 			r.Get("/security/decisions", a.handleListDecisions)
-			r.Post("/security/unban", a.handleUnbanIP)
 			r.Get("/security/ssh", a.handleGetSSHStatus)
-			r.Post("/security/ssh", a.handleUpdateSSH)
 			r.Get("/security/status", a.handleSecurityStatus)
-			r.Post("/security/scan", a.handleSecurityScan)
-			r.Post("/security/install-trivy", a.handleInstallTrivy)
-
-			// Native Apps (No Docker) & Runtime Versions
 			r.Get("/native-apps", a.handleListNativeApps)
-			r.Post("/native-apps", a.handleDeployNativeApp)
-			r.Post("/native-apps/{name}/{action}", a.handleControlNativeApp)
 			r.Get("/native-apps/{name}/logs", a.handleNativeAppLogs)
-			r.Delete("/native-apps/{name}/logs", a.handleClearNativeAppLogs)
 			r.Get("/native-apps/runtimes", a.handleListRuntimes)
-			r.Post("/native-apps/runtimes/install", a.handleInstallRuntime)
-			r.Post("/native-apps/runtimes/uninstall", a.handleUninstallRuntime)
-
-			// Users, Databases & Visitors
-			r.Get("/users", a.handleListUsers)
-			r.Post("/users", a.handleCreateUser)
-			r.Delete("/users/{id}", a.handleDeleteUser)
-			r.Post("/users/{id}/reset-password", a.handleResetUserPassword)
-			r.Post("/users/{id}/reset-2fa", a.handleResetUser2FA)
 			r.Get("/databases", a.handleListDatabases)
-			r.Post("/databases", a.handleCreateDatabase)
-			r.Delete("/databases", a.handleDeleteDatabase)
-			r.Post("/databases/password", a.handleUpdateDatabasePassword)
 			r.Get("/ftp/users", a.handleListFTPUsers)
-			r.Post("/ftp/users", a.handleCreateFTPUser)
-			r.Post("/ftp/users/{id}/password", a.handleUpdateFTPPassword)
-			r.Delete("/ftp/users/{id}", a.handleDeleteFTPUser)
 			r.Get("/visitors", a.handleVisitors)
-
-			// Chrooted File Manager
-			r.Get("/files/list", fileMgr.HandleList)
-			r.Get("/files/read", fileMgr.HandleRead)
-			r.Post("/files/write", fileMgr.HandleWrite)
-			r.Post("/files/upload", fileMgr.HandleUpload)
-			r.Post("/files/extract", fileMgr.HandleExtract)
-			r.Post("/files/compress", fileMgr.HandleCompress)
-			r.Get("/files/download", fileMgr.HandleDownload)
-			r.Post("/files/chmod", fileMgr.HandleChmod)
-
-			// Backups & SSL
 			r.Get("/backups/config", a.handleGetBackupConfig)
-			r.Post("/backups/config", a.handleSaveBackupConfig)
-			r.Post("/backups/run", a.handleRunBackup)
 			r.Get("/ssl/status", a.handleSSLStatus)
 			r.Get("/ssl/custom", a.handleListCustomCerts)
-			r.Post("/ssl/custom", a.handleUploadCustomCert)
-			r.Delete("/ssl/custom/{domain}", a.handleDeleteCustomCert)
-
-			// Event Bus, SSE & n8n Webhooks
 			r.Get("/events", a.handleListEvents)
-			r.Delete("/events", a.handleClearEvents)
 			r.Get("/events/stream", a.handleEventStream)
 			r.Get("/webhooks", a.handleListWebhooks)
-			r.Post("/webhooks", a.handleRegisterWebhook)
-			r.Delete("/webhooks/{id}", a.handleDeleteWebhook)
 
-			// MCP & AI Co-Pilot
-			r.Handle("/mcp", mcpSrv)
-			r.Post("/ai/ask", func(w http.ResponseWriter, r *http.Request) {
-				var req struct {
-					Prompt      string `json:"prompt"`
-					ProviderURL string `json:"provider_url"`
-					APIKey      string `json:"api_key"`
-					Model       string `json:"model"`
-				}
-				if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Prompt == "" {
-					writeJSON(w, http.StatusBadRequest, map[string]string{"error": "prompt is required"})
-					return
-				}
-				if req.APIKey == "" {
-					req.APIKey = getEnv("VXPANEL_AI_API_KEY", "")
-				}
-				if req.ProviderURL == "" {
-					if envURL := getEnv("VXPANEL_AI_PROVIDER_URL", ""); envURL != "" {
-						req.ProviderURL = envURL
-					} else if req.APIKey != "" {
-						req.ProviderURL = "https://openrouter.ai/api/v1"
-					} else {
-						req.ProviderURL = "http://127.0.0.1:11434/v1"
+			// Admin-only routes (role == "admin")
+			r.Group(func(r chi.Router) {
+				r.Use(authMgr.RequireRole("admin"))
+
+				r.Post("/system/upgrade", a.handleSelfUpgrade)
+				r.Post("/system/power", a.handleSystemPower)
+				r.Post("/system/optimize-disk", a.handleOptimizeDisk)
+
+				// Sites & Dual Proxy mutations
+				r.Post("/sites", a.handleCreateSite)
+				r.Delete("/sites/{domain}", a.handleDeleteSite)
+				r.Post("/sites/{domain}/waf", a.handleToggleSiteWAF)
+				r.Delete("/sites/{domain}/logs", a.handleClearSiteLogs)
+				r.Post("/sites/{domain}/rules", a.handleCreateSiteRule)
+				r.Delete("/sites/{domain}/rules/{id}", a.handleDeleteSiteRule)
+				r.Put("/sites/{domain}/settings", a.handleSaveSiteSettings)
+
+				// Web Server & PHP Tuning
+				r.Put("/webserver/settings", a.handleSaveWebServerSettings)
+
+				// Custom Brand
+				r.Put("/brand", a.handleSaveBrand)
+				r.Post("/brand/upload", a.handleUploadBrandAsset)
+				r.Delete("/brand/asset/{kind}", a.handleDeleteBrandAsset)
+
+				// Cron Jobs mutations
+				r.Post("/cron", a.handleCreateCron)
+				r.Put("/cron/{id}", a.handleUpdateCron)
+				r.Delete("/cron/{id}", a.handleDeleteCron)
+				r.Post("/cron/{id}/run", a.handleRunCron)
+
+				// Docker Stacks & Background Jobs mutations
+				r.Post("/jobs/dismiss", a.handleDismissJob)
+				r.Post("/stacks/deploy", a.handleDeployStack)
+				r.Post("/stacks/{name}/{action}", a.handleControlStack)
+				r.Delete("/stacks/{name}", a.handleDeleteStack)
+				r.Delete("/stacks/{name}/logs", a.handleClearStackLogs)
+				r.Put("/stacks/{name}/env", a.handleSaveStackEnv)
+				r.Delete("/stacks/{name}/env/{key}", a.handleDeleteStackEnvKey)
+
+				// Firewall, CrowdSec, Services & SSH Hardening mutations
+				r.Post("/firewall/allow", a.handleFirewallAllow)
+				r.Post("/firewall/deny", a.handleFirewallDeny)
+				r.Post("/firewall/block-ip", a.handleFirewallBlockIP)
+				r.Post("/services/{name}/{action}", a.handleServiceAction)
+				r.Post("/security/unban", a.handleUnbanIP)
+				r.Post("/security/ssh", a.handleUpdateSSH)
+				r.Post("/security/scan", a.handleSecurityScan)
+				r.Post("/security/install-trivy", a.handleInstallTrivy)
+
+				// Native Apps & Runtime Versions mutations
+				r.Post("/native-apps", a.handleDeployNativeApp)
+				r.Post("/native-apps/{name}/{action}", a.handleControlNativeApp)
+				r.Delete("/native-apps/{name}/logs", a.handleClearNativeAppLogs)
+				r.Post("/native-apps/runtimes/install", a.handleInstallRuntime)
+				r.Post("/native-apps/runtimes/uninstall", a.handleUninstallRuntime)
+
+				// Users, Databases & FTP mutations
+				r.Get("/users", a.handleListUsers)
+				r.Post("/users", a.handleCreateUser)
+				r.Delete("/users/{id}", a.handleDeleteUser)
+				r.Post("/users/{id}/reset-password", a.handleResetUserPassword)
+				r.Post("/users/{id}/reset-2fa", a.handleResetUser2FA)
+				r.Post("/databases", a.handleCreateDatabase)
+				r.Delete("/databases", a.handleDeleteDatabase)
+				r.Post("/databases/password", a.handleUpdateDatabasePassword)
+				r.Post("/ftp/users", a.handleCreateFTPUser)
+				r.Post("/ftp/users/{id}/password", a.handleUpdateFTPPassword)
+				r.Delete("/ftp/users/{id}", a.handleDeleteFTPUser)
+
+				// Chrooted File Manager
+				r.Get("/files/list", fileMgr.HandleList)
+				r.Get("/files/read", fileMgr.HandleRead)
+				r.Post("/files/write", fileMgr.HandleWrite)
+				r.Post("/files/upload", fileMgr.HandleUpload)
+				r.Post("/files/extract", fileMgr.HandleExtract)
+				r.Post("/files/compress", fileMgr.HandleCompress)
+				r.Get("/files/download", fileMgr.HandleDownload)
+				r.Post("/files/chmod", fileMgr.HandleChmod)
+
+				// Backups & SSL mutations
+				r.Post("/backups/config", a.handleSaveBackupConfig)
+				r.Post("/backups/run", a.handleRunBackup)
+				r.Post("/ssl/custom", a.handleUploadCustomCert)
+				r.Delete("/ssl/custom/{domain}", a.handleDeleteCustomCert)
+
+				// Event Bus & n8n Webhooks mutations
+				r.Delete("/events", a.handleClearEvents)
+				r.Post("/webhooks", a.handleRegisterWebhook)
+				r.Delete("/webhooks/{id}", a.handleDeleteWebhook)
+
+				// MCP & AI Co-Pilot
+				r.Handle("/mcp", mcpSrv)
+				r.Post("/ai/ask", func(w http.ResponseWriter, r *http.Request) {
+					var req struct {
+						Prompt      string `json:"prompt"`
+						ProviderURL string `json:"provider_url"`
+						APIKey      string `json:"api_key"`
+						Model       string `json:"model"`
 					}
-				}
-				if req.Model == "" {
-					if envModel := getEnv("VXPANEL_AI_MODEL", ""); envModel != "" {
-						req.Model = envModel
-					} else if req.APIKey != "" {
-						req.Model = "openrouter/auto"
-					} else {
-						req.Model = "qwen2.5:7b"
+					if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Prompt == "" {
+						writeJSON(w, http.StatusBadRequest, map[string]string{"error": "prompt is required"})
+						return
 					}
-				}
-				answer, err := copilot.Ask(ai.CoPilotConfig{
-					ProviderURL: req.ProviderURL,
-					APIKey:      req.APIKey,
-					Model:       req.Model,
-				}, req.Prompt)
-				if err != nil {
-					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-					return
-				}
-				writeJSON(w, http.StatusOK, map[string]string{"answer": answer})
+					if req.APIKey == "" {
+						req.APIKey = getEnv("VXPANEL_AI_API_KEY", "")
+					}
+					if req.ProviderURL == "" {
+						if envURL := getEnv("VXPANEL_AI_PROVIDER_URL", ""); envURL != "" {
+							req.ProviderURL = envURL
+						} else if req.APIKey != "" {
+							req.ProviderURL = "https://openrouter.ai/api/v1"
+						} else {
+							req.ProviderURL = "http://127.0.0.1:11434/v1"
+						}
+					}
+					if !isAllowedAIProviderURL(req.ProviderURL) {
+						writeJSON(w, http.StatusBadRequest, map[string]string{"error": "provider_url host is not in allowlist"})
+						return
+					}
+					if req.Model == "" {
+						if envModel := getEnv("VXPANEL_AI_MODEL", ""); envModel != "" {
+							req.Model = envModel
+						} else if req.APIKey != "" {
+							req.Model = "openrouter/auto"
+						} else {
+							req.Model = "qwen2.5:7b"
+						}
+					}
+					answer, err := copilot.Ask(ai.CoPilotConfig{
+						ProviderURL: req.ProviderURL,
+						APIKey:      req.APIKey,
+						Model:       req.Model,
+					}, req.Prompt)
+					if err != nil {
+						writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+						return
+					}
+					writeJSON(w, http.StatusOK, map[string]string{"answer": answer})
+				})
 			})
 		})
 	})
@@ -438,7 +451,7 @@ func securityHeadersMiddleware(next http.Handler) http.Handler {
 		h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
 		h.Set("Permissions-Policy", "camera=(), display-capture=(), geolocation=(), microphone=(), payment=(), usb=()")
 		h.Set("Cross-Origin-Opener-Policy", "same-origin")
-		h.Set("Content-Security-Policy", "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; img-src 'self' data: blob:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' ws: wss:; worker-src 'self' blob:; manifest-src 'self';")
+		h.Set("Content-Security-Policy", "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; img-src 'self' data: blob:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; worker-src 'self' blob:; manifest-src 'self';")
 		if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
 			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 		}
@@ -473,11 +486,57 @@ func isValidContainerName(c string) bool {
 	return true
 }
 
+func resolveJWTSecret(dataDir string) string {
+	if env := strings.TrimSpace(os.Getenv("VXPANEL_JWT_SECRET")); env != "" {
+		if env == "change-me-in-config-env" || len(env) < 32 {
+			log.Fatal("VXPANEL_JWT_SECRET must be a random value of at least 32 characters (refusing insecure default)")
+		}
+		return env
+	}
+	secretPath := filepath.Join(dataDir, ".jwt_secret")
+	if raw, err := os.ReadFile(secretPath); err == nil {
+		if s := strings.TrimSpace(string(raw)); len(s) >= 32 {
+			return s
+		}
+	}
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		log.Fatalf("failed to generate random JWT secret: %v", err)
+	}
+	secret := hex.EncodeToString(buf)
+	_ = os.MkdirAll(dataDir, 0700)
+	if err := os.WriteFile(secretPath, []byte(secret+"\n"), 0600); err != nil {
+		log.Fatalf("failed to persist generated JWT secret to %s: %v", secretPath, err)
+	}
+	return secret
+}
+
+func isAllowedAIProviderURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	switch host {
+	case "openrouter.ai", "api.openai.com", "127.0.0.1", "localhost", "ollama":
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidIPOrCIDR(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if net.ParseIP(s) != nil {
+		return true
+	}
+	_, _, err := net.ParseCIDR(s)
+	return err == nil
+}
+
 func (a *App) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status":  "ok",
-		"version": Version,
-		"os":      a.OSDriver.Info(),
+		"status": "ok",
 	})
 }
 
@@ -609,18 +668,35 @@ func (a *App) handleSelfUpgrade(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		tmpPath := "/tmp/vxpanel-upgrade.bin"
-		outFile, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0755)
+		tmpDir := filepath.Join(getEnv("VXPANEL_DATA_DIR", "/var/lib/vxpanel"), "tmp")
+		if err := os.MkdirAll(tmpDir, 0700); err != nil {
+			a.finishBgJob(jobKey, "failed", fmt.Sprintf("Failed to create temp dir: %v", err))
+			return
+		}
+		outFile, err := os.CreateTemp(tmpDir, "vxpanel-upgrade-*.bin")
 		if err != nil {
 			a.finishBgJob(jobKey, "failed", fmt.Sprintf("Failed to create temp file: %v", err))
 			return
 		}
+		tmpPath := outFile.Name()
 		hasher := sha256.New()
 		_, copyErr := io.Copy(io.MultiWriter(outFile, hasher), resp.Body)
 		_ = outFile.Close()
 		if copyErr != nil {
 			_ = os.Remove(tmpPath)
 			a.finishBgJob(jobKey, "failed", fmt.Sprintf("Download stream failed: %v", copyErr))
+			return
+		}
+
+		// Verify downloaded binary is a valid Linux ELF executable
+		magic := make([]byte, 4)
+		if f, mErr := os.Open(tmpPath); mErr == nil {
+			_, _ = io.ReadFull(f, magic)
+			_ = f.Close()
+		}
+		if !bytes.Equal(magic, []byte{0x7f, 'E', 'L', 'F'}) {
+			_ = os.Remove(tmpPath)
+			a.finishBgJob(jobKey, "failed", "Downloaded file is not a valid Linux ELF binary")
 			return
 		}
 
@@ -806,6 +882,19 @@ func (a *App) handleCreateSite(w http.ResponseWriter, r *http.Request) {
 	cfg.Domain = strings.ToLower(strings.TrimSpace(cfg.Domain))
 	if !isValidDomain(cfg.Domain) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid domain name"})
+		return
+	}
+	cfg.UpstreamTarget = strings.TrimSpace(cfg.UpstreamTarget)
+	if cfg.UpstreamTarget == "" || strings.ContainsAny(cfg.UpstreamTarget, " \t\r\n;{}\"'") {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid upstream_target"})
+		return
+	}
+	upHost := strings.TrimPrefix(strings.TrimPrefix(cfg.UpstreamTarget, "https://"), "http://")
+	if h, _, err := net.SplitHostPort(upHost); err == nil {
+		upHost = h
+	}
+	if strings.EqualFold(upHost, "metadata.google.internal") || strings.HasPrefix(upHost, "169.254.") {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "upstream_target cannot point to cloud metadata endpoints"})
 		return
 	}
 	if cfg.Engine == "" {
@@ -1059,10 +1148,11 @@ func (a *App) handleFirewallBlockIP(w http.ResponseWriter, r *http.Request) {
 		IP     string `json:"ip"`
 		Reason string `json:"reason"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.IP == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "ip is required"})
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || !isValidIPOrCIDR(req.IP) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid ip or CIDR is required"})
 		return
 	}
+	req.IP = strings.TrimSpace(req.IP)
 	if req.Reason == "" {
 		req.Reason = "Blocked via VXPanel"
 	}
@@ -1074,9 +1164,18 @@ func (a *App) handleFirewallBlockIP(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "blocked", "ip": req.IP})
 }
 
+var allowedServiceUnits = map[string]bool{
+	"caddy": true, "nginx": true, "docker": true, "crowdsec": true,
+	"vxpanel": true, "mariadb": true, "redis": true, "vsftpd": true,
+}
+
 func (a *App) handleServiceAction(w http.ResponseWriter, r *http.Request) {
 	name := chi.URLParam(r, "name")
 	action := chi.URLParam(r, "action")
+	if !allowedServiceUnits[name] {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "service is not in allowlist"})
+		return
+	}
 
 	if err := a.OSDriver.ManageService(name, action); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -1099,10 +1198,11 @@ func (a *App) handleUnbanIP(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		IP string `json:"ip"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.IP == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "ip is required"})
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || !isValidIPOrCIDR(req.IP) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid ip or CIDR is required"})
 		return
 	}
+	req.IP = strings.TrimSpace(req.IP)
 	if err := security.UnbanIP(req.IP); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -1158,6 +1258,7 @@ func (a *App) handleSaveBackupConfig(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "backup.config.save", cfg.Bucket, cfg.Endpoint)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "saved"})
 }
 
@@ -1308,9 +1409,10 @@ func (a *App) handleRegisterWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := a.Events.RegisterWebhook(req.Name, req.URL); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "webhook.register", req.Name, req.URL)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "registered", "url": req.URL})
 }
 
@@ -1324,6 +1426,7 @@ func (a *App) handleDeleteWebhook(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "webhook.delete", strconv.Itoa(id), "")
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }
 
@@ -1670,6 +1773,25 @@ func (a *App) handleSaveSiteSettings(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
 		return
 	}
+	if s.ClientMaxBody != "" && !regexp.MustCompile(`^\d+[kKmMgG]?$`).MatchString(strings.TrimSpace(s.ClientMaxBody)) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid client_max_body (e.g. 100M)"})
+		return
+	}
+	if s.ProxyReadTimeout != "" && !regexp.MustCompile(`^\d+[smh]?$`).MatchString(strings.TrimSpace(s.ProxyReadTimeout)) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid proxy_read_timeout (e.g. 300s)"})
+		return
+	}
+	if s.IndexFiles != "" && !regexp.MustCompile(`^[A-Za-z0-9._ -]+$`).MatchString(strings.TrimSpace(s.IndexFiles)) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid index_files"})
+		return
+	}
+	lowerDir := strings.ToLower(s.CustomDirectives + "\n" + s.ApacheDirectives)
+	for _, forbidden := range []string{"include ", "include\t", "load_module", "lua_", "perl_"} {
+		if strings.Contains(lowerDir, forbidden) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "forbidden directive in custom_directives"})
+			return
+		}
+	}
 	b, _ := json.Marshal(s)
 	_, _ = a.DB.Exec(`UPDATE sites SET site_settings = ? WHERE domain = ?`, string(b), domain)
 	if err := a.applySiteWithRules(domain); err != nil {
@@ -1814,9 +1936,30 @@ func (a *App) handleUploadBrandAsset(w http.ResponseWriter, r *http.Request) {
 
 	ext := strings.ToLower(filepath.Ext(header.Filename))
 	switch ext {
-	case ".png", ".jpg", ".jpeg", ".webp", ".svg", ".ico":
+	case ".png", ".jpg", ".jpeg", ".webp", ".ico":
 	default:
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "allowed formats: png, jpg, webp, svg, ico"})
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "allowed formats: png, jpg, webp, ico (svg disallowed)"})
+		return
+	}
+
+	rawBytes, readErr := io.ReadAll(io.LimitReader(file, (5<<20)+1))
+	if readErr != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "failed to read upload"})
+		return
+	}
+	if len(rawBytes) > 5<<20 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "file exceeds 5MB limit"})
+		return
+	}
+	mimeType := http.DetectContentType(rawBytes)
+	validMagic := strings.HasPrefix(mimeType, "image/png") ||
+		strings.HasPrefix(mimeType, "image/jpeg") ||
+		strings.HasPrefix(mimeType, "image/webp") ||
+		strings.HasPrefix(mimeType, "image/x-icon") ||
+		strings.HasPrefix(mimeType, "image/vnd.microsoft.icon") ||
+		(ext == ".ico" && len(rawBytes) >= 4 && bytes.Equal(rawBytes[:4], []byte{0x00, 0x00, 0x01, 0x00}))
+	if !validMagic {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "uploaded file content does not match an allowed image format"})
 		return
 	}
 
@@ -1826,15 +1969,8 @@ func (a *App) handleUploadBrandAsset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	destPath := filepath.Join(brandDir, kind+ext)
-	out, err := os.OpenFile(destPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
-	}
-	_, copyErr := io.Copy(out, io.LimitReader(file, 5<<20))
-	_ = out.Close()
-	if copyErr != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": copyErr.Error()})
+	if writeErr := os.WriteFile(destPath, rawBytes, 0644); writeErr != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": writeErr.Error()})
 		return
 	}
 
@@ -1874,6 +2010,7 @@ func (a *App) handleDeleteBrandAsset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = a.saveBrandConfig(cfg)
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "brand.delete", kind, "")
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }
 
@@ -2056,6 +2193,12 @@ func (a *App) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 	if req.Role == "" {
 		req.Role = "admin"
 	}
+	switch req.Role {
+	case "admin", "operator", "viewer":
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "role must be admin, operator, or viewer"})
+		return
+	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -2079,7 +2222,21 @@ func (a *App) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "cannot delete currently logged-in user"})
 		return
 	}
+	var targetRole, targetName string
+	if err := a.DB.QueryRow(`SELECT username, role FROM users WHERE id = ?`, id).Scan(&targetName, &targetRole); err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "user not found"})
+		return
+	}
+	if targetRole == "admin" {
+		var adminCount int
+		_ = a.DB.QueryRow(`SELECT COUNT(*) FROM users WHERE role = 'admin'`).Scan(&adminCount)
+		if adminCount <= 1 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "cannot delete the last remaining admin user"})
+			return
+		}
+	}
 	_, _ = a.DB.Exec(`DELETE FROM users WHERE id = ?`, id)
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "user.delete", targetName, strconv.Itoa(id))
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }
 
@@ -2101,7 +2258,8 @@ func (a *App) handleResetUserPassword(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	_, _ = a.DB.Exec(`UPDATE users SET password_hash = ? WHERE id = ?`, string(hash), id)
+	_, _ = a.DB.Exec(`UPDATE users SET password_hash = ?, token_version = COALESCE(token_version, 1) + 1 WHERE id = ?`, string(hash), id)
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "user.reset_password", strconv.Itoa(id), "")
 	writeJSON(w, http.StatusOK, map[string]string{"status": "password reset"})
 }
 
@@ -2111,7 +2269,8 @@ func (a *App) handleResetUser2FA(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid id"})
 		return
 	}
-	_, _ = a.DB.Exec(`UPDATE users SET totp_enabled = 0, totp_secret = '' WHERE id = ?`, id)
+	_, _ = a.DB.Exec(`UPDATE users SET totp_enabled = 0, totp_secret = '', token_version = COALESCE(token_version, 1) + 1 WHERE id = ?`, id)
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "user.reset_2fa", strconv.Itoa(id), "")
 	writeJSON(w, http.StatusOK, map[string]string{"status": "2fa reset"})
 }
 
@@ -2207,8 +2366,8 @@ func (a *App) handleUpdateDatabasePassword(w http.ResponseWriter, r *http.Reques
 	if cleanUser == "" {
 		cleanUser = "root"
 	}
-	escapedPass := strings.ReplaceAll(req.Password, "'", "''")
-	sqlStmt := fmt.Sprintf("ALTER USER IF EXISTS '%s'@'%%' IDENTIFIED BY '%s'; ALTER USER IF EXISTS '%s'@'localhost' IDENTIFIED BY '%s'; FLUSH PRIVILEGES;", cleanUser, escapedPass, cleanUser, escapedPass)
+	escapedPass := strings.ReplaceAll(strings.ReplaceAll(req.Password, `\`, `\\`), "'", "''")
+	sqlStmt := fmt.Sprintf("SET sql_mode='NO_BACKSLASH_ESCAPES'; ALTER USER IF EXISTS '%s'@'%%' IDENTIFIED BY '%s'; ALTER USER IF EXISTS '%s'@'localhost' IDENTIFIED BY '%s'; FLUSH PRIVILEGES;", cleanUser, escapedPass, cleanUser, escapedPass)
 	cmd := exec.Command("docker", "exec", "-e", "VX_SQL="+sqlStmt, req.Container, "sh", "-c", `mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" -e "$VX_SQL" 2>/dev/null || mysql -uroot -p"$MYSQL_ROOT_PASSWORD" -e "$VX_SQL"`)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": strings.TrimSpace(string(out))})
@@ -2509,9 +2668,35 @@ func selfUpgrade() error {
 
 	binName := fmt.Sprintf("vxpanel-linux-%s", arch)
 	baseURL := "https://github.com/muraliwebworld/videxpulse-hosting-control-panel/releases/latest/download"
+	client := &http.Client{Timeout: 120 * time.Second}
+
+	// Fetch expected SHA-256 from checksums.txt and fail closed if unavailable
+	csResp, err := client.Get(baseURL + "/checksums.txt")
+	if err != nil {
+		return fmt.Errorf("download checksums.txt: %w", err)
+	}
+	defer csResp.Body.Close()
+	if csResp.StatusCode != http.StatusOK {
+		return fmt.Errorf("checksums.txt returned HTTP %d", csResp.StatusCode)
+	}
+	csBody, err := io.ReadAll(io.LimitReader(csResp.Body, 1<<20))
+	if err != nil {
+		return fmt.Errorf("read checksums.txt: %w", err)
+	}
+	expectedSHA := ""
+	for _, line := range strings.Split(string(csBody), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && filepath.Base(fields[1]) == binName {
+			expectedSHA = strings.ToLower(fields[0])
+			break
+		}
+	}
+	if len(expectedSHA) != 64 {
+		return fmt.Errorf("expected SHA-256 for %s not found in checksums.txt", binName)
+	}
 
 	tmpBin := "/usr/local/bin/vxpanel.new"
-	resp, err := http.Get(baseURL + "/" + binName)
+	resp, err := client.Get(baseURL + "/" + binName)
 	if err != nil {
 		return fmt.Errorf("download binary: %w", err)
 	}
@@ -2525,11 +2710,29 @@ func selfUpgrade() error {
 	if err != nil {
 		return fmt.Errorf("create temp binary: %w", err)
 	}
-	if _, err := io.Copy(outFile, resp.Body); err != nil {
+	hasher := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(outFile, hasher), resp.Body); err != nil {
 		outFile.Close()
+		_ = os.Remove(tmpBin)
 		return fmt.Errorf("write temp binary: %w", err)
 	}
 	outFile.Close()
+
+	gotSHA := hex.EncodeToString(hasher.Sum(nil))
+	if !strings.EqualFold(gotSHA, expectedSHA) {
+		_ = os.Remove(tmpBin)
+		return fmt.Errorf("SHA-256 mismatch (expected %s, got %s)", expectedSHA, gotSHA)
+	}
+
+	magic := make([]byte, 4)
+	if f, mErr := os.Open(tmpBin); mErr == nil {
+		_, _ = io.ReadFull(f, magic)
+		_ = f.Close()
+	}
+	if !bytes.Equal(magic, []byte{0x7f, 'E', 'L', 'F'}) {
+		_ = os.Remove(tmpBin)
+		return fmt.Errorf("downloaded file is not a valid Linux ELF binary")
+	}
 
 	if err := os.Rename(tmpBin, "/usr/local/bin/vxpanel"); err != nil {
 		return fmt.Errorf("replace binary: %w", err)

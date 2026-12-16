@@ -226,6 +226,9 @@ systemctl enable --now php%s-php-fpm || systemctl enable --now php-fpm
 		return fmt.Sprintf("PHP %s installed", version), nil
 
 	case "nodejs":
+		if !regexp.MustCompile(`^\d+(\.\d+){0,2}$`).MatchString(version) {
+			return "", fmt.Errorf("invalid Node.js version: %s", version)
+		}
 		major, err := strconv.Atoi(strings.Split(version, ".")[0])
 		if err != nil || major < 18 {
 			return "", fmt.Errorf("invalid Node.js version: %s", version)
@@ -244,20 +247,29 @@ systemctl enable --now php%s-php-fpm || systemctl enable --now php-fpm
 		}
 		targetDir := filepath.Join(nodeInstallBase, fmt.Sprintf("v%d", major))
 		url := fmt.Sprintf("https://nodejs.org/dist/v%s/node-v%s-linux-%s.tar.xz", exact, exact, arch)
-		script := fmt.Sprintf(`set -e
-mkdir -p %q
-curl -fsSL %q -o /tmp/node-%s.tar.xz
-tar -xJf /tmp/node-%s.tar.xz -C %q --strip-components=1
-rm -f /tmp/node-%s.tar.xz
-ln -sf %q /usr/local/bin/node
-ln -sf %q /usr/local/bin/npm
-ln -sf %q /usr/local/bin/npx
-`, targetDir, url, exact, exact, targetDir, exact,
-			filepath.Join(targetDir, "bin", "node"),
-			filepath.Join(targetDir, "bin", "npm"),
-			filepath.Join(targetDir, "bin", "npx"))
-		if out, err := exec.Command("bash", "-c", script).CombinedOutput(); err != nil {
-			return "", fmt.Errorf("Node.js v%s install failed: %w (%s)", exact, err, strings.TrimSpace(string(out)))
+		if err := os.MkdirAll(targetDir, 0755); err != nil {
+			return "", fmt.Errorf("create target dir: %w", err)
+		}
+		tmpTar, err := os.CreateTemp("", "vxpanel-node-*.tar.xz")
+		if err != nil {
+			return "", fmt.Errorf("create temp archive: %w", err)
+		}
+		tmpTarPath := tmpTar.Name()
+		tmpTar.Close()
+		defer os.Remove(tmpTarPath)
+
+		if out, err := exec.Command("curl", "-fsSL", url, "-o", tmpTarPath).CombinedOutput(); err != nil {
+			return "", fmt.Errorf("Node.js v%s download failed: %w (%s)", exact, err, strings.TrimSpace(string(out)))
+		}
+		if out, err := exec.Command("tar", "-xJf", tmpTarPath, "-C", targetDir, "--strip-components=1").CombinedOutput(); err != nil {
+			return "", fmt.Errorf("Node.js v%s extract failed: %w (%s)", exact, err, strings.TrimSpace(string(out)))
+		}
+		for _, binName := range []string{"node", "npm", "npx"} {
+			linkPath := filepath.Join("/usr/local/bin", binName)
+			_ = os.Remove(linkPath)
+			if err := os.Symlink(filepath.Join(targetDir, "bin", binName), linkPath); err != nil {
+				return "", fmt.Errorf("symlink %s failed: %w", binName, err)
+			}
 		}
 		return fmt.Sprintf("Node.js v%s installed at %s", exact, targetDir), nil
 
