@@ -525,6 +525,20 @@ func isAllowedAIProviderURL(rawURL string) bool {
 	}
 }
 
+func hasHTMLOrControlChars(s string) bool {
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b < 0x20 || b == 0x7f || b == '<' || b == '>' {
+			return true
+		}
+	}
+	return false
+}
+
+func isValidUsername(u string) bool {
+	return regexp.MustCompile(`^[a-zA-Z0-9._-]{3,32}$`).MatchString(u)
+}
+
 func isValidIPOrCIDR(raw string) bool {
 	s := strings.TrimSpace(raw)
 	if net.ParseIP(s) != nil {
@@ -1155,6 +1169,9 @@ func (a *App) handleFirewallBlockIP(w http.ResponseWriter, r *http.Request) {
 	req.IP = strings.TrimSpace(req.IP)
 	if req.Reason == "" {
 		req.Reason = "Blocked via VXPanel"
+	} else if hasHTMLOrControlChars(req.Reason) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "reason must not contain <, >, or control characters"})
+		return
 	}
 	if err := a.OSDriver.BlockIP(req.IP, req.Reason); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -1406,6 +1423,10 @@ func (a *App) handleRegisterWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.URL == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "url is required"})
+		return
+	}
+	if hasHTMLOrControlChars(req.Name) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "webhook name must not contain <, >, or control characters"})
 		return
 	}
 	if err := a.Events.RegisterWebhook(req.Name, req.URL); err != nil {
@@ -1694,7 +1715,7 @@ func (a *App) handleCreateSiteRule(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "source_path and target_url are required"})
 		return
 	}
-	if strings.ContainsAny(req.SourcePath, "\r\n{};") || strings.ContainsAny(req.TargetURL, "\r\n{};") {
+	if strings.ContainsAny(req.SourcePath, "\r\n{};<>\"'") || strings.ContainsAny(req.TargetURL, "\r\n{};<>\"'") {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid characters in source_path or target_url"})
 		return
 	}
@@ -1902,12 +1923,18 @@ func (a *App) handleSaveBrand(w http.ResponseWriter, r *http.Request) {
 	cfg.Title = strings.TrimSpace(req.Title)
 	if cfg.Title == "" {
 		cfg.Title = "VidexPulse Control Panel"
+	} else if hasHTMLOrControlChars(cfg.Title) || strings.ContainsAny(cfg.Title, "\"'") {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "title must not contain <, >, quotes, or control characters"})
+		return
 	}
 	bg := strings.TrimSpace(req.LoginBgColor)
-	if bg != "" && (len(bg) == 7 || len(bg) == 4) && strings.HasPrefix(bg, "#") {
-		cfg.LoginBgColor = bg
-	} else if bg == "" {
+	if bg == "" {
 		cfg.LoginBgColor = "#020617"
+	} else if regexp.MustCompile(`^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$`).MatchString(bg) {
+		cfg.LoginBgColor = bg
+	} else {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "login_bg_color must be a valid hex color (e.g. #020617)"})
+		return
 	}
 	if err := a.saveBrandConfig(cfg); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -2186,8 +2213,8 @@ func (a *App) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		Password string `json:"password"`
 		Role     string `json:"role"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Username) == "" || len(req.Password) < 8 {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "username and password (min 8 chars) required"})
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || !isValidUsername(strings.TrimSpace(req.Username)) || len(req.Password) < 8 || hasHTMLOrControlChars(req.Password) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "username (3-32 chars: letters, numbers, ., _, -) and valid password (min 8 chars, no <, >, or control chars) required"})
 		return
 	}
 	if req.Role == "" {
@@ -2249,8 +2276,8 @@ func (a *App) handleResetUserPassword(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Password string `json:"password"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Password) < 8 {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "password must be at least 8 characters"})
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Password) < 8 || hasHTMLOrControlChars(req.Password) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "password must be at least 8 characters and must not contain <, >, or control characters"})
 		return
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
@@ -2382,8 +2409,8 @@ func (a *App) handleUpdateDatabasePassword(w http.ResponseWriter, r *http.Reques
 		Username  string `json:"username"`
 		Password  string `json:"password"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || !isValidContainerName(req.Container) || len(req.Password) < 6 {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid container and password (min 6 chars) are required"})
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || !isValidContainerName(req.Container) || len(req.Password) < 6 || hasHTMLOrControlChars(req.Password) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid container and password (min 6 chars, no <, >, or control chars) are required"})
 		return
 	}
 	cleanUser := strings.Map(func(r rune) rune {

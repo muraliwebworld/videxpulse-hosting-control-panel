@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
+import { validateSafeFilename } from '../lib/validate';
 
 interface FileEntry {
   name: string;
@@ -29,7 +30,7 @@ interface FileEntry {
 export function FileManagerView() {
   const initialPath = new URLSearchParams(window.location.search).get('path') || '/var/www';
   const [cwd, setCwd] = useState(initialPath);
-  const [roots, setRoots] = useState<string[]>(['/var/www', '/var/lib/vxpanel/stacks', '/etc/vxpanel']);
+  const [roots, setRoots] = useState<string[]>(['/var/www', '/var/lib/vxpanel/stacks']);
   const [entries, setEntries] = useState<FileEntry[]>([]);
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
   const [editorContent, setEditorContent] = useState('');
@@ -41,6 +42,18 @@ export function FileManagerView() {
   const [chmodEntry, setChmodEntry] = useState<FileEntry | null>(null);
   const [chmodOctal, setChmodOctal] = useState('0644');
   const [chmodRecursive, setChmodRecursive] = useState(false);
+  const [nameModal, setNameModal] = useState<{
+    mode: 'new-file' | 'upload-extract' | 'extract-zip' | 'compress-zip';
+    title: string;
+    label: string;
+    placeholder: string;
+    allowEmpty: boolean;
+    file?: File;
+    entry?: FileEntry;
+    selectedPaths?: string[];
+  } | null>(null);
+  const [nameInput, setNameInput] = useState('');
+  const [nameError, setNameError] = useState('');
 
   const loadDir = async (targetPath: string) => {
     setLoading(true);
@@ -100,98 +113,152 @@ export function FileManagerView() {
     }
   };
 
-  const handleCreateFile = async () => {
-    const fileName = window.prompt('New file name (e.g. .env or docker-compose.yml):');
-    if (!fileName || !fileName.trim()) return;
-    const fullPath = `${cwd.replace(/\/$/, '')}/${fileName.trim()}`;
-    const res = await apiFetch('/api/v1/files/write', {
-      method: 'POST',
-      body: JSON.stringify({ path: fullPath, content: '' }),
+  const handleCreateFile = () => {
+    setNameInput('');
+    setNameError('');
+    setNameModal({
+      mode: 'new-file',
+      title: 'Create New File',
+      label: 'File name (letters, numbers, ., _, -)',
+      placeholder: '.env or docker-compose.yml',
+      allowEmpty: false,
     });
-    if (res.ok) {
-      await loadDir(cwd);
-      await openFile(fullPath);
-    } else {
-      const data = await res.json();
-      setToast({ type: 'err', text: data.error || 'Failed to create file' });
-    }
   };
 
   const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>, autoExtract = false) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
+    if (autoExtract) {
+      setNameInput(file.name.replace(/\.zip$/i, ''));
+      setNameError('');
+      setNameModal({
+        mode: 'upload-extract',
+        title: `Upload & Unzip ${file.name}`,
+        label: 'Target folder inside current directory (leave blank to extract directly here)',
+        placeholder: 'extracted-folder',
+        allowEmpty: true,
+        file,
+      });
+      return;
+    }
+
     const formData = new FormData();
     formData.append('dir', cwd);
     formData.append('file', file);
-    if (autoExtract) {
-      const folderName = window.prompt(
-        'Extract ZIP into folder inside current directory (leave blank to extract directly here):',
-        file.name.replace(/\.zip$/i, '')
-      );
-      if (folderName === null) {
-        e.target.value = '';
-        return;
-      }
-      formData.append('extract', 'true');
-      if (folderName.trim()) {
-        formData.append('extract_dir', `${cwd.replace(/\/$/, '')}/${folderName.trim()}`);
-      }
-    }
-
     const res = await apiFetch('/api/v1/files/upload', {
       method: 'POST',
       body: formData,
     });
     const data = await res.json();
     if (res.ok) {
-      setToast({
-        type: 'ok',
-        text: autoExtract
-          ? `Uploaded & extracted ${file.name} (${data.extracted_files ?? 0} files)`
-          : `Uploaded ${file.name} (${data.bytes} bytes)`,
-      });
+      setToast({ type: 'ok', text: `Uploaded ${file.name} (${data.bytes} bytes)` });
       loadDir(cwd);
     } else {
       setToast({ type: 'err', text: data.error || 'Upload failed' });
     }
-    e.target.value = '';
   };
 
-  const handleExtractExisting = async (entry: FileEntry) => {
-    const folderName = window.prompt(
-      `Extract '${entry.name}' into folder inside ${cwd} (leave blank for current directory):`,
-      entry.name.replace(/\.zip$/i, '')
-    );
-    if (folderName === null) return;
-    const targetDir = folderName.trim() ? `${cwd.replace(/\/$/, '')}/${folderName.trim()}` : cwd;
-    const res = await apiFetch('/api/v1/files/extract', {
-      method: 'POST',
-      body: JSON.stringify({ path: entry.path, target_dir: targetDir }),
+  const handleExtractExisting = (entry: FileEntry) => {
+    setNameInput(entry.name.replace(/\.zip$/i, ''));
+    setNameError('');
+    setNameModal({
+      mode: 'extract-zip',
+      title: `Extract ${entry.name}`,
+      label: `Extract into folder inside ${cwd} (leave blank for current directory)`,
+      placeholder: 'extracted-folder',
+      allowEmpty: true,
+      entry,
     });
-    const data = await res.json();
-    if (res.ok) {
-      setToast({ type: 'ok', text: `Extracted ${data.files} files into ${data.target_dir}` });
-      loadDir(cwd);
-    } else {
-      setToast({ type: 'err', text: data.error || 'Extract failed' });
-    }
   };
 
-  const handleCompressSelected = async () => {
+  const handleCompressSelected = () => {
     const selected = entries.filter((e) => checkedPaths[e.path]).map((e) => e.path);
     if (selected.length === 0) return;
-    const outName = window.prompt('ZIP file name:', 'archive.zip');
-    if (!outName || !outName.trim()) return;
-    const res = await apiFetch('/api/v1/files/compress', {
-      method: 'POST',
-      body: JSON.stringify({ paths: selected, dir: cwd, output_name: outName.trim() }),
+    setNameInput('archive.zip');
+    setNameError('');
+    setNameModal({
+      mode: 'compress-zip',
+      title: 'Compress Selected Files into ZIP',
+      label: 'ZIP file name (letters, numbers, ., _, -)',
+      placeholder: 'archive.zip',
+      allowEmpty: false,
+      selectedPaths: selected,
     });
-    const data = await res.json();
-    if (res.ok) {
-      setToast({ type: 'ok', text: `Created ${data.name}. Click Download on the file to save it.` });
-      await loadDir(cwd);
-    } else {
-      setToast({ type: 'err', text: data.error || 'Compression failed' });
+  };
+
+  const submitNameModal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!nameModal) return;
+    const err = validateSafeFilename(nameInput, nameModal.allowEmpty);
+    if (err) {
+      setNameError(err);
+      return;
+    }
+    const clean = nameInput.trim();
+    const modal = nameModal;
+    setNameModal(null);
+
+    if (modal.mode === 'new-file') {
+      const fullPath = `${cwd.replace(/\/$/, '')}/${clean}`;
+      const res = await apiFetch('/api/v1/files/write', {
+        method: 'POST',
+        body: JSON.stringify({ path: fullPath, content: '' }),
+      });
+      if (res.ok) {
+        await loadDir(cwd);
+        await openFile(fullPath);
+      } else {
+        const data = await res.json();
+        setToast({ type: 'err', text: data.error || 'Failed to create file' });
+      }
+    } else if (modal.mode === 'upload-extract' && modal.file) {
+      const formData = new FormData();
+      formData.append('dir', cwd);
+      formData.append('file', modal.file);
+      formData.append('extract', 'true');
+      if (clean) {
+        formData.append('extract_dir', `${cwd.replace(/\/$/, '')}/${clean}`);
+      }
+      const res = await apiFetch('/api/v1/files/upload', {
+        method: 'POST',
+        body: formData,
+      });
+      const data = await res.json();
+      if (res.ok) {
+        setToast({
+          type: 'ok',
+          text: `Uploaded & extracted ${modal.file.name} (${data.extracted_files ?? 0} files)`,
+        });
+        loadDir(cwd);
+      } else {
+        setToast({ type: 'err', text: data.error || 'Upload failed' });
+      }
+    } else if (modal.mode === 'extract-zip' && modal.entry) {
+      const targetDir = clean ? `${cwd.replace(/\/$/, '')}/${clean}` : cwd;
+      const res = await apiFetch('/api/v1/files/extract', {
+        method: 'POST',
+        body: JSON.stringify({ path: modal.entry.path, target_dir: targetDir }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        setToast({ type: 'ok', text: `Extracted ${data.files} files into ${data.target_dir}` });
+        loadDir(cwd);
+      } else {
+        setToast({ type: 'err', text: data.error || 'Extract failed' });
+      }
+    } else if (modal.mode === 'compress-zip' && modal.selectedPaths) {
+      const res = await apiFetch('/api/v1/files/compress', {
+        method: 'POST',
+        body: JSON.stringify({ paths: modal.selectedPaths, dir: cwd, output_name: clean }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        setToast({ type: 'ok', text: `Created ${data.name}. Click Download on the file to save it.` });
+        await loadDir(cwd);
+      } else {
+        setToast({ type: 'err', text: data.error || 'Compression failed' });
+      }
     }
   };
 
@@ -524,6 +591,58 @@ export function FileManagerView() {
               </button>
               <button type="submit" className="px-4 py-1.5 rounded bg-indigo-600 hover:bg-indigo-500 text-white font-medium">
                 Save Permissions
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {nameModal && (
+        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
+          <form
+            onSubmit={submitNameModal}
+            className="w-full max-w-md bg-slate-900 border border-slate-700 rounded-xl p-5 space-y-4 text-xs"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-white">{nameModal.title}</h3>
+              <button
+                type="button"
+                onClick={() => setNameModal(null)}
+                className="text-slate-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div>
+              <label className="block text-slate-400 mb-1">{nameModal.label}</label>
+              <input
+                type="text"
+                autoFocus
+                required={!nameModal.allowEmpty}
+                value={nameInput}
+                onChange={(e) => setNameInput(e.target.value)}
+                placeholder={nameModal.placeholder}
+                className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white font-mono"
+              />
+            </div>
+            {nameError && (
+              <div className="px-3 py-2 rounded-lg bg-rose-950/50 border border-rose-500/30 text-rose-300">
+                {nameError}
+              </div>
+            )}
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setNameModal(null)}
+                className="px-3 py-1.5 rounded bg-slate-800 text-slate-200"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="px-4 py-1.5 rounded bg-indigo-600 hover:bg-indigo-500 text-white font-medium"
+              >
+                Confirm
               </button>
             </div>
           </form>

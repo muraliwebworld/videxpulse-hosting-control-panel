@@ -384,6 +384,13 @@ func (m *Manager) HandleChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "new_password must be at least 8 characters"})
 		return
 	}
+	for i := 0; i < len(req.NewPassword); i++ {
+		b := req.NewPassword[i]
+		if b < 0x20 || b == 0x7f || b == '<' || b == '>' {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "new_password must not contain <, >, or control characters"})
+			return
+		}
+	}
 
 	var existingHash string
 	if err := m.DB.QueryRow(`SELECT password_hash FROM users WHERE id = ?`, claims.UserID).Scan(&existingHash); err != nil {

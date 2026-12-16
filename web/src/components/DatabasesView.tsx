@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
+import { validatePasswordInput } from '../lib/validate';
 
 interface DBItem {
   container: string;
@@ -42,6 +43,10 @@ export function DatabasesView({
   const [pmaLogsOpen, setPmaLogsOpen] = useState(false);
   const [pmaLogs, setPmaLogs] = useState('');
   const [pmaLogsLoading, setPmaLogsLoading] = useState(false);
+  const [pwModal, setPwModal] = useState<{ container: string; user: string } | null>(null);
+  const [pwInput, setPwInput] = useState('');
+  const [pwError, setPwError] = useState('');
+  const [pwBusy, setPwBusy] = useState(false);
 
   const loadDatabases = async () => {
     const res = await apiFetch('/api/v1/databases');
@@ -175,21 +180,42 @@ export function DatabasesView({
     }
   };
 
-  const editPassword = async (dbContainer: string, dbUser: string) => {
-    const nextPass = window.prompt(
-      `Enter new password for MariaDB user '${dbUser}' in '${dbContainer}' (min 6 chars):`
-    );
-    if (!nextPass) return;
-    const res = await apiFetch('/api/v1/databases/password', {
-      method: 'POST',
-      body: JSON.stringify({
-        container: dbContainer,
-        username: dbUser,
-        password: nextPass,
-      }),
-    });
-    const data = await res.json();
-    setMsg(res.ok ? `Password updated for '${dbUser}' in ${dbContainer}.` : `Error: ${data.error}`);
+  const editPassword = (dbContainer: string, dbUser: string) => {
+    setPwModal({ container: dbContainer, user: dbUser });
+    setPwInput('');
+    setPwError('');
+  };
+
+  const submitPasswordUpdate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pwModal) return;
+    const err = validatePasswordInput(pwInput, 6, false);
+    if (err) {
+      setPwError(err);
+      return;
+    }
+    setPwBusy(true);
+    setPwError('');
+    try {
+      const res = await apiFetch('/api/v1/databases/password', {
+        method: 'POST',
+        body: JSON.stringify({
+          container: pwModal.container,
+          username: pwModal.user,
+          password: pwInput,
+        }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        setMsg(`Password updated for '${pwModal.user}' in ${pwModal.container}.`);
+        setPwModal(null);
+        setPwInput('');
+      } else {
+        setPwError(data.error || 'Failed to update password.');
+      }
+    } finally {
+      setPwBusy(false);
+    }
   };
 
   return (
@@ -485,6 +511,68 @@ export function DatabasesView({
               {pmaLogs}
             </pre>
           </div>
+        </div>
+      )}
+
+      {pwModal && (
+        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
+          <form
+            onSubmit={submitPasswordUpdate}
+            className="w-full max-w-md bg-slate-900 border border-slate-700 rounded-xl p-5 space-y-4 text-xs"
+          >
+            <div className="flex items-center justify-between">
+              <div className="font-semibold text-white flex items-center gap-2 text-sm">
+                <KeyRound className="w-4 h-4 text-indigo-400" />
+                <span>Update DB Password — {pwModal.user}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPwModal(null)}
+                className="text-slate-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="text-[11px] text-slate-400">
+              Container: <code className="text-indigo-300">{pwModal.container}</code>
+            </div>
+            <div>
+              <label className="block text-slate-400 mb-1">
+                New Password (min 6 chars; no &lt;, &gt;, or control chars)
+              </label>
+              <input
+                type="password"
+                autoFocus
+                required
+                minLength={6}
+                value={pwInput}
+                onChange={(e) => setPwInput(e.target.value)}
+                placeholder="••••••••••••"
+                className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white"
+              />
+            </div>
+            {pwError && (
+              <div className="px-3 py-2 rounded-lg bg-rose-950/50 border border-rose-500/30 text-rose-300">
+                {pwError}
+              </div>
+            )}
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPwModal(null)}
+                className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={pwBusy}
+                className="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-medium"
+              >
+                {pwBusy ? 'Updating...' : 'Update Password'}
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>

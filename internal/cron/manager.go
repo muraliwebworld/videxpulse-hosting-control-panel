@@ -63,6 +63,9 @@ func validateCronFields(name, schedule, command, runAs string) error {
 	if strings.ContainsAny(name+schedule+command+runAs, "\r\n\x00") {
 		return fmt.Errorf("cron fields must not contain newlines or control characters")
 	}
+	if strings.ContainsAny(name, "<>\"'") {
+		return fmt.Errorf("cron job name must not contain <, >, or quotes")
+	}
 	if !validCronUserRe.MatchString(runAs) {
 		return fmt.Errorf("invalid run_as username: %s", runAs)
 	}

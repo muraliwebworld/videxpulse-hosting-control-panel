@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { FolderOpen, KeyRound, Plus, RefreshCw, Server, Trash2, UserPlus } from 'lucide-react';
+import { FolderOpen, KeyRound, Plus, RefreshCw, Server, Trash2, UserPlus, X } from 'lucide-react';
 import { apiFetch } from '../lib/api';
+import { hasHTMLOrControlChars, validatePasswordInput, validateUsernameInput } from '../lib/validate';
 
 interface FTPUser {
   id: number;
@@ -27,6 +28,10 @@ export function FTPView({
   const [stackName, setStackName] = useState(params.get('stack') || '');
   const [msg, setMsg] = useState('');
   const [busy, setBusy] = useState(false);
+  const [pwModal, setPwModal] = useState<{ id: number; username: string } | null>(null);
+  const [pwInput, setPwInput] = useState('');
+  const [pwError, setPwError] = useState('');
+  const [pwBusy, setPwBusy] = useState(false);
 
   const loadUsers = async () => {
     const res = await apiFetch('/api/v1/ftp/users');
@@ -43,6 +48,20 @@ export function FTPView({
 
   const createUser = async (e: React.FormEvent) => {
     e.preventDefault();
+    const userErr = validateUsernameInput(username, /^[a-z0-9_-]{3,25}$/);
+    if (userErr) {
+      setMsg(`Error: ${userErr}`);
+      return;
+    }
+    const pwErr = validatePasswordInput(password, 8, true);
+    if (pwErr) {
+      setMsg(`Error: ${pwErr}`);
+      return;
+    }
+    if (hasHTMLOrControlChars(homeDir) || hasHTMLOrControlChars(stackName)) {
+      setMsg('Error: Home directory and stack name must not contain <, >, or control characters.');
+      return;
+    }
     setBusy(true);
     setMsg('');
     try {
@@ -81,15 +100,38 @@ export function FTPView({
     }
   };
 
-  const resetPassword = async (id: number, uname: string) => {
-    const nextPass = window.prompt(`Enter new FTP password for '${uname}' (min 8 chars):`);
-    if (!nextPass) return;
-    const res = await apiFetch(`/api/v1/ftp/users/${id}/password`, {
-      method: 'POST',
-      body: JSON.stringify({ password: nextPass }),
-    });
-    const data = await res.json();
-    setMsg(res.ok ? `FTP password updated for '${uname}'.` : `Error: ${data.error}`);
+  const openPasswordModal = (id: number, uname: string) => {
+    setPwModal({ id, username: uname });
+    setPwInput('');
+    setPwError('');
+  };
+
+  const submitPasswordReset = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pwModal) return;
+    const err = validatePasswordInput(pwInput, 8, true);
+    if (err) {
+      setPwError(err);
+      return;
+    }
+    setPwBusy(true);
+    setPwError('');
+    try {
+      const res = await apiFetch(`/api/v1/ftp/users/${pwModal.id}/password`, {
+        method: 'POST',
+        body: JSON.stringify({ password: pwInput }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        setMsg(`FTP password updated for '${pwModal.username}'.`);
+        setPwModal(null);
+        setPwInput('');
+      } else {
+        setPwError(data.error || 'Failed to update FTP password.');
+      }
+    } finally {
+      setPwBusy(false);
+    }
   };
 
   const deleteUser = async (id: number, uname: string) => {
@@ -231,7 +273,7 @@ export function FTPView({
                     )}
                     <button
                       type="button"
-                      onClick={() => resetPassword(u.id, u.username)}
+                      onClick={() => openPasswordModal(u.id, u.username)}
                       className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200"
                     >
                       <KeyRound className="w-3 h-3" />
@@ -252,6 +294,65 @@ export function FTPView({
           </tbody>
         </table>
       </div>
+
+      {pwModal && (
+        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
+          <form
+            onSubmit={submitPasswordReset}
+            className="w-full max-w-md bg-slate-900 border border-slate-700 rounded-xl p-5 space-y-4 text-xs"
+          >
+            <div className="flex items-center justify-between">
+              <div className="font-semibold text-white flex items-center gap-2 text-sm">
+                <KeyRound className="w-4 h-4 text-indigo-400" />
+                <span>Change FTP Password — {pwModal.username}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPwModal(null)}
+                className="text-slate-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div>
+              <label className="block text-slate-400 mb-1">
+                New Password (min 8 chars; no &lt;, &gt;, :, or control chars)
+              </label>
+              <input
+                type="password"
+                autoFocus
+                required
+                minLength={8}
+                value={pwInput}
+                onChange={(e) => setPwInput(e.target.value)}
+                placeholder="••••••••••••"
+                className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white"
+              />
+            </div>
+            {pwError && (
+              <div className="px-3 py-2 rounded-lg bg-rose-950/50 border border-rose-500/30 text-rose-300">
+                {pwError}
+              </div>
+            )}
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPwModal(null)}
+                className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={pwBusy}
+                className="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-medium"
+              >
+                {pwBusy ? 'Updating...' : 'Update Password'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 }

@@ -137,8 +137,8 @@ func validateFTPPassword(password string) error {
 	}
 	for i := 0; i < len(password); i++ {
 		b := password[i]
-		if b < 0x20 || b == 0x7f || b == ':' {
-			return fmt.Errorf("password must not contain control characters, newlines, or ':'")
+		if b < 0x20 || b == 0x7f || b == ':' || b == '<' || b == '>' {
+			return fmt.Errorf("password must not contain <, >, control characters, newlines, or ':'")
 		}
 	}
 	return nil
