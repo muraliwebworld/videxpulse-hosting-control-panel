@@ -22,6 +22,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	vxcrypto "github.com/muraliwebworld/vxpanel-web-panel/internal/crypto"
 	"github.com/muraliwebworld/vxpanel-web-panel/internal/events"
 )
 
@@ -41,6 +42,7 @@ type Scheduler struct {
 	EventBus *events.Bus
 	WorkDir  string
 	Targets  []string
+	SealKey  []byte
 }
 
 func NewScheduler(db *sql.DB, bus *events.Bus, workDir string) *Scheduler {
@@ -57,8 +59,16 @@ func NewScheduler(db *sql.DB, bus *events.Bus, workDir string) *Scheduler {
 	}
 }
 
-// SaveConfig persists backup settings in SQLite settings table.
+// SaveConfig persists backup settings in SQLite settings table with sensitive secrets sealed at rest.
 func (s *Scheduler) SaveConfig(cfg S3Config) error {
+	if len(s.SealKey) == 32 {
+		if v, err := vxcrypto.Seal(s.SealKey, cfg.SecretAccessKey); err == nil {
+			cfg.SecretAccessKey = v
+		}
+		if v, err := vxcrypto.Seal(s.SealKey, cfg.EncryptionSecret); err == nil {
+			cfg.EncryptionSecret = v
+		}
+	}
 	raw, err := json.Marshal(cfg)
 	if err != nil {
 		return err
@@ -70,7 +80,7 @@ func (s *Scheduler) SaveConfig(cfg S3Config) error {
 	return err
 }
 
-// LoadConfig retrieves persisted backup settings from SQLite.
+// LoadConfig retrieves persisted backup settings from SQLite and unseals sensitive secrets.
 func (s *Scheduler) LoadConfig() (S3Config, error) {
 	var raw string
 	err := s.DB.QueryRow(`SELECT value FROM settings WHERE key = 'backup_s3_config'`).Scan(&raw)
@@ -80,6 +90,14 @@ func (s *Scheduler) LoadConfig() (S3Config, error) {
 	var cfg S3Config
 	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
 		return S3Config{}, err
+	}
+	if len(s.SealKey) == 32 {
+		if v, err := vxcrypto.Open(s.SealKey, cfg.SecretAccessKey); err == nil {
+			cfg.SecretAccessKey = v
+		}
+		if v, err := vxcrypto.Open(s.SealKey, cfg.EncryptionSecret); err == nil {
+			cfg.EncryptionSecret = v
+		}
 	}
 	return cfg, nil
 }

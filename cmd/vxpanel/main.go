@@ -35,6 +35,7 @@ import (
 	"github.com/muraliwebworld/vxpanel-web-panel/internal/auth"
 	"github.com/muraliwebworld/vxpanel-web-panel/internal/backup"
 	"github.com/muraliwebworld/vxpanel-web-panel/internal/cron"
+	vxcrypto "github.com/muraliwebworld/vxpanel-web-panel/internal/crypto"
 	"github.com/muraliwebworld/vxpanel-web-panel/internal/db"
 	"github.com/muraliwebworld/vxpanel-web-panel/internal/docker"
 	"github.com/muraliwebworld/vxpanel-web-panel/internal/events"
@@ -180,6 +181,7 @@ func main() {
 			Port:     port,
 			bgJobs:   make(map[string]*docker.DeployJob),
 		}
+		app.Backup.SealKey = vxcrypto.DeriveKey(jwtSecret)
 		app.StartServer(jwtSecret)
 
 	default:
@@ -256,7 +258,6 @@ func (a *App) StartServer(jwtSecret string) {
 			r.Get("/stacks", a.handleListStacks)
 			r.Get("/stacks/jobs", a.handleListStackJobs)
 			r.Get("/stacks/{name}/logs", a.handleStackLogs)
-			r.Get("/stacks/{name}/env", a.handleGetStackEnv)
 			r.Get("/firewall/rules", a.handleFirewallRules)
 			r.Get("/security/decisions", a.handleListDecisions)
 			r.Get("/security/ssh", a.handleGetSSHStatus)
@@ -264,19 +265,21 @@ func (a *App) StartServer(jwtSecret string) {
 			r.Get("/native-apps", a.handleListNativeApps)
 			r.Get("/native-apps/{name}/logs", a.handleNativeAppLogs)
 			r.Get("/native-apps/runtimes", a.handleListRuntimes)
-			r.Get("/databases", a.handleListDatabases)
-			r.Get("/ftp/users", a.handleListFTPUsers)
 			r.Get("/visitors", a.handleVisitors)
-			r.Get("/backups/config", a.handleGetBackupConfig)
 			r.Get("/ssl/status", a.handleSSLStatus)
 			r.Get("/ssl/custom", a.handleListCustomCerts)
-			r.Get("/events", a.handleListEvents)
-			r.Get("/events/stream", a.handleEventStream)
-			r.Get("/webhooks", a.handleListWebhooks)
 
 			// Admin-only routes (role == "admin")
 			r.Group(func(r chi.Router) {
 				r.Use(authMgr.RequireRole("admin"))
+
+				r.Get("/stacks/{name}/env", a.handleGetStackEnv)
+				r.Get("/databases", a.handleListDatabases)
+				r.Get("/ftp/users", a.handleListFTPUsers)
+				r.Get("/backups/config", a.handleGetBackupConfig)
+				r.Get("/events", a.handleListEvents)
+				r.Get("/events/stream", a.handleEventStream)
+				r.Get("/webhooks", a.handleListWebhooks)
 
 				r.Post("/system/upgrade", a.handleSelfUpgrade)
 				r.Post("/system/power", a.handleSystemPower)
@@ -904,11 +907,24 @@ func (a *App) handleCreateSite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	upHost := strings.TrimPrefix(strings.TrimPrefix(cfg.UpstreamTarget, "https://"), "http://")
-	if h, _, err := net.SplitHostPort(upHost); err == nil {
+	upHostNoPath := strings.SplitN(upHost, "/", 2)[0]
+	upPort := ""
+	if h, p, err := net.SplitHostPort(upHostNoPath); err == nil {
 		upHost = h
+		upPort = p
+	} else {
+		upHost = upHostNoPath
 	}
-	if strings.EqualFold(upHost, "metadata.google.internal") || strings.HasPrefix(upHost, "169.254.") {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "upstream_target cannot point to cloud metadata endpoints"})
+	if upPort == "2019" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "upstream_target cannot point to Caddy admin port 2019"})
+		return
+	}
+	if strings.EqualFold(upHost, "metadata.google.internal") || strings.HasPrefix(upHost, "169.254.") || upHost == "0.0.0.0" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "upstream_target cannot point to cloud metadata or unspecified endpoints"})
+		return
+	}
+	if ip := net.ParseIP(upHost); ip != nil && !ip.IsLoopback() && (ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsMulticast() || ip.IsUnspecified()) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "upstream_target must be a loopback or public address (non-loopback private ranges are blocked)"})
 		return
 	}
 	if cfg.Engine == "" {
@@ -1057,6 +1073,7 @@ func (a *App) handleDismissJob(w http.ResponseWriter, r *http.Request) {
 		delete(a.bgJobs, req.Name)
 	}
 	a.bgMu.Unlock()
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "job.dismiss", req.Name, "")
 	writeJSON(w, http.StatusOK, map[string]string{"status": "dismissed"})
 }
 
@@ -2708,10 +2725,17 @@ func ensureAdminSeeded(database *sql.DB) {
 	}
 	pass := getEnv("VXPANEL_ADMIN_PASS", "")
 	if pass == "" {
-		b := make([]byte, 8)
+		b := make([]byte, 12)
 		_, _ = rand.Read(b)
 		pass = hex.EncodeToString(b)
-		log.Printf("[VXPanel] First-boot admin password generated: %s", pass)
+		dataDir := getEnv("VXPANEL_DATA_DIR", "/var/lib/vxpanel")
+		_ = os.MkdirAll(dataDir, 0700)
+		credPath := filepath.Join(dataDir, ".initial_admin_password")
+		if wErr := os.WriteFile(credPath, []byte(pass+"\n"), 0600); wErr == nil {
+			log.Printf("[VXPanel] First-boot admin password written to %s (mode 0600)", credPath)
+		} else {
+			log.Printf("[VXPanel] Failed to write initial admin password file: %v", wErr)
+		}
 	}
 	if err := setAdminPassword(database, pass); err != nil {
 		log.Printf("[VXPanel] Failed to seed admin user: %v", err)

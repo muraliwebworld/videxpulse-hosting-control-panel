@@ -163,7 +163,8 @@ function tabFromPath(pathname: string): TabKey {
 }
 
 export function App() {
-  const [token, setToken] = useState<string | null>(() => localStorage.getItem('vxpanel_token'));
+  const [token, setToken] = useState<string | null>(null);
+  const [authChecked, setAuthChecked] = useState(false);
   const [tab, setTab] = useState<TabKey>(() => tabFromPath(window.location.pathname));
   const [stacksExpanded, setStacksExpanded] = useState(true);
   const [settingsExpanded, setSettingsExpanded] = useState(() => {
@@ -335,8 +336,35 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token, deployJobs.some((j) => j.status === 'deploying')]);
 
+  useEffect(() => {
+    localStorage.removeItem('vxpanel_token');
+    localStorage.removeItem('vxpanel_openrouter_key');
+    fetch('/api/v1/auth/me', { credentials: 'same-origin' })
+      .then((r) => {
+        if (r.ok) {
+          setToken('cookie-session');
+        } else {
+          setToken(null);
+        }
+      })
+      .catch(() => setToken(null))
+      .finally(() => setAuthChecked(true));
+
+    const onUnauth = () => setToken(null);
+    window.addEventListener('vxpanel:unauthorized', onUnauth);
+    return () => window.removeEventListener('vxpanel:unauthorized', onUnauth);
+  }, []);
+
+  if (!authChecked) {
+    return (
+      <div className="min-h-screen bg-slate-950 flex items-center justify-center text-slate-400 text-xs">
+        Verifying session...
+      </div>
+    );
+  }
+
   if (!token) {
-    return <LoginView onSuccess={(newToken) => setToken(newToken)} brand={brand} />;
+    return <LoginView onSuccess={() => setToken('cookie-session')} brand={brand} />;
   }
 
   const logout = async () => {
@@ -345,7 +373,6 @@ export function App() {
     } catch {
       // ignore transient error
     }
-    localStorage.removeItem('vxpanel_token');
     setToken(null);
   };
 

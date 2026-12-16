@@ -65,8 +65,7 @@ export function LoginView({ onSuccess, brand: initialBrand }: LoginViewProps) {
         return;
       }
 
-      localStorage.setItem('vxpanel_token', data.token);
-      onSuccess(data.token, data.user.username);
+      onSuccess(data.token || 'cookie-session', data.user.username);
     } catch {
       setError('Unable to reach VXPanel daemon.');
     } finally {
@@ -92,8 +91,7 @@ export function LoginView({ onSuccess, brand: initialBrand }: LoginViewProps) {
         return;
       }
 
-      localStorage.setItem('vxpanel_token', data.token);
-      onSuccess(data.token, data.user.username);
+      onSuccess(data.token || 'cookie-session', data.user.username);
     } catch {
       setError('Unable to reach VXPanel daemon.');
     } finally {

@@ -17,4 +17,4 @@
 .env
 config.env
 .DS_Store
-SECURITY_AUDIT_REPORT_deepseekflash.md
+SECURITY_*AUDIT*.md

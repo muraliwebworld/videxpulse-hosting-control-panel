@@ -118,6 +118,34 @@ func (c *CaddyDriver) UpsertSite(cfg SiteConfig) error {
 	}
 
 	subroutes := []map[string]any{}
+	if cfg.WAFEnabled {
+		// Built-in Caddy WAF rules: block sensitive dotfiles, xmlrpc, and common traversal/SQLi/XSS patterns
+		subroutes = append(subroutes,
+			map[string]any{
+				"match": []map[string]any{{
+					"path": []string{"/.env*", "/.git*", "/wp-config.php*", "/xmlrpc.php", "*/.env*", "*/.git*"},
+				}},
+				"handle": []map[string]any{{
+					"handler":     "static_response",
+					"status_code": 403,
+					"body":        "Forbidden by VidexPulse WAF",
+				}},
+			},
+			map[string]any{
+				"match": []map[string]any{{
+					"path_regexp": map[string]any{
+						"name":    "vx_waf_path",
+						"pattern": `(\.\./|\.\.\\|<script|%3cscript)`,
+					},
+				}},
+				"handle": []map[string]any{{
+					"handler":     "static_response",
+					"status_code": 403,
+					"body":        "Forbidden by VidexPulse WAF",
+				}},
+			},
+		)
+	}
 	for _, r := range cfg.Rules {
 		if !r.Enabled || r.SourcePath == "" || r.TargetURL == "" {
 			continue

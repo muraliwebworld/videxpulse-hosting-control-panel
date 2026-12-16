@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	vxcrypto "github.com/muraliwebworld/vxpanel-web-panel/internal/crypto"
 	"github.com/muraliwebworld/vxpanel-web-panel/internal/events"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -263,7 +264,11 @@ func (m *Manager) HandleLogin(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			totpSecret = secret
-			_, _ = m.DB.Exec(`UPDATE users SET totp_secret = ? WHERE id = ?`, totpSecret, userID)
+			sealedSecret := totpSecret
+			if s, sErr := vxcrypto.Seal(vxcrypto.DeriveKey(string(m.JWTSecret)), totpSecret); sErr == nil {
+				sealedSecret = s
+			}
+			_, _ = m.DB.Exec(`UPDATE users SET totp_secret = ? WHERE id = ?`, sealedSecret, userID)
 		}
 		tempToken, err := m.signToken(userID, req.Username, "pending", "2fa-setup", 0, 10*time.Minute)
 		if err != nil {
@@ -323,6 +328,9 @@ func (m *Manager) Handle2FAVerify(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "user not found"})
 		return
+	}
+	if dec, dErr := vxcrypto.Open(vxcrypto.DeriveKey(string(m.JWTSecret)), totpSecret); dErr == nil {
+		totpSecret = dec
 	}
 
 	if !VerifyTOTP(totpSecret, req.Code) {

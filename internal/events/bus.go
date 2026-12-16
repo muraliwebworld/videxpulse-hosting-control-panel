@@ -2,6 +2,7 @@ package events
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"database/sql"
@@ -61,11 +62,30 @@ type Bus struct {
 }
 
 func NewBus(db *sql.DB, secretKey string) *Bus {
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
 	b := &Bus{
-		DB:         db,
-		SecretKey:  secretKey,
+		DB:        db,
+		SecretKey: secretKey,
 		HTTPClient: &http.Client{
 			Timeout: 8 * time.Second,
+			Transport: &http.Transport{
+				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+					host, port, err := net.SplitHostPort(addr)
+					if err != nil {
+						return nil, err
+					}
+					ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+					if err != nil || len(ips) == 0 {
+						return nil, fmt.Errorf("webhook DNS lookup failed")
+					}
+					for _, ipAddr := range ips {
+						if isBlockedWebhookIP(ipAddr.IP) {
+							return nil, fmt.Errorf("webhook resolved to blocked non-public IP")
+						}
+					}
+					return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+				},
+			},
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
@@ -96,23 +116,33 @@ func (b *Bus) loadWebhooksFromDB() {
 	}
 }
 
-// ValidateWebhookURL blocks cloud metadata endpoints and non-HTTP(S) schemes (SSRF protection).
+func isBlockedWebhookIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified()
+}
+
+// ValidateWebhookURL blocks loopback, RFC1918 private, and cloud metadata endpoints (SSRF protection).
 func ValidateWebhookURL(rawURL string) error {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
 		return fmt.Errorf("webhook url must be a valid http(s) URL")
 	}
 	host := strings.ToLower(u.Hostname())
-	if host == "metadata.google.internal" || host == "169.254.169.254" {
-		return fmt.Errorf("cloud metadata endpoints are blocked")
+	if host == "localhost" || host == "metadata.google.internal" || host == "169.254.169.254" {
+		return fmt.Errorf("loopback and metadata endpoints are blocked")
 	}
-	if ip := net.ParseIP(host); ip != nil && ip.IsLinkLocalUnicast() {
-		return fmt.Errorf("link-local metadata addresses are blocked")
+	if ip := net.ParseIP(host); ip != nil {
+		if isBlockedWebhookIP(ip) {
+			return fmt.Errorf("webhook host must be a public IP address")
+		}
+		return nil
 	}
 	if ips, err := net.LookupIP(host); err == nil {
 		for _, ip := range ips {
-			if ip.IsLinkLocalUnicast() {
-				return fmt.Errorf("webhook host resolves to blocked link-local address")
+			if isBlockedWebhookIP(ip) {
+				return fmt.Errorf("webhook host resolves to a blocked private/loopback address")
 			}
 		}
 	}

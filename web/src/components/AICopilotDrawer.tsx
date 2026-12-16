@@ -8,7 +8,7 @@ export function AICopilotDrawer({ open, onClose }: { open: boolean; onClose: () 
   const [prompt, setPrompt] = useState('');
   const [provider, setProvider] = useState<ProviderMode>('openrouter');
   const [model, setModel] = useState('openrouter/auto');
-  const [apiKey, setApiKey] = useState(() => localStorage.getItem('vxpanel_openrouter_key') || '');
+  const [apiKey, setApiKey] = useState('');
   const [messages, setMessages] = useState<{ role: 'user' | 'ai'; text: string }[]>([
     {
       role: 'ai',
@@ -30,11 +30,6 @@ export function AICopilotDrawer({ open, onClose }: { open: boolean; onClose: () 
 
   const handleKeyChange = (val: string) => {
     setApiKey(val);
-    if (val) {
-      localStorage.setItem('vxpanel_openrouter_key', val);
-    } else {
-      localStorage.removeItem('vxpanel_openrouter_key');
-    }
   };
 
   const askAI = async (e: React.FormEvent) => {

@@ -56,6 +56,13 @@ server {
     access_log /var/log/nginx/{{ .SafeName }}.access.log;
     error_log  /var/log/nginx/{{ .SafeName }}.error.log warn;
 
+    {{- if .WAFEnabled }}
+    # Built-in VidexPulse WAF: block sensitive dotfiles, xmlrpc, and common SQLi/XSS/traversal patterns
+    location ~* /\.(env|git|hg|svn|htaccess) { return 403; }
+    location ~* /(wp-config\.php|xmlrpc\.php) { return 403; }
+    if ($request_uri ~* "(\.\./|<script|%3cscript|union\+select|union%20select)") { return 403; }
+    {{- end }}
+
     {{- range .Rules }}
     {{- if .Enabled }}
     {{- if eq .RuleType "redirect_301" }}

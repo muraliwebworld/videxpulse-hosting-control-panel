@@ -148,6 +148,9 @@ func (p *Provisioner) prepareStack(req DeployRequest) (string, string, error) {
 
 	if req.Template == TemplateCustom {
 		if strings.TrimSpace(req.GitURL) != "" {
+			if err := validateGitURL(req.GitURL); err != nil {
+				return "", "", err
+			}
 			repoDir := filepath.Join(stackDir, "repo")
 			if _, statErr := os.Stat(filepath.Join(repoDir, ".git")); statErr == nil {
 				pullCmd := exec.Command("git", "-C", repoDir, "pull", "--ff-only")
@@ -181,6 +184,13 @@ func (p *Provisioner) prepareStack(req DeployRequest) (string, string, error) {
 				}
 			}
 			if foundCompose != "" {
+				rawCompose, rErr := os.ReadFile(foundCompose)
+				if rErr != nil {
+					return "", "", fmt.Errorf("read repository compose file: %w", rErr)
+				}
+				if err := validateComposeSecurity(string(rawCompose)); err != nil {
+					return "", "", err
+				}
 				composePath = foundCompose
 			} else if _, err := os.Stat(filepath.Join(repoDir, "Dockerfile")); err == nil {
 				generated := fmt.Sprintf(`services:
@@ -204,6 +214,9 @@ networks:
 				return "", "", fmt.Errorf("no docker-compose.yml or Dockerfile found in repository")
 			}
 		} else if strings.TrimSpace(req.CustomCompose) != "" {
+			if err := validateComposeSecurity(req.CustomCompose); err != nil {
+				return "", "", err
+			}
 			if err := os.WriteFile(composePath, []byte(req.CustomCompose), 0600); err != nil {
 				return "", "", fmt.Errorf("write custom docker-compose.yml: %w", err)
 			}
@@ -988,4 +1001,44 @@ func randomHex(n int) string {
 func sanitizeName(name string) string {
 	r := strings.NewReplacer(" ", "-", "/", "-", "..", "-")
 	return strings.ToLower(strings.TrimSpace(r.Replace(name)))
+}
+
+func validateGitURL(raw string) error {
+	u := strings.TrimSpace(raw)
+	if strings.HasPrefix(u, "-") || (!strings.HasPrefix(u, "https://") && !strings.HasPrefix(u, "http://")) {
+		return fmt.Errorf("git_url must start with https:// or http://")
+	}
+	if strings.ContainsAny(u, " \t\r\n\x00") {
+		return fmt.Errorf("git_url contains invalid whitespace or control characters")
+	}
+	return nil
+}
+
+func validateComposeSecurity(yamlText string) error {
+	lower := strings.ToLower(yamlText)
+	forbiddenLines := []string{
+		"privileged: true",
+		"network_mode: host",
+		"network_mode: \"host\"",
+		"network_mode: 'host'",
+		"pid: host",
+		"pid: \"host\"",
+		"pid: 'host'",
+	}
+	for _, pat := range forbiddenLines {
+		if strings.Contains(lower, pat) {
+			return fmt.Errorf("docker-compose rejected: '%s' is not permitted", pat)
+		}
+	}
+	for _, capPat := range []string{"- all", "cap_add: [all]", "sys_admin"} {
+		if strings.Contains(lower, capPat) {
+			return fmt.Errorf("docker-compose rejected: elevated Linux capabilities (%s) are not permitted", capPat)
+		}
+	}
+	for _, hostMount := range []string{"/:/", "/etc:", "/proc:", "/sys:", "/var/run/docker.sock:"} {
+		if strings.Contains(lower, hostMount) {
+			return fmt.Errorf("docker-compose rejected: sensitive host bind mount '%s' is not permitted", hostMount)
+		}
+	}
+	return nil
 }
