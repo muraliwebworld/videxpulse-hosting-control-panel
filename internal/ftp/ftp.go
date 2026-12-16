@@ -144,15 +144,24 @@ func validateFTPPassword(password string) error {
 	return nil
 }
 
-func (m *Manager) CreateUser(username, password, homeDir, stackName string) (*FTPUser, error) {
+// ValidateCreateUser validates FTP user inputs before async creation.
+func ValidateCreateUser(username, password, homeDir string) (string, string, error) {
 	cleanUser := strings.ToLower(strings.TrimSpace(username))
 	if !validUserRe.MatchString(cleanUser) {
-		return nil, fmt.Errorf("username must be 3-25 lowercase letters, digits, _ or -")
+		return "", "", fmt.Errorf("username must be 3-25 lowercase letters, digits, _ or -")
 	}
 	if err := validateFTPPassword(password); err != nil {
-		return nil, err
+		return "", "", err
 	}
 	cleanHome, err := sanitizeHomeDir(homeDir)
+	if err != nil {
+		return "", "", err
+	}
+	return cleanUser, cleanHome, nil
+}
+
+func (m *Manager) CreateUser(username, password, homeDir, stackName string) (*FTPUser, error) {
+	cleanUser, cleanHome, err := ValidateCreateUser(username, password, homeDir)
 	if err != nil {
 		return nil, err
 	}

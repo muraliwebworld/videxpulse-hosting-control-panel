@@ -2429,13 +2429,28 @@ func (a *App) handleCreateFTPUser(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
 		return
 	}
-	u, err := a.FTP.CreateUser(req.Username, req.Password, req.HomeDir, req.StackName)
+	cleanUser, cleanHome, err := ftp.ValidateCreateUser(req.Username, req.Password, req.HomeDir)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	db.RecordAudit(a.DB, auth.ActorFromContext(r), "ftp.create", u.Username, u.HomeDir)
-	writeJSON(w, http.StatusCreated, map[string]any{"user": u})
+	jobKey := "ftp-" + cleanUser
+	if a.isBgJobRunning(jobKey) {
+		writeJSON(w, http.StatusAccepted, map[string]any{"status": "creating", "username": cleanUser})
+		return
+	}
+	job := a.startBgJob(jobKey, "ftp", fmt.Sprintf("Creating FTP user '%s' (configuring vsftpd if needed)...", cleanUser))
+	actor := auth.ActorFromContext(r)
+	go func() {
+		u, err := a.FTP.CreateUser(cleanUser, req.Password, cleanHome, req.StackName)
+		if err != nil {
+			a.finishBgJob(jobKey, "failed", fmt.Sprintf("Create FTP user '%s' failed: %v", cleanUser, err))
+			return
+		}
+		db.RecordAudit(a.DB, actor, "ftp.create", u.Username, u.HomeDir)
+		a.finishBgJob(jobKey, "running", fmt.Sprintf("FTP user '%s' created (chroot: %s)", u.Username, u.HomeDir))
+	}()
+	writeJSON(w, http.StatusAccepted, map[string]any{"status": "creating", "username": cleanUser, "job": job})
 }
 
 func (a *App) handleUpdateFTPPassword(w http.ResponseWriter, r *http.Request) {

@@ -695,7 +695,7 @@ export function App() {
             />
           )}
           {tab === 'files' && <FileManagerView />}
-          {tab === 'ftp' && <FTPView onOpenFiles={(p) => navigate('files', `?path=${encodeURIComponent(p)}`)} />}
+          {tab === 'ftp' && <FTPView onOpenFiles={(p) => navigate('files', `?path=${encodeURIComponent(p)}`)} onDeployStarted={fetchJobs} />}
           {tab === 'ssl' && <SSLStatusView />}
           {tab === 'visitors' && <VisitorsView />}
           {tab === 'scanner' && <ScannerView onJobStarted={fetchJobs} />}

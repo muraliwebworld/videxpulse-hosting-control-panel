@@ -13,8 +13,10 @@ interface FTPUser {
 
 export function FTPView({
   onOpenFiles,
+  onDeployStarted,
 }: {
   onOpenFiles?: (path: string) => void;
+  onDeployStarted?: () => void;
 }) {
   const params = new URLSearchParams(window.location.search);
   const [users, setUsers] = useState<FTPUser[]>([]);
@@ -54,7 +56,19 @@ export function FTPView({
         }),
       });
       const data = await res.json();
-      if (res.ok) {
+      if (res.status === 202 || data.status === 'creating') {
+        const createdName = data.username || username.trim();
+        setMsg(`Creating FTP user '${createdName}' in background (configuring vsftpd if needed)...`);
+        setUsername('');
+        setPassword('');
+        onDeployStarted?.();
+        setTimeout(() => {
+          void loadUsers();
+        }, 3000);
+        setTimeout(() => {
+          void loadUsers();
+        }, 8000);
+      } else if (res.ok) {
         setMsg(`FTP user '${data.user.username}' created and chrooted to ${data.user.home_dir}.`);
         setUsername('');
         setPassword('');
