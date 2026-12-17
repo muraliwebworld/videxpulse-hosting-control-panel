@@ -35,6 +35,8 @@ export function NativeAppsView({ onJobStarted }: { onJobStarted?: () => void }) 
   const [msg, setMsg] = useState('');
   const [logTarget, setLogTarget] = useState<string | null>(null);
   const [logText, setLogText] = useState('');
+  const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   const loadApps = async () => {
     const [aRes, rRes] = await Promise.all([
@@ -122,6 +124,25 @@ export function NativeAppsView({ onJobStarted }: { onJobStarted?: () => void }) 
     if (res.ok) {
       setMsg(`App '${appName}' ${action} executed.`);
       await loadApps();
+    }
+  };
+
+  const confirmDeleteApp = async () => {
+    if (!deleteTarget) return;
+    setDeleting(true);
+    try {
+      const res = await apiFetch(`/api/v1/native-apps/${encodeURIComponent(deleteTarget)}`, { method: 'DELETE' });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        setMsg(`Deleted native app '${deleteTarget}' and its systemd service & files.`);
+        setDeleteTarget(null);
+        await loadApps();
+      } else {
+        setMsg(`Error: ${data.error || 'Failed to delete native app'}`);
+        setDeleteTarget(null);
+      }
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -370,12 +391,55 @@ export function NativeAppsView({ onJobStarted }: { onJobStarted?: () => void }) 
                     <Square className="w-3 h-3" />
                     <span>Stop</span>
                   </button>
+                  <button
+                    onClick={() => setDeleteTarget(a.name)}
+                    className="flex items-center gap-1 px-2.5 py-1 rounded bg-rose-950/60 hover:bg-rose-900/60 border border-rose-500/30 text-rose-300"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    <span>Delete</span>
+                  </button>
                 </div>
               </div>
             ))
           )}
         </div>
       </div>
+
+      {deleteTarget && (
+        <div className="fixed inset-0 bg-black/70 flex items-center justify-center p-4 z-50">
+          <div className="bg-slate-900 border border-slate-800 rounded-xl w-full max-w-md p-5 space-y-4 text-xs">
+            <div className="flex items-center justify-between text-white font-semibold text-sm">
+              <span className="flex items-center gap-2">
+                <Trash2 className="w-4 h-4 text-rose-400" />
+                <span>Delete Native App — {deleteTarget}</span>
+              </span>
+              <button onClick={() => setDeleteTarget(null)} className="text-slate-400 hover:text-white">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-slate-300 leading-relaxed">
+              This will stop and remove the <code className="text-indigo-300">videxpulse-app-{deleteTarget}.service</code> systemd unit, clear its logs, and permanently delete <code className="text-rose-300">/var/www/{deleteTarget}</code>.
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDeleteTarget(null)}
+                className="px-3 py-1.5 rounded bg-slate-800 text-slate-200"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={confirmDeleteApp}
+                className="px-4 py-1.5 rounded bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white font-medium"
+              >
+                {deleting ? 'Deleting...' : 'Delete App & Files'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {logTarget && (
         <div className="fixed inset-0 bg-black/70 flex items-center justify-center p-4 z-50">

@@ -63,6 +63,7 @@ export function SitesView() {
   const [newRuleSource, setNewRuleSource] = useState('/old-path');
   const [newRuleTarget, setNewRuleTarget] = useState('https://example.com/new-path');
   const [settingsDomain, setSettingsDomain] = useState<string | null>(null);
+  const [settingsError, setSettingsError] = useState<string | null>(null);
   const [siteSettings, setSiteSettings] = useState({
     client_max_body: '100M',
     proxy_read_timeout: '300s',
@@ -256,6 +257,7 @@ export function SitesView() {
 
   const openSettingsModal = async (targetDomain: string) => {
     setSettingsDomain(targetDomain);
+    setSettingsError(null);
     const res = await apiFetch(`/api/v1/sites/${encodeURIComponent(targetDomain)}/settings`);
     if (res.ok) {
       const data = await res.json();
@@ -266,14 +268,46 @@ export function SitesView() {
   const saveSiteSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!settingsDomain) return;
+    setSettingsError(null);
     const res = await apiFetch(`/api/v1/sites/${encodeURIComponent(settingsDomain)}/settings`, {
       method: 'PUT',
       body: JSON.stringify(siteSettings),
     });
+    const data = await res.json().catch(() => ({}));
     if (res.ok) {
       setStatus(`Updated server settings for ${settingsDomain}`);
       setSettingsDomain(null);
+    } else {
+      setSettingsError(data.error || 'Failed to save server settings');
     }
+  };
+
+  const insertWordPressSubpathTemplate = () => {
+    const snippet = `# Route /management/ subpath to a deployed WordPress + Redis stack (adjust port e.g. 8081)
+location ^~ /management/ {
+    proxy_pass http://127.0.0.1:8081;
+    proxy_hide_header X-Frame-Options;
+    proxy_hide_header Content-Security-Policy;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    add_header X-Frame-Options "SAMEORIGIN" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+}
+
+location ^~ /management/wp-json/ {
+    proxy_pass http://127.0.0.1:8081;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}`;
+    setSiteSettings((prev) => ({
+      ...prev,
+      custom_directives: prev.custom_directives ? `${prev.custom_directives}\n\n${snippet}` : snippet,
+    }));
   };
 
   return (
@@ -564,13 +598,23 @@ export function SitesView() {
 
       {settingsDomain && (
         <div className="fixed inset-0 bg-black/70 flex items-center justify-center p-4 z-50">
-          <form onSubmit={saveSiteSettings} className="bg-slate-900 border border-slate-800 rounded-xl w-full max-w-2xl p-5 space-y-4 text-xs max-h-[85vh] overflow-y-auto">
+          <form onSubmit={saveSiteSettings} className="bg-slate-900 border border-slate-800 rounded-xl w-full max-w-4xl p-5 space-y-4 text-xs max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between text-white font-semibold">
               <span>Nginx &amp; Apache Settings — {settingsDomain}</span>
               <button type="button" onClick={() => setSettingsDomain(null)} className="text-slate-400 hover:text-white">
                 <X className="w-4 h-4" />
               </button>
             </div>
+            {sites.find((s) => s.domain === settingsDomain)?.proxy_engine === 'caddy' && (
+              <div className="px-3 py-2 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-300">
+                This domain currently uses <strong>Caddy</strong>. Additional Nginx Directives only apply when the domain&apos;s Proxy Engine is set to <strong>Nginx</strong> (switch engine in Websites &amp; Proxy above).
+              </div>
+            )}
+            {settingsError && (
+              <div className="px-3 py-2 rounded-lg bg-rose-950/50 border border-rose-500/30 text-rose-300 font-mono">
+                {settingsError}
+              </div>
+            )}
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div>
                 <label className="block text-slate-400 mb-1">Max Upload Size</label>
@@ -630,19 +674,32 @@ export function SitesView() {
               </label>
             </div>
             <div>
-              <label className="block text-slate-400 mb-1">Additional Nginx Directives</label>
+              <div className="flex items-center justify-between mb-1">
+                <label className="block text-slate-400">
+                  Additional Nginx Directives (supports <code className="text-indigo-300">location</code>, <code className="text-indigo-300">proxy_pass</code>, <code className="text-indigo-300">add_header</code>, <code className="text-indigo-300">proxy_hide_header</code>; validated with <code className="text-indigo-300">nginx -t</code>)
+                </label>
+                <button
+                  type="button"
+                  onClick={insertWordPressSubpathTemplate}
+                  className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-[11px] text-indigo-300"
+                >
+                  + WordPress Subpath (/management/) Template
+                </button>
+              </div>
               <textarea
-                rows={4}
+                rows={10}
                 value={siteSettings.custom_directives}
                 onChange={(e) => setSiteSettings({ ...siteSettings, custom_directives: e.target.value })}
-                placeholder="# e.g. add_header Cache-Control 'public, max-age=3600';"
+                placeholder="# e.g. location ^~ /management/ { proxy_pass http://127.0.0.1:8081; ... }"
                 className="w-full p-2.5 rounded bg-slate-950 border border-slate-800 font-mono text-white"
               />
             </div>
             <div>
-              <label className="block text-slate-400 mb-1">Additional Apache Directives</label>
+              <label className="block text-slate-400 mb-1">
+                Additional Apache Directives (synced to <code className="text-indigo-300">.htaccess</code> for matching WordPress stacks / native apps)
+              </label>
               <textarea
-                rows={3}
+                rows={5}
                 value={siteSettings.apache_directives}
                 onChange={(e) => setSiteSettings({ ...siteSettings, apache_directives: e.target.value })}
                 placeholder="# e.g. Header set X-Frame-Options SAMEORIGIN"

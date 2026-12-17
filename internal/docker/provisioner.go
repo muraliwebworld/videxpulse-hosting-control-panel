@@ -28,6 +28,7 @@ const (
 	TemplateQdrant    StackTemplate = "qdrant"
 	TemplateWordPress  StackTemplate = "wordpress"
 	TemplatePhpMyAdmin StackTemplate = "phpmyadmin"
+	TemplateMariaDB    StackTemplate = "mariadb"
 	TemplateCustom     StackTemplate = "custom"
 )
 
@@ -114,6 +115,8 @@ func (p *Provisioner) prepareStack(req DeployRequest) (string, string, error) {
 			req.HostPort = 6333
 		case TemplatePhpMyAdmin:
 			req.HostPort = 8088
+		case TemplateMariaDB:
+			req.HostPort = 3306
 		default:
 			req.HostPort = 8081
 		}
@@ -123,13 +126,17 @@ func (p *Provisioner) prepareStack(req DeployRequest) (string, string, error) {
 	}
 
 	cleanName := sanitizeName(req.Name)
-	dbName := strings.TrimSpace(req.DBName)
-	if dbName == "" {
-		dbName = "wp_" + cleanName
-	}
-	dbUser := strings.TrimSpace(req.DBUser)
-	if dbUser == "" {
-		dbUser = "wp_" + cleanName
+	dbName := ""
+	dbUser := ""
+	if req.Template == TemplateWordPress {
+		dbName = strings.TrimSpace(req.DBName)
+		if dbName == "" {
+			dbName = "wp_" + cleanName
+		}
+		dbUser = strings.TrimSpace(req.DBUser)
+		if dbUser == "" {
+			dbUser = "wp_" + cleanName
+		}
 	}
 	dbPassword := strings.TrimSpace(req.DBPassword)
 	if dbPassword == "" {
@@ -490,6 +497,15 @@ func (p *Provisioner) DeleteStack(name string) error {
 	if _, err := os.Stat(composePath); err == nil {
 		_ = exec.Command("docker", "compose", "-f", composePath, "down", "--volumes", "--remove-orphans").Run()
 	}
+	// Clean up any orphaned containers if compose file was missing or project name differed
+	for _, cName := range []string{
+		cleanName + "-wordpress-1",
+		cleanName + "-db-1",
+		cleanName + "-redis-1",
+		"vxpanel_" + cleanName,
+	} {
+		_ = exec.Command("docker", "rm", "-f", cName).Run()
+	}
 	_ = os.RemoveAll(stackDir)
 
 	p.jobsMu.Lock()
@@ -713,6 +729,8 @@ func getComposeTemplate(t StackTemplate) (string, error) {
 		return wordPressComposeTemplate, nil
 	case TemplatePhpMyAdmin:
 		return phpMyAdminComposeTemplate, nil
+	case TemplateMariaDB:
+		return mariaDBComposeTemplate, nil
 	default:
 		return "", fmt.Errorf("unknown stack template: %s", t)
 	}
@@ -971,6 +989,32 @@ services:
       PMA_ARBITRARY: "1"
     networks:
       - videxpulse_net
+
+networks:
+  videxpulse_net:
+    external: true
+`
+
+const mariaDBComposeTemplate = `# Managed by VXPanel - Standalone MariaDB Server (for Native Apps, PHP, Joomla, & Custom DBs)
+services:
+  mariadb:
+    image: mariadb:lts
+    container_name: vxpanel_mariadb
+    restart: unless-stopped
+    command: --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci
+    ports:
+      - "127.0.0.1:3306:3306"
+    environment:
+      MARIADB_ROOT_PASSWORD: {{ .DBPassword }}
+    volumes:
+      - ./db_data:/var/lib/mysql
+    networks:
+      - videxpulse_net
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
 
 networks:
   videxpulse_net:

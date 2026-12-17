@@ -94,6 +94,28 @@ export function DatabasesView({
     }
   };
 
+  const deployMariaDB = async () => {
+    setBusy(true);
+    setMsg('');
+    try {
+      const res = await apiFetch('/api/v1/stacks/deploy', {
+        method: 'POST',
+        body: JSON.stringify({ name: 'mariadb', template: 'mariadb' }),
+      });
+      const data = await res.json();
+      if (res.status === 202 || res.ok) {
+        setMsg('Deploying standalone MariaDB Server (127.0.0.1:3306) in background...');
+        onDeployStarted?.();
+        setTimeout(() => void loadDatabases(), 5000);
+        setTimeout(() => void loadDatabases(), 12000);
+      } else {
+        setMsg(`Error: ${data.error}`);
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const launchPMA = async () => {
     setBusy(true);
     setMsg('');
@@ -239,6 +261,17 @@ export function DatabasesView({
             <RefreshCw className="w-3.5 h-3.5" />
             <span>Refresh</span>
           </button>
+
+          {containers.length === 0 && (
+            <button
+              onClick={deployMariaDB}
+              disabled={busy}
+              className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-medium text-white"
+            >
+              <Play className="w-3.5 h-3.5" />
+              <span>{busy ? 'Deploying...' : 'Deploy MariaDB Server'}</span>
+            </button>
+          )}
 
           {pmaRunning && pmaDomain ? (
             <a

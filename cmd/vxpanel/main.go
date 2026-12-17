@@ -50,7 +50,7 @@ import (
 )
 
 var (
-	Version   = "v1.0.8"
+	Version   = "v1.0.9"
 	Commit    = "dev"
 	BuildDate = "unknown"
 )
@@ -330,6 +330,7 @@ func (a *App) StartServer(jwtSecret string) {
 				// Native Apps & Runtime Versions mutations
 				r.Post("/native-apps", a.handleDeployNativeApp)
 				r.Post("/native-apps/{name}/{action}", a.handleControlNativeApp)
+				r.Delete("/native-apps/{name}", a.handleDeleteNativeApp)
 				r.Delete("/native-apps/{name}/logs", a.handleClearNativeAppLogs)
 				r.Post("/native-apps/runtimes/install", a.handleInstallRuntime)
 				r.Post("/native-apps/runtimes/uninstall", a.handleUninstallRuntime)
@@ -1845,6 +1846,10 @@ func (a *App) handleSaveSiteSettings(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid index_files"})
 		return
 	}
+	if strings.ContainsAny(s.CustomDirectives+s.ApacheDirectives, "\x00") {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "directives must not contain NUL bytes"})
+		return
+	}
 	lowerDir := strings.ToLower(s.CustomDirectives + "\n" + s.ApacheDirectives)
 	for _, forbidden := range []string{"include ", "include\t", "load_module", "lua_", "perl_"} {
 		if strings.Contains(lowerDir, forbidden) {
@@ -1858,8 +1863,57 @@ func (a *App) handleSaveSiteSettings(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	a.syncApacheDirectives(domain, s.ApacheDirectives)
 	db.RecordAudit(a.DB, auth.ActorFromContext(r), "site.settings.save", domain, "")
 	writeJSON(w, http.StatusOK, map[string]string{"status": "saved"})
+}
+
+func (a *App) syncApacheDirectives(domain, directives string) {
+	directives = strings.TrimSpace(directives)
+	// Locate matching WordPress stack wp_content or native app root for this domain
+	var targetDirs []string
+	var stackName string
+	if err := a.DB.QueryRow(`SELECT name FROM stacks WHERE domain = ? LIMIT 1`, domain).Scan(&stackName); err == nil && stackName != "" && !strings.Contains(stackName, "..") && !strings.ContainsAny(stackName, "/\\") {
+		targetDirs = append(targetDirs, filepath.Join(getEnv("VXPANEL_DATA_DIR", "/var/lib/vxpanel"), "stacks", stackName, "wp_content"))
+	}
+	var appName string
+	if err := a.DB.QueryRow(`SELECT name FROM native_apps WHERE domain = ? LIMIT 1`, domain).Scan(&appName); err == nil && appName != "" && !strings.Contains(appName, "..") && !strings.ContainsAny(appName, "/\\") {
+		targetDirs = append(targetDirs, filepath.Join("/var/www", appName))
+	}
+	if len(targetDirs) == 0 {
+		return
+	}
+	const beginMarker = "# BEGIN VidexPulse Apache Directives"
+	const endMarker = "# END VidexPulse Apache Directives"
+	for _, dir := range targetDirs {
+		if st, err := os.Stat(dir); err != nil || !st.IsDir() {
+			continue
+		}
+		htPath := filepath.Join(dir, ".htaccess")
+		existingBytes, _ := os.ReadFile(htPath)
+		existing := string(existingBytes)
+		// Strip previous managed block if present
+		if start := strings.Index(existing, beginMarker); start >= 0 {
+			if end := strings.Index(existing[start:], endMarker); end >= 0 {
+				after := start + end + len(endMarker)
+				existing = strings.TrimSpace(existing[:start] + existing[after:])
+			}
+		}
+		var out string
+		if directives != "" {
+			block := beginMarker + "\n" + directives + "\n" + endMarker
+			if existing != "" {
+				out = block + "\n\n" + existing + "\n"
+			} else {
+				out = block + "\n"
+			}
+		} else if existing != "" {
+			out = existing + "\n"
+		}
+		if out != "" {
+			_ = os.WriteFile(htPath, []byte(out), 0644)
+		}
+	}
 }
 
 func (a *App) handleGetWebServerSettings(w http.ResponseWriter, r *http.Request) {
@@ -2361,7 +2415,7 @@ func (a *App) handleListDatabases(w http.ResponseWriter, r *http.Request) {
 	}
 	stackByDB := map[string]stackDBMeta{}
 	var allStackDBs []stackDBMeta
-	if sRows, sErr := a.DB.Query(`SELECT name, db_name, db_user, template FROM stacks WHERE db_name != ''`); sErr == nil {
+	if sRows, sErr := a.DB.Query(`SELECT name, db_name, db_user, template FROM stacks WHERE template = 'wordpress' AND db_name != ''`); sErr == nil {
 		for sRows.Next() {
 			var m stackDBMeta
 			if sRows.Scan(&m.Name, &m.DBName, &m.User, &m.Template) == nil {
@@ -2725,6 +2779,16 @@ func (a *App) handleControlNativeApp(w http.ResponseWriter, r *http.Request) {
 	}
 	db.RecordAudit(a.DB, auth.ActorFromContext(r), "native_app."+action, name, "")
 	writeJSON(w, http.StatusOK, map[string]string{"status": action})
+}
+
+func (a *App) handleDeleteNativeApp(w http.ResponseWriter, r *http.Request) {
+	name := chi.URLParam(r, "name")
+	if err := apps.DeleteNativeApp(a.DB, name); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "native_app.delete", name, "")
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted", "name": name})
 }
 
 func (a *App) handleNativeAppLogs(w http.ResponseWriter, r *http.Request) {
