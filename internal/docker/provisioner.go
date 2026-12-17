@@ -15,6 +15,8 @@ import (
 	"sync"
 	"text/template"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 type StackTemplate string
@@ -1015,29 +1017,62 @@ func validateGitURL(raw string) error {
 }
 
 func validateComposeSecurity(yamlText string) error {
-	lower := strings.ToLower(yamlText)
-	forbiddenLines := []string{
-		"privileged: true",
-		"network_mode: host",
-		"network_mode: \"host\"",
-		"network_mode: 'host'",
-		"pid: host",
-		"pid: \"host\"",
-		"pid: 'host'",
+	var doc struct {
+		Services map[string]struct {
+			Privileged  any      `yaml:"privileged"`
+			NetworkMode string   `yaml:"network_mode"`
+			Pid         string   `yaml:"pid"`
+			CapAdd      []string `yaml:"cap_add"`
+			Volumes     []any    `yaml:"volumes"`
+		} `yaml:"services"`
 	}
-	for _, pat := range forbiddenLines {
-		if strings.Contains(lower, pat) {
-			return fmt.Errorf("docker-compose rejected: '%s' is not permitted", pat)
+	if err := yaml.Unmarshal([]byte(yamlText), &doc); err != nil {
+		return fmt.Errorf("invalid docker-compose YAML: %w", err)
+	}
+	for name, svc := range doc.Services {
+		switch v := svc.Privileged.(type) {
+		case bool:
+			if v {
+				return fmt.Errorf("docker-compose rejected: service %q privileged mode is not permitted", name)
+			}
+		case string:
+			s := strings.ToLower(strings.TrimSpace(v))
+			if s == "true" || s == "yes" || s == "1" {
+				return fmt.Errorf("docker-compose rejected: service %q privileged mode is not permitted", name)
+			}
+		case int:
+			if v != 0 {
+				return fmt.Errorf("docker-compose rejected: service %q privileged mode is not permitted", name)
+			}
 		}
-	}
-	for _, capPat := range []string{"- all", "cap_add: [all]", "sys_admin"} {
-		if strings.Contains(lower, capPat) {
-			return fmt.Errorf("docker-compose rejected: elevated Linux capabilities (%s) are not permitted", capPat)
+		if strings.EqualFold(strings.TrimSpace(svc.NetworkMode), "host") {
+			return fmt.Errorf("docker-compose rejected: service %q host networking is not permitted", name)
 		}
-	}
-	for _, hostMount := range []string{"/:/", "/etc:", "/proc:", "/sys:", "/var/run/docker.sock:"} {
-		if strings.Contains(lower, hostMount) {
-			return fmt.Errorf("docker-compose rejected: sensitive host bind mount '%s' is not permitted", hostMount)
+		if strings.EqualFold(strings.TrimSpace(svc.Pid), "host") {
+			return fmt.Errorf("docker-compose rejected: service %q host PID namespace is not permitted", name)
+		}
+		for _, c := range svc.CapAdd {
+			if strings.EqualFold(strings.TrimSpace(c), "ALL") || strings.EqualFold(strings.TrimSpace(c), "SYS_ADMIN") {
+				return fmt.Errorf("docker-compose rejected: service %q capability %q is not permitted", name, c)
+			}
+		}
+		for _, vol := range svc.Volumes {
+			src := ""
+			switch tv := vol.(type) {
+			case string:
+				src = strings.SplitN(tv, ":", 2)[0]
+			case map[string]any:
+				if s, ok := tv["source"].(string); ok {
+					src = s
+				}
+			}
+			src = strings.TrimSpace(src)
+			if src == "/" || src == "/etc" || strings.HasPrefix(src, "/etc/") ||
+				src == "/proc" || strings.HasPrefix(src, "/proc/") ||
+				src == "/sys" || strings.HasPrefix(src, "/sys/") ||
+				strings.HasSuffix(src, "docker.sock") {
+				return fmt.Errorf("docker-compose rejected: service %q sensitive host mount %q is not permitted", name, src)
+			}
 		}
 	}
 	return nil

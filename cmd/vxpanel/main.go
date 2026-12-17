@@ -981,6 +981,10 @@ func (a *App) handleToggleSiteWAF(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
 		return
 	}
+	if err := a.applySiteWithRules(domain); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
 	db.RecordAudit(a.DB, auth.ActorFromContext(r), "site.waf", domain, fmt.Sprintf("enabled=%v", req.Enabled))
 	writeJSON(w, http.StatusOK, map[string]any{"domain": domain, "waf_enabled": req.Enabled})
 }
@@ -1274,12 +1278,30 @@ func (a *App) handleUpdateSSH(w http.ResponseWriter, r *http.Request) {
 func (a *App) handleGetBackupConfig(w http.ResponseWriter, r *http.Request) {
 	cfg, err := a.Backup.LoadConfig()
 	if err != nil {
-		writeJSON(w, http.StatusOK, backup.S3Config{IntervalHours: 24, Region: "us-east-1"})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"interval_hours":        24,
+			"region":                "us-east-1",
+			"has_secret_access_key": false,
+			"has_encryption_secret": false,
+		})
 		return
 	}
+	hasSecret := cfg.SecretAccessKey != ""
+	hasEnc := cfg.EncryptionSecret != ""
 	cfg.SecretAccessKey = ""
 	cfg.EncryptionSecret = ""
-	writeJSON(w, http.StatusOK, cfg)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"endpoint":              cfg.Endpoint,
+		"region":                cfg.Region,
+		"bucket":                cfg.Bucket,
+		"access_key_id":         cfg.AccessKeyID,
+		"secret_access_key":     "",
+		"encryption_secret":     "",
+		"interval_hours":        cfg.IntervalHours,
+		"enabled":               cfg.Enabled,
+		"has_secret_access_key": hasSecret,
+		"has_encryption_secret": hasEnc,
+	})
 }
 
 func (a *App) handleSaveBackupConfig(w http.ResponseWriter, r *http.Request) {

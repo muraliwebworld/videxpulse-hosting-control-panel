@@ -387,6 +387,14 @@ EOF
   local server_ip
   server_ip="$(curl -fsSL -4 https://ifconfig.me || hostname -I | awk '{print $1}')"
 
+  local creds_file="${CONFIG_DIR}/initial-credentials.txt"
+  cat > "${creds_file}" <<EOF
+VXPANEL_ADMIN_USER=admin
+VXPANEL_ADMIN_PASS=${admin_pass}
+VXPANEL_API_TOKEN=${api_token}
+EOF
+  chmod 600 "${creds_file}"
+
   echo ""
   echo -e "${GREEN}==================================================================${NC}"
   echo -e "${GREEN}  VXPanel (Videxpulse Web Panel) Bootstrap Complete!${NC}"
@@ -396,8 +404,7 @@ EOF
   echo -e "  Default Proxy  : Caddy (Nginx installed: ${INSTALL_NGINX})"
   echo -e "  Security Stack : CrowdSec IPS + Kernel Sysctl + Host Firewall"
   echo -e "  Config File    : ${CONFIG_DIR}/config.env"
-  echo -e "  Admin Password : ${YELLOW}${admin_pass}${NC} (Run 'vxpanel reset-password <pass>' to change)"
-  echo -e "  API Token      : ${YELLOW}${api_token}${NC}"
+  echo -e "  Credentials    : ${YELLOW}${creds_file}${NC} (mode 0600 — read & delete after login)"
   echo -e "${GREEN}==================================================================${NC}"
 }
 

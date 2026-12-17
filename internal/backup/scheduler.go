@@ -61,6 +61,16 @@ func NewScheduler(db *sql.DB, bus *events.Bus, workDir string) *Scheduler {
 
 // SaveConfig persists backup settings in SQLite settings table with sensitive secrets sealed at rest.
 func (s *Scheduler) SaveConfig(cfg S3Config) error {
+	if cfg.SecretAccessKey == "" || cfg.EncryptionSecret == "" {
+		if existing, err := s.LoadConfig(); err == nil {
+			if cfg.SecretAccessKey == "" {
+				cfg.SecretAccessKey = existing.SecretAccessKey
+			}
+			if cfg.EncryptionSecret == "" {
+				cfg.EncryptionSecret = existing.EncryptionSecret
+			}
+		}
+	}
 	if len(s.SealKey) == 32 {
 		if v, err := vxcrypto.Seal(s.SealKey, cfg.SecretAccessKey); err == nil {
 			cfg.SecretAccessKey = v

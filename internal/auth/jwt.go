@@ -365,7 +365,6 @@ func (m *Manager) Handle2FAVerify(w http.ResponseWriter, r *http.Request) {
 	})
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"token":      accessToken,
 		"expires_in": 86400,
 		"user": map[string]any{
 			"id":           claims.UserID,

@@ -9,6 +9,8 @@ export function BackupsView() {
   const [accessKeyId, setAccessKeyId] = useState('');
   const [secretAccessKey, setSecretAccessKey] = useState('');
   const [encryptionSecret, setEncryptionSecret] = useState('');
+  const [hasSecretAccessKey, setHasSecretAccessKey] = useState(false);
+  const [hasEncryptionSecret, setHasEncryptionSecret] = useState(false);
   const [intervalHours, setIntervalHours] = useState(24);
   const [enabled, setEnabled] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
@@ -25,6 +27,8 @@ export function BackupsView() {
           setAccessKeyId(d.access_key_id || '');
           setIntervalHours(d.interval_hours || 24);
           setEnabled(!!d.enabled);
+          setHasSecretAccessKey(!!d.has_secret_access_key);
+          setHasEncryptionSecret(!!d.has_encryption_secret);
         }
       })
       .catch(() => {});
@@ -49,6 +53,12 @@ export function BackupsView() {
       body: JSON.stringify(payload),
     });
     const data = await res.json();
+    if (res.ok) {
+      if (secretAccessKey) setHasSecretAccessKey(true);
+      if (encryptionSecret) setHasEncryptionSecret(true);
+      setSecretAccessKey('');
+      setEncryptionSecret('');
+    }
     setMsg(res.ok ? 'Backup schedule & S3 settings saved.' : `Error: ${data.error}`);
   };
 
@@ -131,7 +141,7 @@ export function BackupsView() {
             <label className="block text-slate-400 mb-1">Secret Access Key</label>
             <input
               type="password"
-              placeholder="••••••••••••••••"
+              placeholder={hasSecretAccessKey ? '•••••••• (saved — leave blank to keep)' : '••••••••••••••••'}
               value={secretAccessKey}
               onChange={(e) => setSecretAccessKey(e.target.value)}
               className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-white"
@@ -143,7 +153,7 @@ export function BackupsView() {
           <label className="block text-slate-400 mb-1">AES-256-GCM Encryption Passphrase</label>
           <input
             type="password"
-            placeholder="Used to encrypt/decrypt backups locally"
+            placeholder={hasEncryptionSecret ? '•••••••• (saved — leave blank to keep)' : 'Used to encrypt/decrypt backups locally'}
             value={encryptionSecret}
             onChange={(e) => setEncryptionSecret(e.target.value)}
             className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-white"

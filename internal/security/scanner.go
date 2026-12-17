@@ -1,11 +1,19 @@
 package security
 
 import (
+	"archive/tar"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -183,14 +191,105 @@ func truncate(s string, maxRunes int) string {
 	return string(runes[:maxRunes]) + "..."
 }
 
-// InstallTrivy installs the official Aqua Security Trivy binary into /usr/local/bin.
+// InstallTrivy installs a pinned Aqua Security Trivy release into /usr/local/bin with SHA-256 verification.
 func InstallTrivy() error {
 	if IsTrivyInstalled() {
 		return nil
 	}
-	cmd := exec.Command("sh", "-c", "curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("install trivy failed: %w (%s)", err, strings.TrimSpace(string(out)))
+	const trivyVer = "0.69.3"
+	arch := "64bit"
+	if runtime.GOARCH == "arm64" {
+		arch = "ARM64"
 	}
-	return nil
+	tarName := fmt.Sprintf("trivy_%s_Linux-%s.tar.gz", trivyVer, arch)
+	baseURL := fmt.Sprintf("https://github.com/aquasecurity/trivy/releases/download/v%s", trivyVer)
+	client := &http.Client{Timeout: 120 * time.Second}
+
+	csResp, err := client.Get(fmt.Sprintf("%s/trivy_%s_checksums.txt", baseURL, trivyVer))
+	if err != nil {
+		return fmt.Errorf("download trivy checksums: %w", err)
+	}
+	defer csResp.Body.Close()
+	if csResp.StatusCode != http.StatusOK {
+		return fmt.Errorf("trivy checksums returned HTTP %d", csResp.StatusCode)
+	}
+	csBody, err := io.ReadAll(io.LimitReader(csResp.Body, 1<<20))
+	if err != nil {
+		return fmt.Errorf("read trivy checksums: %w", err)
+	}
+	expectedSHA := ""
+	for _, line := range strings.Split(string(csBody), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && filepath.Base(fields[1]) == tarName {
+			expectedSHA = strings.ToLower(fields[0])
+			break
+		}
+	}
+	if len(expectedSHA) != 64 {
+		return fmt.Errorf("expected SHA-256 for %s not found in checksums", tarName)
+	}
+
+	resp, err := client.Get(baseURL + "/" + tarName)
+	if err != nil {
+		return fmt.Errorf("download trivy archive: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("trivy archive returned HTTP %d", resp.StatusCode)
+	}
+
+	tmpTar, err := os.CreateTemp("", "trivy-*.tar.gz")
+	if err != nil {
+		return fmt.Errorf("create temp file: %w", err)
+	}
+	tmpTarPath := tmpTar.Name()
+	defer os.Remove(tmpTarPath)
+
+	hasher := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(tmpTar, hasher), resp.Body); err != nil {
+		tmpTar.Close()
+		return fmt.Errorf("write trivy archive: %w", err)
+	}
+	tmpTar.Close()
+
+	gotSHA := hex.EncodeToString(hasher.Sum(nil))
+	if !strings.EqualFold(gotSHA, expectedSHA) {
+		return fmt.Errorf("trivy SHA-256 mismatch (expected %s, got %s)", expectedSHA, gotSHA)
+	}
+
+	f, err := os.Open(tmpTarPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		return err
+	}
+	defer gz.Close()
+	tr := tar.NewReader(gz)
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		if filepath.Base(hdr.Name) == "trivy" && hdr.Typeflag == tar.TypeReg {
+			tmpBin := "/usr/local/bin/trivy.new"
+			out, err := os.OpenFile(tmpBin, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0755)
+			if err != nil {
+				return err
+			}
+			if _, err := io.Copy(out, io.LimitReader(tr, 256<<20)); err != nil {
+				out.Close()
+				_ = os.Remove(tmpBin)
+				return err
+			}
+			out.Close()
+			return os.Rename(tmpBin, "/usr/local/bin/trivy")
+		}
+	}
+	return fmt.Errorf("trivy binary not found in archive")
 }
