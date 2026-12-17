@@ -17,6 +17,8 @@ interface RuntimeInfo {
   language: 'php' | 'nodejs';
   version: string;
   latest_patch: string;
+  installed_version?: string;
+  upgrade_available?: boolean;
   installed: boolean;
   active: boolean;
 }
@@ -127,6 +129,21 @@ export function NativeAppsView({ onJobStarted }: { onJobStarted?: () => void }) 
     }
   };
 
+  const changeAppRuntime = async (appName: string, runtimeVersion: string) => {
+    setMsg('');
+    const res = await apiFetch(`/api/v1/native-apps/${encodeURIComponent(appName)}/runtime`, {
+      method: 'POST',
+      body: JSON.stringify({ runtime_version: runtimeVersion }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) {
+      setMsg(`Updated '${appName}' runtime to ${runtimeVersion || 'System Default'} and restarted service.`);
+      await loadApps();
+    } else {
+      setMsg(`Error: ${data.error || res.statusText}`);
+    }
+  };
+
   const confirmDeleteApp = async () => {
     if (!deleteTarget) return;
     setDeleting(true);
@@ -169,7 +186,7 @@ export function NativeAppsView({ onJobStarted }: { onJobStarted?: () => void }) 
       <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h3 className="text-sm font-semibold text-white">Runtime Versions (PHP 8.2–Latest &amp; Node.js up to Latest)</h3>
+            <h3 className="text-sm font-semibold text-white">Runtime Versions (PHP 8.3–Latest &amp; Node.js up to Latest)</h3>
             <p className="text-[11px] text-slate-400">
               Install multiple PHP and Node.js versions directly on the host for Native Apps.
             </p>
@@ -203,13 +220,26 @@ export function NativeAppsView({ onJobStarted }: { onJobStarted?: () => void }) 
                       }`}
                     >
                       <span className="font-mono font-medium">
-                        {lang === 'php' ? `PHP ${r.version}` : `v${r.latest_patch || r.version}`}
+                        {lang === 'php'
+                          ? `PHP ${r.installed && r.installed_version ? r.installed_version : r.latest_patch || r.version}`
+                          : `v${r.installed && r.installed_version ? r.installed_version : r.latest_patch || r.version}`}
                       </span>
                       {r.installed ? (
                         <>
                           <span className="text-[10px] text-emerald-400">
                             {r.active ? 'Active' : 'Installed'}
                           </span>
+                          {r.upgrade_available && (
+                            <button
+                              type="button"
+                              onClick={() => installRuntime(r.language, r.version)}
+                              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/40 border border-amber-500/40 text-amber-300 text-[10px]"
+                              title={`Upgrade ${r.language.toUpperCase()} ${r.installed_version} to latest ${r.latest_patch}`}
+                            >
+                              <Download className="w-2.5 h-2.5" />
+                              <span>Upgrade → {r.latest_patch}</span>
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => uninstallRuntime(r.language, r.version)}
@@ -352,6 +382,23 @@ export function NativeAppsView({ onJobStarted }: { onJobStarted?: () => void }) 
                   <span className="px-2 py-0.5 rounded-full bg-slate-800 text-indigo-300 uppercase text-[10px]">
                     {a.runtime}
                   </span>
+                  {a.runtime !== 'static' && (
+                    <select
+                      value={a.runtime_version || ''}
+                      onChange={(e) => changeAppRuntime(a.name, e.target.value)}
+                      title="Select compatible runtime version for this website"
+                      className="px-2 py-0.5 rounded bg-slate-950 border border-slate-700 text-slate-200 text-[11px]"
+                    >
+                      <option value="">System Default</option>
+                      {runtimes
+                        .filter((r) => r.installed && r.language === (a.runtime === 'nodejs' ? 'nodejs' : 'php'))
+                        .map((r) => (
+                          <option key={r.version} value={r.version}>
+                            {r.language === 'php' ? `PHP ${r.latest_patch}` : `Node v${r.latest_patch}`}
+                          </option>
+                        ))}
+                    </select>
+                  )}
                   <span className="font-mono text-slate-400">127.0.0.1:{a.port}</span>
                   <span className="text-slate-500 font-mono">{a.root_dir}</span>
                   <span

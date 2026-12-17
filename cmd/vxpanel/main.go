@@ -329,6 +329,7 @@ func (a *App) StartServer(jwtSecret string) {
 
 				// Native Apps & Runtime Versions mutations
 				r.Post("/native-apps", a.handleDeployNativeApp)
+				r.Post("/native-apps/{name}/runtime", a.handleUpdateNativeAppRuntime)
 				r.Post("/native-apps/{name}/{action}", a.handleControlNativeApp)
 				r.Delete("/native-apps/{name}", a.handleDeleteNativeApp)
 				r.Delete("/native-apps/{name}/logs", a.handleClearNativeAppLogs)
@@ -2858,6 +2859,24 @@ func (a *App) handleDeployNativeApp(w http.ResponseWriter, r *http.Request) {
 	}
 	db.RecordAudit(a.DB, auth.ActorFromContext(r), "native_app.deploy", rec.Name, rec.Runtime)
 	writeJSON(w, http.StatusOK, map[string]any{"status": "deployed", "app": rec})
+}
+
+func (a *App) handleUpdateNativeAppRuntime(w http.ResponseWriter, r *http.Request) {
+	name := chi.URLParam(r, "name")
+	var req struct {
+		RuntimeVersion string `json:"runtime_version"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
+		return
+	}
+	rec, err := apps.UpdateNativeAppRuntime(a.DB, name, req.RuntimeVersion)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "native_app.runtime", name, req.RuntimeVersion)
+	writeJSON(w, http.StatusOK, map[string]any{"status": "updated", "app": rec})
 }
 
 func (a *App) handleControlNativeApp(w http.ResponseWriter, r *http.Request) {

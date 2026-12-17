@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/muraliwebworld/vxpanel-web-panel/internal/osdriver"
@@ -63,8 +64,9 @@ func DeployNativeApp(db *sql.DB, driver osdriver.OSDriver, req NativeAppRequest)
 	extraPath := "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 	phpBin := "php"
 	if (req.Runtime == "php" || req.Runtime == "joomla") && rtVer != "" {
-		if _, err := os.Stat("/usr/bin/php" + rtVer); err == nil {
-			phpBin = "/usr/bin/php" + rtVer
+		if resolved := resolvePHPBinary(rtVer); resolved != "" {
+			phpBin = resolved
+			extraPath = filepath.Dir(resolved) + ":" + extraPath
 		}
 	}
 	if req.Runtime == "nodejs" && rtVer != "" {
@@ -94,8 +96,10 @@ func DeployNativeApp(db *sql.DB, driver osdriver.OSDriver, req NativeAppRequest)
 		}
 
 	case "joomla":
-		if _, err := exec.LookPath("php"); err != nil && req.InstallDeps {
-			_ = driver.InstallPackages("php-cli", "php-mysql", "php-xml", "php-mbstring", "php-curl", "php-zip", "unzip")
+		if phpBin == "php" {
+			if _, err := exec.LookPath("php"); err != nil && req.InstallDeps {
+				_ = driver.InstallPackages("php-cli", "php-mysql", "php-xml", "php-mbstring", "php-curl", "php-zip", "unzip")
+			}
 		}
 		indexFile := filepath.Join(rootDir, "index.php")
 		if _, err := os.Stat(indexFile); os.IsNotExist(err) {
@@ -110,8 +114,10 @@ func DeployNativeApp(db *sql.DB, driver osdriver.OSDriver, req NativeAppRequest)
 		}
 
 	case "php":
-		if _, err := exec.LookPath("php"); err != nil && req.InstallDeps {
-			_ = driver.InstallPackages("php-cli", "php-mysql", "php-xml", "php-mbstring", "php-curl")
+		if phpBin == "php" {
+			if _, err := exec.LookPath("php"); err != nil && req.InstallDeps {
+				_ = driver.InstallPackages("php-cli", "php-mysql", "php-xml", "php-mbstring", "php-curl")
+			}
 		}
 		indexFile := filepath.Join(rootDir, "index.php")
 		if _, err := os.Stat(indexFile); os.IsNotExist(err) {
@@ -134,31 +140,8 @@ func DeployNativeApp(db *sql.DB, driver osdriver.OSDriver, req NativeAppRequest)
 		return NativeAppRecord{}, fmt.Errorf("unsupported runtime: %s", req.Runtime)
 	}
 
-	unitName := "videxpulse-app-" + safeName + ".service"
-	unitContent := fmt.Sprintf(`[Unit]
-Description=VidexPulse Native App (%s)
-After=network.target
-
-[Service]
-Type=simple
-WorkingDirectory=%s
-Environment=PATH=%s
-Environment=PORT=%d
-Environment=NODE_ENV=production
-ExecStart=/bin/sh -c %q
-Restart=always
-RestartSec=3
-
-[Install]
-WantedBy=multi-user.target
-`, safeName, rootDir, extraPath, req.Port, startCmd)
-
-	if err := os.WriteFile(filepath.Join("/etc/systemd/system", unitName), []byte(unitContent), 0644); err != nil {
-		return NativeAppRecord{}, fmt.Errorf("write systemd unit: %w", err)
-	}
-	_ = exec.Command("systemctl", "daemon-reload").Run()
-	if out, err := exec.Command("systemctl", "enable", "--now", unitName).CombinedOutput(); err != nil {
-		return NativeAppRecord{}, fmt.Errorf("start %s failed: %w (%s)", unitName, err, strings.TrimSpace(string(out)))
+	if err := writeNativeAppUnit(safeName, rootDir, extraPath, req.Port, startCmd, false); err != nil {
+		return NativeAppRecord{}, err
 	}
 
 	_, err := db.Exec(`
@@ -268,4 +251,113 @@ func ClearNativeAppLogs(name string) error {
 func sanitizeAppName(name string) string {
 	r := strings.NewReplacer(" ", "-", "/", "-", "..", "-", "_", "-")
 	return strings.ToLower(strings.TrimSpace(r.Replace(name)))
+}
+
+func writeNativeAppUnit(safeName, rootDir, extraPath string, port int, startCmd string, restart bool) error {
+	unitName := "videxpulse-app-" + safeName + ".service"
+	unitContent := fmt.Sprintf(`[Unit]
+Description=VidexPulse Native App (%s)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=%s
+Environment=PATH=%s
+Environment=PORT=%d
+Environment=NODE_ENV=production
+ExecStart=/bin/sh -c %q
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+`, safeName, rootDir, extraPath, port, startCmd)
+
+	if err := os.WriteFile(filepath.Join("/etc/systemd/system", unitName), []byte(unitContent), 0644); err != nil {
+		return fmt.Errorf("write systemd unit: %w", err)
+	}
+	_ = exec.Command("systemctl", "daemon-reload").Run()
+	action := "enable"
+	args := []string{"enable", "--now", unitName}
+	if restart {
+		action = "restart"
+		args = []string{"restart", unitName}
+	}
+	if out, err := exec.Command("systemctl", args...).CombinedOutput(); err != nil {
+		return fmt.Errorf("%s %s failed: %w (%s)", action, unitName, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// UpdateNativeAppRuntime switches the compatible PHP or Node.js version for an existing
+// native app (website) and restarts its systemd service with the selected runtime binary.
+func UpdateNativeAppRuntime(db *sql.DB, name, runtimeVersion string) (NativeAppRecord, error) {
+	safeName := sanitizeAppName(name)
+	if safeName == "" {
+		return NativeAppRecord{}, fmt.Errorf("valid app name is required")
+	}
+	rtVer := strings.TrimSpace(runtimeVersion)
+
+	var rec NativeAppRecord
+	err := db.QueryRow(
+		`SELECT id, name, runtime, runtime_version, root_dir, port, start_cmd, status, created_at FROM native_apps WHERE name = ?`,
+		safeName,
+	).Scan(&rec.ID, &rec.Name, &rec.Runtime, &rec.RuntimeVersion, &rec.RootDir, &rec.Port, &rec.StartCmd, &rec.Status, &rec.CreatedAt)
+	if err != nil {
+		return NativeAppRecord{}, fmt.Errorf("native app %q not found: %w", safeName, err)
+	}
+	if rec.Runtime == "static" {
+		return NativeAppRecord{}, fmt.Errorf("static apps do not use a PHP or Node.js runtime version")
+	}
+
+	extraPath := "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+	newStartCmd := rec.StartCmd
+
+	switch rec.Runtime {
+	case "php", "joomla":
+		phpBin := "php"
+		if rtVer != "" {
+			if !regexp.MustCompile(`^[89]\.\d+$`).MatchString(rtVer) {
+				return NativeAppRecord{}, fmt.Errorf("invalid PHP version: %s", rtVer)
+			}
+			resolved := resolvePHPBinary(rtVer)
+			if resolved == "" {
+				return NativeAppRecord{}, fmt.Errorf("PHP %s is not installed yet; install it from Runtime Versions first", rtVer)
+			}
+			phpBin = resolved
+			extraPath = filepath.Dir(resolved) + ":" + extraPath
+		}
+		// If start_cmd uses PHP's built-in server (-S 127.0.0.1:<port> -t <rootDir>), update binary path
+		if strings.Contains(newStartCmd, fmt.Sprintf("-S 127.0.0.1:%d", rec.Port)) {
+			newStartCmd = fmt.Sprintf("%s -S 127.0.0.1:%d -t %s", phpBin, rec.Port, rec.RootDir)
+		}
+	case "nodejs":
+		if rtVer != "" {
+			if !regexp.MustCompile(`^\d+(\.\d+){0,2}$`).MatchString(rtVer) {
+				return NativeAppRecord{}, fmt.Errorf("invalid Node.js version: %s", rtVer)
+			}
+			nodeBinDir := filepath.Join(nodeInstallBase, "v"+strings.Split(rtVer, ".")[0], "bin")
+			if _, sErr := os.Stat(nodeBinDir); sErr != nil {
+				return NativeAppRecord{}, fmt.Errorf("Node.js v%s is not installed yet; install it from Runtime Versions first", rtVer)
+			}
+			extraPath = nodeBinDir + ":" + extraPath
+		}
+	default:
+		return NativeAppRecord{}, fmt.Errorf("unsupported runtime: %s", rec.Runtime)
+	}
+
+	if err := writeNativeAppUnit(safeName, rec.RootDir, extraPath, rec.Port, newStartCmd, true); err != nil {
+		return NativeAppRecord{}, err
+	}
+
+	if _, err := db.Exec(
+		`UPDATE native_apps SET runtime_version = ?, start_cmd = ?, status = 'running' WHERE name = ?`,
+		rtVer, newStartCmd, safeName,
+	); err != nil {
+		return NativeAppRecord{}, fmt.Errorf("update native_apps: %w", err)
+	}
+	rec.RuntimeVersion = rtVer
+	rec.StartCmd = newStartCmd
+	rec.Status = "running"
+	return rec, nil
 }

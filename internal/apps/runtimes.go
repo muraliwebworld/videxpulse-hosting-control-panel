@@ -16,15 +16,74 @@ import (
 )
 
 type RuntimeInfo struct {
-	Language    string `json:"language"`     // "php" or "nodejs"
-	Version     string `json:"version"`      // e.g. "8.3", "8.6", "22", "26"
-	LatestPatch string `json:"latest_patch"` // e.g. "8.3.14", "26.14.0"
-	Installed   bool   `json:"installed"`
-	Active      bool   `json:"active"`
-	Path        string `json:"path,omitempty"`
+	Language         string `json:"language"`                    // "php" or "nodejs"
+	Version          string `json:"version"`                     // e.g. "8.3", "8.6", "22", "26"
+	LatestPatch      string `json:"latest_patch"`                // e.g. "8.5.14", "26.14.0"
+	InstalledVersion string `json:"installed_version,omitempty"` // e.g. "8.5.13", "26.13.0"
+	UpgradeAvailable bool   `json:"upgrade_available"`
+	Installed        bool   `json:"installed"`
+	Active           bool   `json:"active"`
+	Path             string `json:"path,omitempty"`
 }
 
-const nodeInstallBase = "/usr/local/vxpanel/node"
+// isOlderVersion returns true if installed semver is strictly less than latest semver.
+func isOlderVersion(installed, latest string) bool {
+	if installed == "" || latest == "" || installed == latest {
+		return false
+	}
+	parse := func(v string) []int {
+		v = strings.SplitN(strings.TrimPrefix(strings.TrimSpace(v), "v"), "-", 2)[0]
+		parts := strings.Split(v, ".")
+		nums := make([]int, len(parts))
+		for i, p := range parts {
+			nums[i], _ = strconv.Atoi(p)
+		}
+		return nums
+	}
+	a, b := parse(installed), parse(latest)
+	maxLen := len(a)
+	if len(b) > maxLen {
+		maxLen = len(b)
+	}
+	for i := 0; i < maxLen; i++ {
+		var ai, bi int
+		if i < len(a) {
+			ai = a[i]
+		}
+		if i < len(b) {
+			bi = b[i]
+		}
+		if ai < bi {
+			return true
+		}
+		if ai > bi {
+			return false
+		}
+	}
+	return false
+}
+
+const (
+	nodeInstallBase = "/usr/local/vxpanel/node"
+	phpInstallBase  = "/usr/local/vxpanel/php"
+)
+
+// resolvePHPBinary returns the isolated Plesk-style PHP CLI binary path if installed,
+// falling back to /usr/bin/php<version> if present on the host.
+func resolvePHPBinary(version string) string {
+	if version == "" {
+		return ""
+	}
+	isolated := filepath.Join(phpInstallBase, version, "bin", "php")
+	if _, err := os.Stat(isolated); err == nil {
+		return isolated
+	}
+	sysBin := "/usr/bin/php" + version
+	if _, err := os.Stat(sysBin); err == nil {
+		return sysBin
+	}
+	return ""
+}
 
 func ListRuntimes() []RuntimeInfo {
 	var out []RuntimeInfo
@@ -33,35 +92,90 @@ func ListRuntimes() []RuntimeInfo {
 	return out
 }
 
-func listPHPVersions() []RuntimeInfo {
-	// Baseline versions 8.2 through 8.6, plus any newer 8.x discovered from apt-cache / installed binaries
-	verSet := map[string]bool{"8.2": true, "8.3": true, "8.4": true, "8.5": true, "8.6": true}
-	re := regexp.MustCompile(`php(8\.\d+)-fpm`)
+func fetchLatestPHPReleases() map[string]string {
+	// Supported non-EOL PHP branches (8.2 removed as EOL)
+	latest := map[string]string{
+		"8.3": "8.3.38",
+		"8.4": "8.4.29",
+		"8.5": "8.5.14",
+		"8.6": "8.6.1",
+	}
+	client := &http.Client{Timeout: 4 * time.Second}
+	resp, err := client.Get("https://endoflife.date/api/php.json")
+	if err != nil {
+		return latest
+	}
+	defer resp.Body.Close()
 
-	if raw, err := exec.Command("apt-cache", "search", "^php8\\.[0-9]+-fpm$").Output(); err == nil {
+	var entries []struct {
+		Cycle  string `json:"cycle"`
+		Latest string `json:"latest"`
+		EOL    any    `json:"eol"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&entries); err != nil {
+		return latest
+	}
+	today := time.Now().UTC().Format("2006-01-02")
+	for _, e := range entries {
+		cycle := strings.TrimSpace(e.Cycle)
+		parts := strings.Split(cycle, ".")
+		if len(parts) != 2 {
+			continue
+		}
+		maj, err1 := strconv.Atoi(parts[0])
+		min, err2 := strconv.Atoi(parts[1])
+		if err1 != nil || err2 != nil || maj < 8 || (maj == 8 && min < 3) {
+			continue
+		}
+		// Skip cycles that are already EOL
+		if b, ok := e.EOL.(bool); ok && b {
+			continue
+		}
+		if s, ok := e.EOL.(string); ok && s != "" && s <= today {
+			continue
+		}
+		if strings.TrimSpace(e.Latest) != "" {
+			latest[cycle] = strings.TrimSpace(e.Latest)
+		}
+	}
+	return latest
+}
+
+func listPHPVersions() []RuntimeInfo {
+	latestMap := fetchLatestPHPReleases()
+	verSet := map[string]bool{}
+	for k := range latestMap {
+		verSet[k] = true
+	}
+	re := regexp.MustCompile(`php([89]\.\d+)-fpm`)
+
+	if raw, err := exec.Command("apt-cache", "search", "^php[89]\\.[0-9]+-fpm$").Output(); err == nil {
 		for _, m := range re.FindAllStringSubmatch(string(raw), -1) {
 			if len(m) > 1 {
 				verSet[m[1]] = true
 			}
 		}
 	}
-	if bins, err := filepath.Glob("/usr/bin/php8.*"); err == nil {
-		for _, b := range bins {
-			base := filepath.Base(b)
-			ver := strings.TrimPrefix(base, "php")
-			if strings.HasPrefix(ver, "8.") {
-				verSet[ver] = true
+	for _, pattern := range []string{"/usr/bin/php8.*", "/usr/bin/php9.*"} {
+		if bins, err := filepath.Glob(pattern); err == nil {
+			for _, b := range bins {
+				base := filepath.Base(b)
+				ver := strings.TrimPrefix(base, "php")
+				if strings.HasPrefix(ver, "8.") || strings.HasPrefix(ver, "9.") {
+					verSet[ver] = true
+				}
 			}
 		}
 	}
 
 	var versions []string
 	for v := range verSet {
-		// Filter out < 8.2
+		// Filter out EOL < 8.3
 		parts := strings.Split(v, ".")
 		if len(parts) == 2 {
+			maj, _ := strconv.Atoi(parts[0])
 			minor, _ := strconv.Atoi(parts[1])
-			if minor >= 2 {
+			if maj > 8 || (maj == 8 && minor >= 3) {
 				versions = append(versions, v)
 			}
 		}
@@ -69,6 +183,11 @@ func listPHPVersions() []RuntimeInfo {
 	sort.Slice(versions, func(i, j int) bool {
 		pi := strings.Split(versions[i], ".")
 		pj := strings.Split(versions[j], ".")
+		mai, _ := strconv.Atoi(pi[0])
+		maj, _ := strconv.Atoi(pj[0])
+		if mai != maj {
+			return mai < maj
+		}
 		mi, _ := strconv.Atoi(pi[1])
 		mj, _ := strconv.Atoi(pj[1])
 		return mi < mj
@@ -81,22 +200,30 @@ func listPHPVersions() []RuntimeInfo {
 
 	var list []RuntimeInfo
 	for _, v := range versions {
-		bin := "/usr/bin/php" + v
-		_, err := os.Stat(bin)
-		installed := err == nil
-		patch := v
+		bin := resolvePHPBinary(v)
+		installed := bin != ""
+		if bin == "" {
+			bin = filepath.Join(phpInstallBase, v, "bin", "php")
+		}
+		patch := latestMap[v]
+		if patch == "" {
+			patch = v
+		}
+		installedVer := ""
 		if installed {
 			if pOut, pErr := exec.Command(bin, "-r", "echo PHP_VERSION;").Output(); pErr == nil {
-				patch = strings.TrimSpace(string(pOut))
+				installedVer = strings.TrimSpace(string(pOut))
 			}
 		}
 		list = append(list, RuntimeInfo{
-			Language:    "php",
-			Version:     v,
-			LatestPatch: patch,
-			Installed:   installed,
-			Active:      installed && defaultVer == v,
-			Path:        bin,
+			Language:         "php",
+			Version:          v,
+			LatestPatch:      patch,
+			InstalledVersion: installedVer,
+			UpgradeAvailable: installed && isOlderVersion(installedVer, patch),
+			Installed:        installed,
+			Active:           installed && defaultVer == v,
+			Path:             bin,
 		})
 	}
 	return list
@@ -163,26 +290,30 @@ func listNodeVersions() []RuntimeInfo {
 		binPath := filepath.Join(nodeInstallBase, "v"+mStr, "bin", "node")
 		_, err := os.Stat(binPath)
 		installed := err == nil
+		installedVer := ""
 		isActive := false
 		if installed {
 			if out, nErr := exec.Command(binPath, "-v").Output(); nErr == nil {
-				verStr := strings.TrimPrefix(strings.TrimSpace(string(out)), "v")
-				if verStr == activeVer {
+				installedVer = strings.TrimPrefix(strings.TrimSpace(string(out)), "v")
+				if installedVer == activeVer {
 					isActive = true
 				}
 			}
 		} else if strings.HasPrefix(activeVer, mStr+".") {
 			installed = true
 			isActive = true
+			installedVer = activeVer
 			binPath, _ = exec.LookPath("node")
 		}
 		list = append(list, RuntimeInfo{
-			Language:    "nodejs",
-			Version:     mStr,
-			LatestPatch: latestMap[m],
-			Installed:   installed,
-			Active:      isActive,
-			Path:        binPath,
+			Language:         "nodejs",
+			Version:          mStr,
+			LatestPatch:      latestMap[m],
+			InstalledVersion: installedVer,
+			UpgradeAvailable: installed && isOlderVersion(installedVer, latestMap[m]),
+			Installed:        installed,
+			Active:           isActive,
+			Path:             binPath,
 		})
 	}
 	return list
@@ -194,21 +325,93 @@ func InstallRuntime(lang, version string) (string, error) {
 
 	switch lang {
 	case "php":
-		if !regexp.MustCompile(`^8\.\d+$`).MatchString(version) {
+		if !regexp.MustCompile(`^[89]\.\d+$`).MatchString(version) {
 			return "", fmt.Errorf("invalid PHP version: %s", version)
 		}
+		parts := strings.Split(version, ".")
+		maj, _ := strconv.Atoi(parts[0])
+		minor, _ := strconv.Atoi(parts[1])
+		if maj < 8 || (maj == 8 && minor < 3) {
+			return "", fmt.Errorf("PHP %s is end-of-life (EOL); please install PHP 8.3 or newer", version)
+		}
+
+		// Plesk-style isolated prefix installation under /usr/local/vxpanel/php/<version>/bin
+		// so every PHP version (8.3.x, 8.4.x, 8.5.x, 8.6.x, ...) runs side-by-side regardless
+		// of whether the OS distro repo (apt/ppa:ondrej/php/dnf) has published packages yet.
+		latestMap := fetchLatestPHPReleases()
+		exact := latestMap[version]
+		if exact == "" {
+			exact = version + ".0"
+		}
+		arch := "x86_64"
+		if runtime.GOARCH == "arm64" {
+			arch = "aarch64"
+		}
+		targetDir := filepath.Join(phpInstallBase, version)
+		binDir := filepath.Join(targetDir, "bin")
+		if err := os.MkdirAll(binDir, 0755); err != nil {
+			return "", fmt.Errorf("create PHP target dir: %w", err)
+		}
+
+		cliURL := fmt.Sprintf("https://dl.static-php.dev/static-php-cli/common/php-%s-cli-linux-%s.tar.gz", exact, arch)
+		fpmURL := fmt.Sprintf("https://dl.static-php.dev/static-php-cli/common/php-%s-fpm-linux-%s.tar.gz", exact, arch)
+
+		downloadExtract := func(dlURL, destDir string) error {
+			tmpTar, tErr := os.CreateTemp("", "vxpanel-php-*.tar.gz")
+			if tErr != nil {
+				return tErr
+			}
+			tmpPath := tmpTar.Name()
+			tmpTar.Close()
+			defer os.Remove(tmpPath)
+			if out, cErr := exec.Command("curl", "-fsSL", dlURL, "-o", tmpPath).CombinedOutput(); cErr != nil {
+				return fmt.Errorf("%w (%s)", cErr, strings.TrimSpace(string(out)))
+			}
+			if out, xErr := exec.Command("tar", "-xzf", tmpPath, "-C", destDir).CombinedOutput(); xErr != nil {
+				return fmt.Errorf("%w (%s)", xErr, strings.TrimSpace(string(out)))
+			}
+			return nil
+		}
+
+		if err := downloadExtract(cliURL, binDir); err == nil {
+			_ = os.Chmod(filepath.Join(binDir, "php"), 0755)
+			if fpmErr := downloadExtract(fpmURL, binDir); fpmErr == nil {
+				_ = os.Chmod(filepath.Join(binDir, "php-fpm"), 0755)
+			}
+			// Expose /usr/bin/php<version> if not already a real OS binary, and update /usr/local/bin/php
+			sysLink := "/usr/bin/php" + version
+			if info, sErr := os.Lstat(sysLink); os.IsNotExist(sErr) || (sErr == nil && info.Mode()&os.ModeSymlink != 0) {
+				_ = os.Remove(sysLink)
+				_ = os.Symlink(filepath.Join(binDir, "php"), sysLink)
+			}
+			for _, binName := range []string{"php", "php-fpm"} {
+				src := filepath.Join(binDir, binName)
+				if _, sErr := os.Stat(src); sErr == nil {
+					linkPath := filepath.Join("/usr/local/bin", binName)
+					_ = os.Remove(linkPath)
+					_ = os.Symlink(src, linkPath)
+				}
+			}
+			return fmt.Sprintf("PHP %s installed in isolated prefix %s", exact, targetDir), nil
+		}
+
+		// Fallback to OS package manager (apt / dnf) if static-php.dev archive is unavailable
 		if _, err := exec.LookPath("apt-get"); err == nil {
 			script := fmt.Sprintf(`set -e
 export DEBIAN_FRONTEND=noninteractive
-if ! apt-cache show php%[1]s-fpm >/dev/null 2>&1; then
+if ! ls /etc/apt/sources.list.d/*ondrej* >/dev/null 2>&1; then
   apt-get update -y
   apt-get install -y software-properties-common ca-certificates lsb-release
   add-apt-repository -y ppa:ondrej/php || true
 fi
 apt-get update -y
+if ! apt-cache show php%[1]s-fpm >/dev/null 2>&1; then
+  echo "PHP %[1]s (%[2]s) could not be downloaded from static-php.dev and php%[1]s-fpm is not published in ppa:ondrej/php for this Ubuntu/Debian release." >&2
+  exit 1
+fi
 apt-get install -y php%[1]s-fpm php%[1]s-cli php%[1]s-mysql php%[1]s-xml php%[1]s-curl php%[1]s-mbstring php%[1]s-zip php%[1]s-gd php%[1]s-intl
 systemctl enable --now php%[1]s-fpm
-`, version)
+`, version, exact)
 			if out, err := exec.Command("bash", "-c", script).CombinedOutput(); err != nil {
 				return "", fmt.Errorf("PHP %s install failed: %w (%s)", version, err, strings.TrimSpace(string(out)))
 			}
@@ -284,8 +487,21 @@ func UninstallRuntime(lang, version string) (string, error) {
 
 	switch lang {
 	case "php":
-		if !regexp.MustCompile(`^8\.\d+$`).MatchString(version) {
+		if !regexp.MustCompile(`^[89]\.\d+$`).MatchString(version) {
 			return "", fmt.Errorf("invalid PHP version: %s", version)
+		}
+		targetDir := filepath.Join(phpInstallBase, version)
+		removedIsolated := false
+		if _, err := os.Stat(targetDir); err == nil {
+			for _, linkPath := range []string{"/usr/bin/php" + version, "/usr/local/bin/php", "/usr/local/bin/php-fpm"} {
+				if dest, lErr := os.Readlink(linkPath); lErr == nil && strings.HasPrefix(dest, targetDir) {
+					_ = os.Remove(linkPath)
+				}
+			}
+			if err := os.RemoveAll(targetDir); err != nil {
+				return "", fmt.Errorf("PHP %s uninstall failed: %w", version, err)
+			}
+			removedIsolated = true
 		}
 		if _, err := exec.LookPath("apt-get"); err == nil {
 			script := fmt.Sprintf(`set -e
@@ -295,7 +511,7 @@ systemctl disable php%[1]s-fpm || true
 apt-get remove -y "php%[1]s-*" || true
 apt-get autoremove -y || true
 `, version)
-			if out, err := exec.Command("bash", "-c", script).CombinedOutput(); err != nil {
+			if out, err := exec.Command("bash", "-c", script).CombinedOutput(); err != nil && !removedIsolated {
 				return "", fmt.Errorf("PHP %s uninstall failed: %w (%s)", version, err, strings.TrimSpace(string(out)))
 			}
 			return fmt.Sprintf("PHP %s uninstalled", version), nil
@@ -305,7 +521,7 @@ apt-get autoremove -y || true
 systemctl stop php%s-php-fpm || true
 dnf remove -y "php%s-*" || true
 `, nodot, nodot)
-		if out, err := exec.Command("bash", "-c", script).CombinedOutput(); err != nil {
+		if out, err := exec.Command("bash", "-c", script).CombinedOutput(); err != nil && !removedIsolated {
 			return "", fmt.Errorf("PHP %s uninstall failed: %w (%s)", version, err, strings.TrimSpace(string(out)))
 		}
 		return fmt.Sprintf("PHP %s uninstalled", version), nil
