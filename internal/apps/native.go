@@ -225,13 +225,8 @@ func ControlNativeApp(db *sql.DB, name, action string) error {
 // DeleteNativeApp stops/removes the systemd service, vacuums journald logs, deletes the app root inside /var/www/, and removes the DB record.
 func DeleteNativeApp(db *sql.DB, name string) error {
 	safeName := sanitizeAppName(name)
-	if safeName == "" || strings.Contains(safeName, "..") {
+	if safeName == "" || strings.Contains(safeName, "..") || strings.ContainsAny(safeName, "/\\") {
 		return fmt.Errorf("invalid native app name")
-	}
-	var rootDir string
-	_ = db.QueryRow(`SELECT root_dir FROM native_apps WHERE name = ?`, safeName).Scan(&rootDir)
-	if rootDir == "" {
-		rootDir = filepath.Join("/var/www", safeName)
 	}
 
 	unitName := "videxpulse-app-" + safeName + ".service"
@@ -241,7 +236,8 @@ func DeleteNativeApp(db *sql.DB, name string) error {
 	_ = exec.Command("journalctl", "--rotate").Run()
 	_ = exec.Command("journalctl", "--vacuum-time=1s", "-u", unitName).Run()
 
-	cleanRoot := filepath.Clean(rootDir)
+	// Recompute rootDir directly from sanitized safeName rather than trusting the DB column
+	cleanRoot := filepath.Clean(filepath.Join("/var/www", safeName))
 	if strings.HasPrefix(cleanRoot, "/var/www/") && cleanRoot != "/var/www" {
 		_ = os.RemoveAll(cleanRoot)
 	}

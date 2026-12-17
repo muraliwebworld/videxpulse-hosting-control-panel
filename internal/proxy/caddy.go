@@ -123,7 +123,7 @@ func (c *CaddyDriver) UpsertSite(cfg SiteConfig) error {
 		subroutes = append(subroutes,
 			map[string]any{
 				"match": []map[string]any{{
-					"path": []string{"/.env*", "/.git*", "/wp-config.php*", "/xmlrpc.php", "*/.env*", "*/.git*"},
+					"path": []string{"/.env*", "/.git*", "/.htaccess*", "/.htpasswd*", "/wp-config.php*", "/xmlrpc.php", "*/.env*", "*/.git*", "*/.htaccess*", "*/.htpasswd*"},
 				}},
 				"handle": []map[string]any{{
 					"handler":     "static_response",

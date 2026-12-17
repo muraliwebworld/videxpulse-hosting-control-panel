@@ -489,22 +489,61 @@ func ensureN8NPerms(stackDir string) {
 // DeleteStack stops and removes containers, deletes the stack directory, and removes the DB record.
 func (p *Provisioner) DeleteStack(name string) error {
 	cleanName := sanitizeName(name)
-	if cleanName == "" {
+	if cleanName == "" || strings.Contains(cleanName, "..") || strings.ContainsAny(cleanName, "/\\") {
 		return fmt.Errorf("invalid stack name")
 	}
+
+	var tpl, dbName, dbUser string
+	_ = p.DB.QueryRow(`SELECT template, COALESCE(db_name, ''), COALESCE(db_user, '') FROM stacks WHERE name = ? OR name = ? LIMIT 1`, cleanName, name).Scan(&tpl, &dbName, &dbUser)
+
+	// Guard shared standalone MariaDB server if native apps still depend on it
+	if tpl == string(TemplateMariaDB) || cleanName == "mariadb" {
+		var appCount int
+		_ = p.DB.QueryRow(`SELECT COUNT(*) FROM native_apps`).Scan(&appCount)
+		if appCount > 0 {
+			return fmt.Errorf("cannot delete shared MariaDB server while %d native app(s) exist; delete native apps first", appCount)
+		}
+	}
+
+	// Explicitly drop the WordPress database and user from the stack's DB container before teardown
+	if tpl == string(TemplateWordPress) && dbName != "" {
+		safeDB := strings.Map(func(r rune) rune {
+			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' {
+				return r
+			}
+			return -1
+		}, dbName)
+		safeUser := strings.Map(func(r rune) rune {
+			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' {
+				return r
+			}
+			return -1
+		}, dbUser)
+		if safeDB != "" {
+			dropSQL := fmt.Sprintf("DROP DATABASE IF EXISTS `%s`;", safeDB)
+			if safeUser != "" && safeUser != "root" {
+				dropSQL += fmt.Sprintf(" DROP USER IF EXISTS '%s'@'%%'; FLUSH PRIVILEGES;", safeUser)
+			}
+			dbContainer := cleanName + "-db-1"
+			_ = exec.Command("docker", "exec", "-e", "VX_SQL="+dropSQL, dbContainer, "sh", "-c", `mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" -e "$VX_SQL" 2>/dev/null || mysql -uroot -p"$MYSQL_ROOT_PASSWORD" -e "$VX_SQL" 2>/dev/null`).Run()
+		}
+	}
+
 	stackDir := filepath.Join(p.BaseDir, cleanName)
 	composePath := filepath.Join(stackDir, "docker-compose.yml")
 	if _, err := os.Stat(composePath); err == nil {
 		_ = exec.Command("docker", "compose", "-f", composePath, "down", "--volumes", "--remove-orphans").Run()
 	}
 	// Clean up any orphaned containers if compose file was missing or project name differed
-	for _, cName := range []string{
-		cleanName + "-wordpress-1",
-		cleanName + "-db-1",
-		cleanName + "-redis-1",
-		"vxpanel_" + cleanName,
-	} {
-		_ = exec.Command("docker", "rm", "-f", cName).Run()
+	if isValidSafeSlug(cleanName) {
+		for _, cName := range []string{
+			cleanName + "-wordpress-1",
+			cleanName + "-db-1",
+			cleanName + "-redis-1",
+			"vxpanel_" + cleanName,
+		} {
+			_ = exec.Command("docker", "rm", "-f", cName).Run()
+		}
 	}
 	_ = os.RemoveAll(stackDir)
 
@@ -514,6 +553,19 @@ func (p *Provisioner) DeleteStack(name string) error {
 
 	_, err := p.DB.Exec(`DELETE FROM stacks WHERE name = ? OR name = ?`, cleanName, name)
 	return err
+}
+
+func isValidSafeSlug(s string) bool {
+	if len(s) == 0 || len(s) > 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_') {
+			return false
+		}
+	}
+	return true
 }
 
 // StackLogs returns the recent container stdout/stderr logs for a deployed stack.

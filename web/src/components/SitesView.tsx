@@ -62,9 +62,7 @@ export function SitesView() {
   const [newRuleType, setNewRuleType] = useState<'redirect_301' | 'redirect_302' | 'rewrite'>('redirect_301');
   const [newRuleSource, setNewRuleSource] = useState('/old-path');
   const [newRuleTarget, setNewRuleTarget] = useState('https://example.com/new-path');
-  const [settingsDomain, setSettingsDomain] = useState<string | null>(null);
-  const [settingsError, setSettingsError] = useState<string | null>(null);
-  const [siteSettings, setSiteSettings] = useState({
+  const DEFAULT_SITE_SETTINGS = {
     client_max_body: '100M',
     proxy_read_timeout: '300s',
     gzip_enabled: true,
@@ -73,7 +71,11 @@ export function SitesView() {
     index_files: 'index.html index.htm index.php',
     custom_directives: '',
     apache_directives: '',
-  });
+  };
+  const [settingsDomain, setSettingsDomain] = useState<string | null>(null);
+  const [settingsError, setSettingsError] = useState<string | null>(null);
+  const [settingsLoading, setSettingsLoading] = useState(false);
+  const [siteSettings, setSiteSettings] = useState(DEFAULT_SITE_SETTINGS);
 
   const loadSites = async () => {
     try {
@@ -258,10 +260,20 @@ export function SitesView() {
   const openSettingsModal = async (targetDomain: string) => {
     setSettingsDomain(targetDomain);
     setSettingsError(null);
-    const res = await apiFetch(`/api/v1/sites/${encodeURIComponent(targetDomain)}/settings`);
-    if (res.ok) {
+    setSiteSettings(DEFAULT_SITE_SETTINGS);
+    setSettingsLoading(true);
+    try {
+      const res = await apiFetch(`/api/v1/sites/${encodeURIComponent(targetDomain)}/settings`);
+      if (!res.ok) {
+        setSettingsError('Failed to load site settings');
+        return;
+      }
       const data = await res.json();
       if (data.settings) setSiteSettings(data.settings);
+    } catch {
+      setSettingsError('Failed to load site settings');
+    } finally {
+      setSettingsLoading(false);
     }
   };
 
@@ -696,13 +708,13 @@ location ^~ /management/wp-json/ {
             </div>
             <div>
               <label className="block text-slate-400 mb-1">
-                Additional Apache Directives (synced to <code className="text-indigo-300">.htaccess</code> for matching WordPress stacks / native apps)
+                Apache Directives (Reference Notes — stored for migration reference; not auto-written to web root)
               </label>
               <textarea
-                rows={5}
+                rows={4}
                 value={siteSettings.apache_directives}
                 onChange={(e) => setSiteSettings({ ...siteSettings, apache_directives: e.target.value })}
-                placeholder="# e.g. Header set X-Frame-Options SAMEORIGIN"
+                placeholder="# Optional migration reference notes"
                 className="w-full p-2.5 rounded bg-slate-950 border border-slate-800 font-mono text-white"
               />
             </div>
@@ -710,8 +722,12 @@ location ^~ /management/wp-json/ {
               <button type="button" onClick={() => setSettingsDomain(null)} className="px-3 py-1.5 rounded bg-slate-800 text-slate-200">
                 Cancel
               </button>
-              <button type="submit" className="px-4 py-1.5 rounded bg-indigo-600 hover:bg-indigo-500 text-white font-medium">
-                Save &amp; Apply
+              <button
+                type="submit"
+                disabled={settingsLoading}
+                className="px-4 py-1.5 rounded bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-medium"
+              >
+                {settingsLoading ? 'Loading...' : 'Save & Apply'}
               </button>
             </div>
           </form>

@@ -903,29 +903,8 @@ func (a *App) handleCreateSite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cfg.UpstreamTarget = strings.TrimSpace(cfg.UpstreamTarget)
-	if cfg.UpstreamTarget == "" || strings.ContainsAny(cfg.UpstreamTarget, " \t\r\n;{}\"'") {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid upstream_target"})
-		return
-	}
-	upHost := strings.TrimPrefix(strings.TrimPrefix(cfg.UpstreamTarget, "https://"), "http://")
-	upHostNoPath := strings.SplitN(upHost, "/", 2)[0]
-	upPort := ""
-	if h, p, err := net.SplitHostPort(upHostNoPath); err == nil {
-		upHost = h
-		upPort = p
-	} else {
-		upHost = upHostNoPath
-	}
-	if upPort == "2019" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "upstream_target cannot point to Caddy admin port 2019"})
-		return
-	}
-	if strings.EqualFold(upHost, "metadata.google.internal") || strings.HasPrefix(upHost, "169.254.") || upHost == "0.0.0.0" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "upstream_target cannot point to cloud metadata or unspecified endpoints"})
-		return
-	}
-	if ip := net.ParseIP(upHost); ip != nil && !ip.IsLoopback() && (ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsMulticast() || ip.IsUnspecified()) {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "upstream_target must be a loopback or public address (non-loopback private ranges are blocked)"})
+	if err := validateUpstreamTarget(cfg.UpstreamTarget); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 	if cfg.Engine == "" {
@@ -937,8 +916,8 @@ func (a *App) handleCreateSite(w http.ResponseWriter, r *http.Request) {
 	}
 
 	_, err := a.DB.Exec(`
-		INSERT INTO sites (domain, proxy_engine, upstream_target, ssl_enabled, waf_enabled)
-		VALUES (?, ?, ?, ?, ?)
+		INSERT INTO sites (domain, proxy_engine, upstream_target, ssl_enabled, waf_enabled, site_settings)
+		VALUES (?, ?, ?, ?, ?, '{"security_headers":true}')
 		ON CONFLICT(domain) DO UPDATE SET
 			proxy_engine = excluded.proxy_engine,
 			upstream_target = excluded.upstream_target,
@@ -1710,6 +1689,11 @@ func (a *App) applySiteWithRules(domain string) error {
 
 	var cfg proxy.SiteConfig
 	_ = json.Unmarshal([]byte(settingsJSON), &cfg)
+	var probe map[string]json.RawMessage
+	_ = json.Unmarshal([]byte(settingsJSON), &probe)
+	if _, ok := probe["security_headers"]; !ok {
+		cfg.SecurityHeaders = true
+	}
 	cfg.Domain = domain
 	cfg.Engine = proxy.EngineType(engine)
 	cfg.UpstreamTarget = upstream
@@ -1806,6 +1790,11 @@ func (a *App) handleGetSiteSettings(w http.ResponseWriter, r *http.Request) {
 		ApacheDirectives string `json:"apache_directives"`
 	}
 	_ = json.Unmarshal([]byte(raw), &s)
+	var probe map[string]json.RawMessage
+	_ = json.Unmarshal([]byte(raw), &probe)
+	if _, ok := probe["security_headers"]; !ok {
+		s.SecurityHeaders = true
+	}
 	if s.ClientMaxBody == "" {
 		s.ClientMaxBody = "100M"
 	}
@@ -1850,12 +1839,9 @@ func (a *App) handleSaveSiteSettings(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "directives must not contain NUL bytes"})
 		return
 	}
-	lowerDir := strings.ToLower(s.CustomDirectives + "\n" + s.ApacheDirectives)
-	for _, forbidden := range []string{"include ", "include\t", "load_module", "lua_", "perl_"} {
-		if strings.Contains(lowerDir, forbidden) {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "forbidden directive in custom_directives"})
-			return
-		}
+	if err := validateCustomNginxDirectives(s.CustomDirectives); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
 	}
 	b, _ := json.Marshal(s)
 	_, _ = a.DB.Exec(`UPDATE sites SET site_settings = ? WHERE domain = ?`, string(b), domain)
@@ -1863,57 +1849,88 @@ func (a *App) handleSaveSiteSettings(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	a.syncApacheDirectives(domain, s.ApacheDirectives)
 	db.RecordAudit(a.DB, auth.ActorFromContext(r), "site.settings.save", domain, "")
 	writeJSON(w, http.StatusOK, map[string]string{"status": "saved"})
 }
 
-func (a *App) syncApacheDirectives(domain, directives string) {
-	directives = strings.TrimSpace(directives)
-	// Locate matching WordPress stack wp_content or native app root for this domain
-	var targetDirs []string
-	var stackName string
-	if err := a.DB.QueryRow(`SELECT name FROM stacks WHERE domain = ? LIMIT 1`, domain).Scan(&stackName); err == nil && stackName != "" && !strings.Contains(stackName, "..") && !strings.ContainsAny(stackName, "/\\") {
-		targetDirs = append(targetDirs, filepath.Join(getEnv("VXPANEL_DATA_DIR", "/var/lib/vxpanel"), "stacks", stackName, "wp_content"))
+func validateUpstreamTarget(target string) error {
+	target = strings.TrimSpace(target)
+	if target == "" || strings.ContainsAny(target, " \t\r\n;{}\"'") {
+		return fmt.Errorf("invalid upstream_target")
 	}
-	var appName string
-	if err := a.DB.QueryRow(`SELECT name FROM native_apps WHERE domain = ? LIMIT 1`, domain).Scan(&appName); err == nil && appName != "" && !strings.Contains(appName, "..") && !strings.ContainsAny(appName, "/\\") {
-		targetDirs = append(targetDirs, filepath.Join("/var/www", appName))
+	upHost := strings.TrimPrefix(strings.TrimPrefix(target, "https://"), "http://")
+	upHostNoPath := strings.SplitN(upHost, "/", 2)[0]
+	upPort := ""
+	if h, p, err := net.SplitHostPort(upHostNoPath); err == nil {
+		upHost = h
+		upPort = p
+	} else {
+		upHost = upHostNoPath
 	}
-	if len(targetDirs) == 0 {
-		return
+	if upPort == "2019" {
+		return fmt.Errorf("upstream_target cannot point to Caddy admin port 2019")
 	}
-	const beginMarker = "# BEGIN VidexPulse Apache Directives"
-	const endMarker = "# END VidexPulse Apache Directives"
-	for _, dir := range targetDirs {
-		if st, err := os.Stat(dir); err != nil || !st.IsDir() {
+	if strings.EqualFold(upHost, "metadata.google.internal") || strings.HasPrefix(upHost, "169.254.") || upHost == "0.0.0.0" {
+		return fmt.Errorf("upstream_target cannot point to cloud metadata or unspecified endpoints")
+	}
+	if ip := net.ParseIP(upHost); ip != nil && !ip.IsLoopback() && (ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsMulticast() || ip.IsUnspecified()) {
+		return fmt.Errorf("upstream_target must be a loopback or public address (non-loopback private ranges are blocked)")
+	}
+	return nil
+}
+
+var allowedNginxDirectives = map[string]bool{
+	"location":              true,
+	"proxy_pass":            true,
+	"proxy_set_header":      true,
+	"proxy_hide_header":     true,
+	"proxy_redirect":        true,
+	"proxy_buffering":       true,
+	"proxy_cache":           true,
+	"proxy_read_timeout":    true,
+	"proxy_connect_timeout": true,
+	"proxy_send_timeout":    true,
+	"add_header":            true,
+	"return":                true,
+	"rewrite":               true,
+	"try_files":             true,
+	"client_max_body_size":  true,
+	"set":                   true,
+	"if":                    true,
+	"gzip":                  true,
+	"gzip_types":            true,
+	"gzip_vary":             true,
+	"gzip_proxied":          true,
+	"gzip_comp_level":       true,
+	"gzip_disable":          true,
+	"expires":               true,
+}
+
+func validateCustomNginxDirectives(raw string) error {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	for _, line := range strings.Split(raw, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") || trimmed == "}" {
 			continue
 		}
-		htPath := filepath.Join(dir, ".htaccess")
-		existingBytes, _ := os.ReadFile(htPath)
-		existing := string(existingBytes)
-		// Strip previous managed block if present
-		if start := strings.Index(existing, beginMarker); start >= 0 {
-			if end := strings.Index(existing[start:], endMarker); end >= 0 {
-				after := start + end + len(endMarker)
-				existing = strings.TrimSpace(existing[:start] + existing[after:])
-			}
+		fields := strings.Fields(trimmed)
+		if len(fields) == 0 {
+			continue
 		}
-		var out string
-		if directives != "" {
-			block := beginMarker + "\n" + directives + "\n" + endMarker
-			if existing != "" {
-				out = block + "\n\n" + existing + "\n"
-			} else {
-				out = block + "\n"
-			}
-		} else if existing != "" {
-			out = existing + "\n"
+		dir := strings.ToLower(strings.TrimSuffix(fields[0], "("))
+		if !allowedNginxDirectives[dir] {
+			return fmt.Errorf("directive %q is not in the allowed Nginx reverse-proxy allowlist", dir)
 		}
-		if out != "" {
-			_ = os.WriteFile(htPath, []byte(out), 0644)
+		if dir == "proxy_pass" && len(fields) >= 2 {
+			target := strings.TrimSuffix(fields[1], ";")
+			if err := validateUpstreamTarget(target); err != nil {
+				return fmt.Errorf("proxy_pass target rejected: %w", err)
+			}
 		}
 	}
+	return nil
 }
 
 func (a *App) handleGetWebServerSettings(w http.ResponseWriter, r *http.Request) {
