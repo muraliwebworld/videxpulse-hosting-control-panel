@@ -399,14 +399,20 @@ func InstallRuntime(lang, version string) (string, error) {
 		if _, err := exec.LookPath("apt-get"); err == nil {
 			script := fmt.Sprintf(`set -e
 export DEBIAN_FRONTEND=noninteractive
-if ! ls /etc/apt/sources.list.d/*ondrej* >/dev/null 2>&1; then
+if ! ls /etc/apt/sources.list.d/*sury* >/dev/null 2>&1 && ! dpkg -s debsuryorg-repository-php >/dev/null 2>&1; then
   apt-get update -y
-  apt-get install -y software-properties-common ca-certificates lsb-release
-  add-apt-repository -y ppa:ondrej/php || true
+  apt-get install -y software-properties-common ca-certificates lsb-release curl
+  apt-get install -y debsuryorg-repository-php || {
+    curl -sSLo /tmp/debsuryorg-archive-keyring.deb https://packages.sury.org/debsuryorg-archive-keyring.deb
+    dpkg -i /tmp/debsuryorg-archive-keyring.deb
+    rm -f /tmp/debsuryorg-archive-keyring.deb
+    echo "deb [signed-by=/usr/share/keyrings/debsuryorg-archive-keyring.gpg] https://packages.sury.org/php/ $(lsb_release -sc) main" > /etc/apt/sources.list.d/php.list
+  }
+  add-apt-repository -y --remove ppa:ondrej/php >/dev/null 2>&1 || true
 fi
 apt-get update -y
 if ! apt-cache show php%[1]s-fpm >/dev/null 2>&1; then
-  echo "PHP %[1]s (%[2]s) could not be downloaded from static-php.dev and php%[1]s-fpm is not published in ppa:ondrej/php for this Ubuntu/Debian release." >&2
+  echo "PHP %[1]s (%[2]s) could not be downloaded from static-php.dev and php%[1]s-fpm is not yet published in packages.sury.org/php for this Ubuntu/Debian release." >&2
   exit 1
 fi
 apt-get install -y php%[1]s-fpm php%[1]s-cli php%[1]s-mysql php%[1]s-xml php%[1]s-curl php%[1]s-mbstring php%[1]s-zip php%[1]s-gd php%[1]s-intl
