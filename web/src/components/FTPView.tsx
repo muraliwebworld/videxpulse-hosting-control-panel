@@ -24,7 +24,7 @@ export function FTPView({
   const [serviceStatus, setServiceStatus] = useState('unknown');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
-  const [homeDir, setHomeDir] = useState(params.get('home') || '/var/lib/vxpanel/stacks');
+  const [homeDir, setHomeDir] = useState(params.get('home') || '/var/www/ftp');
   const [stackName, setStackName] = useState(params.get('stack') || '');
   const [msg, setMsg] = useState('');
   const [busy, setBusy] = useState(false);
@@ -155,7 +155,7 @@ export function FTPView({
             <span>FTP Accounts (vsftpd)</span>
           </h2>
           <p className="text-xs text-slate-400">
-            Create chrooted FTP accounts scoped to <code className="text-indigo-300">/var/lib/vxpanel/stacks</code> or <code className="text-indigo-300">/var/www</code>. Open port <code className="text-slate-300">21/tcp</code> and passive ports <code className="text-slate-300">40000-40100/tcp</code> in your firewall/security group.
+            Create chrooted FTP accounts in a per-user subdirectory under <code className="text-indigo-300">/var/lib/vxpanel/stacks/&lt;stack&gt;</code> or <code className="text-indigo-300">/var/www/&lt;site&gt;</code>. Open port <code className="text-slate-300">21/tcp</code> and passive ports <code className="text-slate-300">40000-40100/tcp</code> in your firewall/security group.
           </p>
         </div>
         <div className="flex items-center gap-2 text-xs">

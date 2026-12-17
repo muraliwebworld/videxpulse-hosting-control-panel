@@ -344,8 +344,8 @@ func (m *Manager) Handle2FAVerify(w http.ResponseWriter, r *http.Request) {
 
 	if !totpEnabled {
 		_, _ = m.DB.Exec(`UPDATE users SET totp_enabled = 1 WHERE id = ?`, claims.UserID)
-		cleanupInitialCredentialFiles()
 	}
+	cleanupInitialCredentialFiles()
 
 	m.clearFailures(ip)
 	m.logLogin(claims.Username, ip, ua, true, "login_2fa_ok")
