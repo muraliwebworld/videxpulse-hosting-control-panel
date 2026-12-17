@@ -8,6 +8,8 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -342,6 +344,7 @@ func (m *Manager) Handle2FAVerify(w http.ResponseWriter, r *http.Request) {
 
 	if !totpEnabled {
 		_, _ = m.DB.Exec(`UPDATE users SET totp_enabled = 1 WHERE id = ?`, claims.UserID)
+		cleanupInitialCredentialFiles()
 	}
 
 	m.clearFailures(ip)
@@ -418,6 +421,7 @@ func (m *Manager) HandleChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	cleanupInitialCredentialFiles()
 
 	writeJSON(w, http.StatusOK, map[string]string{"status": "password updated"})
 }
@@ -543,6 +547,15 @@ func ActorFromContext(r *http.Request) string {
 		return claims.Username
 	}
 	return "unknown"
+}
+
+func cleanupInitialCredentialFiles() {
+	dataDir := strings.TrimSpace(os.Getenv("VXPANEL_DATA_DIR"))
+	if dataDir == "" {
+		dataDir = "/var/lib/vxpanel"
+	}
+	_ = os.Remove(filepath.Join(dataDir, ".initial_admin_password"))
+	_ = os.Remove("/etc/vxpanel/initial-credentials.txt")
 }
 
 func writeJSON(w http.ResponseWriter, status int, data any) {

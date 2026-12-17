@@ -250,8 +250,10 @@ func createTarGz(destPath string, sources []string) error {
 			if err != nil {
 				return nil
 			}
-			// Skip transient sockets or large node_modules caches
-			if fi.Mode()&os.ModeSocket != 0 || strings.Contains(file, "node_modules") {
+			// Skip transient sockets, large node_modules caches, and initial credential files
+			base := filepath.Base(file)
+			if fi.Mode()&os.ModeSocket != 0 || strings.Contains(file, "node_modules") ||
+				base == "initial-credentials.txt" || base == ".initial_admin_password" {
 				return nil
 			}
 			header, err := tar.FileInfoHeader(fi, fi.Name())

@@ -72,7 +72,7 @@ use_localtime=YES
 xferlog_enable=YES
 connect_from_port_20=YES
 chroot_local_user=YES
-allow_writeable_chroot=YES
+allow_writeable_chroot=NO
 pasv_enable=YES
 pasv_min_port=40000
 pasv_max_port=40100
@@ -166,6 +166,10 @@ func (m *Manager) CreateUser(username, password, homeDir, stackName string) (*FT
 		return nil, err
 	}
 	_ = os.MkdirAll(cleanHome, 0755)
+	// Non-writable chroot root owned by root (required when allow_writeable_chroot=NO),
+	// with a writable subdirectory for FTP uploads.
+	_ = os.Chown(cleanHome, 0, 0)
+	_ = os.Chmod(cleanHome, 0555)
 
 	if err := m.EnsureInstalled(); err != nil {
 		return nil, err
@@ -188,6 +192,9 @@ func (m *Manager) CreateUser(username, password, homeDir, stackName string) (*FT
 	if err := setOSPassword(cleanUser, password); err != nil {
 		return nil, err
 	}
+	uploadDir := filepath.Join(cleanHome, "files")
+	_ = os.MkdirAll(uploadDir, 0755)
+	_, _ = exec.Command("chown", cleanUser+":"+cleanUser, uploadDir).CombinedOutput()
 
 	_, err = m.DB.Exec(
 		`INSERT INTO ftp_users (username, home_dir, stack_name, status) VALUES (?, ?, ?, 'active')`,

@@ -1018,7 +1018,9 @@ func validateGitURL(raw string) error {
 
 func validateComposeSecurity(yamlText string) error {
 	var doc struct {
+		Include  any `yaml:"include"`
 		Services map[string]struct {
+			Extends     any      `yaml:"extends"`
 			Privileged  any      `yaml:"privileged"`
 			NetworkMode string   `yaml:"network_mode"`
 			Pid         string   `yaml:"pid"`
@@ -1029,7 +1031,13 @@ func validateComposeSecurity(yamlText string) error {
 	if err := yaml.Unmarshal([]byte(yamlText), &doc); err != nil {
 		return fmt.Errorf("invalid docker-compose YAML: %w", err)
 	}
+	if doc.Include != nil {
+		return fmt.Errorf("docker-compose rejected: top-level 'include' directive is not permitted")
+	}
 	for name, svc := range doc.Services {
+		if svc.Extends != nil {
+			return fmt.Errorf("docker-compose rejected: service %q 'extends' directive is not permitted", name)
+		}
 		switch v := svc.Privileged.(type) {
 		case bool:
 			if v {
