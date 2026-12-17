@@ -496,14 +496,18 @@ func (p *Provisioner) DeleteStack(name string) error {
 	var tpl, dbName, dbUser string
 	_ = p.DB.QueryRow(`SELECT template, COALESCE(db_name, ''), COALESCE(db_user, '') FROM stacks WHERE name = ? OR name = ? LIMIT 1`, cleanName, name).Scan(&tpl, &dbName, &dbUser)
 
-	// Guard shared standalone MariaDB server if native apps still depend on it
+	// Guard shared standalone MariaDB server if native apps or WordPress stacks still depend on it
 	if tpl == string(TemplateMariaDB) || cleanName == "mariadb" {
-		var appCount int
+		var appCount, wpCount int
 		_ = p.DB.QueryRow(`SELECT COUNT(*) FROM native_apps`).Scan(&appCount)
-		if appCount > 0 {
-			return fmt.Errorf("cannot delete shared MariaDB server while %d native app(s) exist; delete native apps first", appCount)
+		_ = p.DB.QueryRow(`SELECT COUNT(*) FROM stacks WHERE template = 'wordpress'`).Scan(&wpCount)
+		if appCount > 0 || wpCount > 0 {
+			return fmt.Errorf("cannot delete shared MariaDB server while %d native app(s) and %d WordPress stack(s) exist", appCount, wpCount)
 		}
 	}
+
+	stackDir := filepath.Join(p.BaseDir, cleanName)
+	composePath := filepath.Join(stackDir, "docker-compose.yml")
 
 	// Explicitly drop the WordPress database and user from the stack's DB container before teardown
 	if tpl == string(TemplateWordPress) && dbName != "" {
@@ -525,12 +529,17 @@ func (p *Provisioner) DeleteStack(name string) error {
 				dropSQL += fmt.Sprintf(" DROP USER IF EXISTS '%s'@'%%'; FLUSH PRIVILEGES;", safeUser)
 			}
 			dbContainer := cleanName + "-db-1"
+			if _, statErr := os.Stat(composePath); statErr == nil {
+				if qOut, qErr := exec.Command("docker", "compose", "-f", composePath, "ps", "-q", "db").CombinedOutput(); qErr == nil {
+					if cid := strings.TrimSpace(string(qOut)); cid != "" {
+						dbContainer = cid
+					}
+				}
+			}
 			_ = exec.Command("docker", "exec", "-e", "VX_SQL="+dropSQL, dbContainer, "sh", "-c", `mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" -e "$VX_SQL" 2>/dev/null || mysql -uroot -p"$MYSQL_ROOT_PASSWORD" -e "$VX_SQL" 2>/dev/null`).Run()
 		}
 	}
 
-	stackDir := filepath.Join(p.BaseDir, cleanName)
-	composePath := filepath.Join(stackDir, "docker-compose.yml")
 	if _, err := os.Stat(composePath); err == nil {
 		_ = exec.Command("docker", "compose", "-f", composePath, "down", "--volumes", "--remove-orphans").Run()
 	}

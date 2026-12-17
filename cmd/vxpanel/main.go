@@ -1989,8 +1989,18 @@ func checkOneNginxDirective(stmt string) error {
 	}
 	if dir == "proxy_pass" && len(fields) >= 2 {
 		target := strings.TrimSuffix(fields[1], ";")
+		if strings.Contains(target, "$") {
+			return fmt.Errorf("proxy_pass must use a literal address, not a variable")
+		}
 		if err := validateUpstreamTarget(target); err != nil {
 			return fmt.Errorf("proxy_pass target rejected: %w", err)
+		}
+	}
+	if dir == "try_files" {
+		for _, arg := range fields[1:] {
+			if strings.Contains(arg, "..") {
+				return fmt.Errorf("try_files arguments must not contain '..'")
+			}
 		}
 	}
 	return nil
