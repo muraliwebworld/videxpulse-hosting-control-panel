@@ -1910,24 +1910,87 @@ func validateCustomNginxDirectives(raw string) error {
 	if strings.TrimSpace(raw) == "" {
 		return nil
 	}
-	for _, line := range strings.Split(raw, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") || trimmed == "}" {
-			continue
+	stmts, err := splitNginxStatements(raw)
+	if err != nil {
+		return err
+	}
+	for _, stmt := range stmts {
+		if err := checkOneNginxDirective(stmt); err != nil {
+			return err
 		}
-		fields := strings.Fields(trimmed)
-		if len(fields) == 0 {
-			continue
+	}
+	return nil
+}
+
+// splitNginxStatements extracts individual Nginx directive statements across lines,
+// respecting quotes and # comments, and splitting on ';', '{', and '}'.
+func splitNginxStatements(raw string) ([]string, error) {
+	var stmts []string
+	var cur strings.Builder
+	var quote byte
+	inComment := false
+
+	flush := func() {
+		s := strings.TrimSpace(cur.String())
+		cur.Reset()
+		if s != "" {
+			stmts = append(stmts, s)
 		}
-		dir := strings.ToLower(strings.TrimSuffix(fields[0], "("))
-		if !allowedNginxDirectives[dir] {
-			return fmt.Errorf("directive %q is not in the allowed Nginx reverse-proxy allowlist", dir)
-		}
-		if dir == "proxy_pass" && len(fields) >= 2 {
-			target := strings.TrimSuffix(fields[1], ";")
-			if err := validateUpstreamTarget(target); err != nil {
-				return fmt.Errorf("proxy_pass target rejected: %w", err)
+	}
+
+	for i := 0; i < len(raw); i++ {
+		ch := raw[i]
+		if inComment {
+			if ch == '\n' {
+				inComment = false
 			}
+			continue
+		}
+		if quote != 0 {
+			cur.WriteByte(ch)
+			if ch == '\\' && i+1 < len(raw) {
+				i++
+				cur.WriteByte(raw[i])
+				continue
+			}
+			if ch == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch ch {
+		case '#':
+			flush()
+			inComment = true
+		case '"', '\'':
+			quote = ch
+			cur.WriteByte(ch)
+		case ';', '{', '}':
+			flush()
+		default:
+			cur.WriteByte(ch)
+		}
+	}
+	if quote != 0 {
+		return nil, fmt.Errorf("unterminated quote in custom_directives")
+	}
+	flush()
+	return stmts, nil
+}
+
+func checkOneNginxDirective(stmt string) error {
+	fields := strings.Fields(stmt)
+	if len(fields) == 0 {
+		return nil
+	}
+	dir := strings.ToLower(strings.TrimSuffix(fields[0], "("))
+	if !allowedNginxDirectives[dir] {
+		return fmt.Errorf("directive %q is not in the allowed Nginx reverse-proxy allowlist", dir)
+	}
+	if dir == "proxy_pass" && len(fields) >= 2 {
+		target := strings.TrimSuffix(fields[1], ";")
+		if err := validateUpstreamTarget(target); err != nil {
+			return fmt.Errorf("proxy_pass target rejected: %w", err)
 		}
 	}
 	return nil
