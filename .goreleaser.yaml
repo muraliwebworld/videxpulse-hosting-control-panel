@@ -57,6 +57,7 @@ release:
     name: videxpulse-hosting-control-panel
   draft: false
   prerelease: auto
+  replace_existing_artifacts: true
   name_template: "VXPanel v{{.Version}}"
   extra_files:
     - glob: ./scripts/install.sh
