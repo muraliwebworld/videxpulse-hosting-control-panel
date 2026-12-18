@@ -1786,6 +1786,8 @@ func (a *App) handleGetSiteSettings(w http.ResponseWriter, r *http.Request) {
 		GzipEnabled      bool   `json:"gzip_enabled"`
 		SecurityHeaders  bool   `json:"security_headers"`
 		ProxyBuffering   bool   `json:"proxy_buffering"`
+		ForceHTTPS       bool   `json:"force_https"`
+		RedirectWWW      bool   `json:"redirect_www"`
 		IndexFiles       string `json:"index_files"`
 		CustomDirectives string `json:"custom_directives"`
 		ApacheDirectives string `json:"apache_directives"`
@@ -1816,6 +1818,8 @@ func (a *App) handleSaveSiteSettings(w http.ResponseWriter, r *http.Request) {
 		GzipEnabled      bool   `json:"gzip_enabled"`
 		SecurityHeaders  bool   `json:"security_headers"`
 		ProxyBuffering   bool   `json:"proxy_buffering"`
+		ForceHTTPS       bool   `json:"force_https"`
+		RedirectWWW      bool   `json:"redirect_www"`
 		IndexFiles       string `json:"index_files"`
 		CustomDirectives string `json:"custom_directives"`
 		ApacheDirectives string `json:"apache_directives"`

@@ -20,9 +20,19 @@ func NewNginxDriver(sitesDir string) *NginxDriver {
 }
 
 const nginxVhostTemplate = `# Managed by VidexPulse - Do not edit manually
+    {{- if and .ForceHTTPS .CustomCertPath }}
 server {
     listen 80;
     listen [::]:80;
+    server_name {{ .Domain }};
+    return 301 https://{{ if .RedirectWWW }}www.{{ .NonWWWDomain }}{{ else }}$host{{ end }}$request_uri;
+}
+{{- end }}
+server {
+    {{- if not (and .ForceHTTPS .CustomCertPath) }}
+    listen 80;
+    listen [::]:80;
+    {{- end }}
     {{- if .CustomCertPath }}
     listen 443 ssl;
     listen [::]:443 ssl;
@@ -73,6 +83,12 @@ server {
     rewrite ^{{ .SourcePath }}(.*)$ {{ .TargetURL }} last;
     {{- end }}
     {{- end }}
+    {{- end }}
+
+    {{- if .RedirectWWW }}
+    if ($host = '{{ .NonWWWDomain }}') {
+        return 301 {{ if .ForceHTTPS }}https{{ else }}$scheme{{ end }}://www.{{ .NonWWWDomain }}$request_uri;
+    }
     {{- end }}
 
     {{- if .CustomDirectives }}
@@ -141,6 +157,9 @@ func (n *NginxDriver) UpsertSite(cfg SiteConfig) error {
 		"GzipEnabled":      cfg.GzipEnabled,
 		"SecurityHeaders":  cfg.SecurityHeaders,
 		"ProxyBuffering":   cfg.ProxyBuffering,
+		"ForceHTTPS":       cfg.ForceHTTPS,
+		"RedirectWWW":      cfg.RedirectWWW,
+		"NonWWWDomain":     strings.TrimPrefix(cfg.Domain, "www."),
 		"IndexFiles":       cfg.IndexFiles,
 		"CustomDirectives": cfg.CustomDirectives,
 		"Rules":            cfg.Rules,

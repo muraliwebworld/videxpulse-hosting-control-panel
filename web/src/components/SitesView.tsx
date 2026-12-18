@@ -68,6 +68,8 @@ export function SitesView() {
     gzip_enabled: true,
     security_headers: true,
     proxy_buffering: false,
+    force_https: false,
+    redirect_www: false,
     index_files: 'index.html index.htm index.php',
     custom_directives: '',
     apache_directives: '',
@@ -683,6 +685,24 @@ location ^~ /management/wp-json/ {
                   className="accent-indigo-500"
                 />
                 <span className="text-slate-200">Enable Proxy Buffering</span>
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={siteSettings.force_https}
+                  onChange={(e) => setSiteSettings({ ...siteSettings, force_https: e.target.checked })}
+                  className="accent-indigo-500"
+                />
+                <span className="text-slate-200">Redirect visitors from HTTP to HTTPS (SEO-friendly 301)</span>
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={siteSettings.redirect_www}
+                  onChange={(e) => setSiteSettings({ ...siteSettings, redirect_www: e.target.checked })}
+                  className="accent-indigo-500"
+                />
+                <span className="text-slate-200">Redirect non-www to www (SEO-friendly 301: https:// → https://www)</span>
               </label>
             </div>
             <div>

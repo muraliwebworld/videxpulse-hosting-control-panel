@@ -32,6 +32,8 @@ type SiteConfig struct {
 	GzipEnabled      bool       `json:"gzip_enabled,omitempty"`
 	SecurityHeaders  bool       `json:"security_headers,omitempty"`
 	ProxyBuffering   bool       `json:"proxy_buffering,omitempty"`
+	ForceHTTPS       bool       `json:"force_https,omitempty"`
+	RedirectWWW      bool       `json:"redirect_www,omitempty"`
 	IndexFiles       string     `json:"index_files,omitempty"`
 	CustomDirectives string     `json:"custom_directives,omitempty"`
 	ApacheDirectives string     `json:"apache_directives,omitempty"`
