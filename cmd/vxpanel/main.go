@@ -1807,7 +1807,9 @@ func (a *App) handleGetSiteSettings(w http.ResponseWriter, r *http.Request) {
 	if s.IndexFiles == "" {
 		s.IndexFiles = "index.html index.htm index.php"
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"settings": s})
+	var certCount int
+	_ = a.DB.QueryRow(`SELECT COUNT(*) FROM custom_certs WHERE domain = ?`, domain).Scan(&certCount)
+	writeJSON(w, http.StatusOK, map[string]any{"settings": s, "has_custom_cert": certCount > 0})
 }
 
 func (a *App) handleSaveSiteSettings(w http.ResponseWriter, r *http.Request) {
@@ -1826,6 +1828,10 @@ func (a *App) handleSaveSiteSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.NewDecoder(r.Body).Decode(&s); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
+		return
+	}
+	if s.RedirectWWW && strings.HasPrefix(strings.ToLower(domain), "www.") {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "redirect_www cannot be enabled on a domain that already starts with 'www.'"})
 		return
 	}
 	if s.ClientMaxBody != "" && !regexp.MustCompile(`^\d+[kKmMgG]?$`).MatchString(strings.TrimSpace(s.ClientMaxBody)) {

@@ -118,6 +118,29 @@ func (c *CaddyDriver) UpsertSite(cfg SiteConfig) error {
 	}
 
 	subroutes := []map[string]any{}
+	isNonWWW := !strings.HasPrefix(strings.ToLower(cfg.Domain), "www.")
+	if cfg.RedirectWWW && isNonWWW {
+		scheme := "{http.request.scheme}"
+		if cfg.ForceHTTPS {
+			scheme = "https"
+		}
+		subroutes = append(subroutes, map[string]any{
+			"handle": []map[string]any{{
+				"handler":     "static_response",
+				"status_code": 301,
+				"headers":     map[string][]string{"Location": {scheme + "://www." + cfg.Domain + "{http.request.uri}"}},
+			}},
+		})
+	} else if cfg.ForceHTTPS {
+		subroutes = append(subroutes, map[string]any{
+			"match": []map[string]any{{"protocol": "http"}},
+			"handle": []map[string]any{{
+				"handler":     "static_response",
+				"status_code": 301,
+				"headers":     map[string][]string{"Location": {"https://" + cfg.Domain + "{http.request.uri}"}},
+			}},
+		})
+	}
 	if cfg.WAFEnabled {
 		// Built-in Caddy WAF rules: block sensitive dotfiles, xmlrpc, and common traversal/SQLi/XSS patterns
 		subroutes = append(subroutes,

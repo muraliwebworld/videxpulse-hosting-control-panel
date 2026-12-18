@@ -25,7 +25,7 @@ server {
     listen 80;
     listen [::]:80;
     server_name {{ .Domain }};
-    return 301 https://{{ if .RedirectWWW }}www.{{ .NonWWWDomain }}{{ else }}$host{{ end }}$request_uri;
+    return 301 https://{{ if .RedirectWWW }}www.{{ .NonWWWDomain }}{{ else }}{{ .Domain }}{{ end }}$request_uri;
 }
 {{- end }}
 server {
@@ -121,6 +121,46 @@ server {
 }
 `
 
+func renderNginxVhost(cfg SiteConfig) (string, error) {
+	safeName := sanitizeDomainFilename(cfg.Domain)
+	tmpl, err := template.New("nginx_vhost").Parse(nginxVhostTemplate)
+	if err != nil {
+		return "", fmt.Errorf("parse nginx template: %w", err)
+	}
+
+	readTimeout := cfg.ProxyReadTimeout
+	if readTimeout == "" {
+		readTimeout = "300s"
+	}
+	nonWWW := strings.TrimPrefix(cfg.Domain, "www.")
+	canRedirectWWW := cfg.RedirectWWW && !strings.HasPrefix(strings.ToLower(cfg.Domain), "www.")
+
+	data := map[string]any{
+		"Domain":           cfg.Domain,
+		"SafeName":         safeName,
+		"UpstreamURL":      normalizeHTTPURL(cfg.UpstreamTarget),
+		"ClientMaxBody":    cfg.ClientMaxBody,
+		"ProxyReadTimeout": readTimeout,
+		"GzipEnabled":      cfg.GzipEnabled,
+		"SecurityHeaders":  cfg.SecurityHeaders,
+		"ProxyBuffering":   cfg.ProxyBuffering,
+		"ForceHTTPS":       cfg.ForceHTTPS,
+		"RedirectWWW":      canRedirectWWW,
+		"NonWWWDomain":     nonWWW,
+		"IndexFiles":       cfg.IndexFiles,
+		"CustomDirectives": cfg.CustomDirectives,
+		"Rules":            cfg.Rules,
+		"CustomCertPath":   cfg.CustomCertPath,
+		"CustomKeyPath":    cfg.CustomKeyPath,
+	}
+
+	var rendered bytes.Buffer
+	if err := tmpl.Execute(&rendered, data); err != nil {
+		return "", fmt.Errorf("render nginx vhost: %w", err)
+	}
+	return rendered.String(), nil
+}
+
 func (n *NginxDriver) UpsertSite(cfg SiteConfig) error {
 	if err := os.MkdirAll(n.SitesDir, 0755); err != nil {
 		return err
@@ -138,42 +178,13 @@ func (n *NginxDriver) UpsertSite(cfg SiteConfig) error {
 		_ = os.WriteFile(backupPath, existing, 0644)
 	}
 
-	tmpl, err := template.New("nginx_vhost").Parse(nginxVhostTemplate)
+	rendered, err := renderNginxVhost(cfg)
 	if err != nil {
-		return fmt.Errorf("parse nginx template: %w", err)
-	}
-
-	readTimeout := cfg.ProxyReadTimeout
-	if readTimeout == "" {
-		readTimeout = "300s"
-	}
-
-	data := map[string]any{
-		"Domain":           cfg.Domain,
-		"SafeName":         safeName,
-		"UpstreamURL":      normalizeHTTPURL(cfg.UpstreamTarget),
-		"ClientMaxBody":    cfg.ClientMaxBody,
-		"ProxyReadTimeout": readTimeout,
-		"GzipEnabled":      cfg.GzipEnabled,
-		"SecurityHeaders":  cfg.SecurityHeaders,
-		"ProxyBuffering":   cfg.ProxyBuffering,
-		"ForceHTTPS":       cfg.ForceHTTPS,
-		"RedirectWWW":      cfg.RedirectWWW,
-		"NonWWWDomain":     strings.TrimPrefix(cfg.Domain, "www."),
-		"IndexFiles":       cfg.IndexFiles,
-		"CustomDirectives": cfg.CustomDirectives,
-		"Rules":            cfg.Rules,
-		"CustomCertPath":   cfg.CustomCertPath,
-		"CustomKeyPath":    cfg.CustomKeyPath,
-	}
-
-	var rendered bytes.Buffer
-	if err := tmpl.Execute(&rendered, data); err != nil {
-		return fmt.Errorf("render nginx vhost: %w", err)
+		return err
 	}
 
 	// Write staging file and atomically rename into place
-	if err := os.WriteFile(tempPath, rendered.Bytes(), 0644); err != nil {
+	if err := os.WriteFile(tempPath, []byte(rendered), 0644); err != nil {
 		return fmt.Errorf("write temp vhost: %w", err)
 	}
 	if err := os.Rename(tempPath, finalPath); err != nil {
