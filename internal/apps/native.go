@@ -60,6 +60,11 @@ func DeployNativeApp(db *sql.DB, driver osdriver.OSDriver, req NativeAppRequest)
 	}
 
 	startCmd := strings.TrimSpace(req.StartCmd)
+	if startCmd != "" {
+		if _, err := validateStartCmd(startCmd); err != nil {
+			return NativeAppRecord{}, err
+		}
+	}
 	rtVer := strings.TrimSpace(req.RuntimeVersion)
 	extraPath := "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 	phpBin := "php"
@@ -140,6 +145,7 @@ func DeployNativeApp(db *sql.DB, driver osdriver.OSDriver, req NativeAppRequest)
 		return NativeAppRecord{}, fmt.Errorf("unsupported runtime: %s", req.Runtime)
 	}
 
+	ensureNativeAppUser(rootDir)
 	if err := writeNativeAppUnit(safeName, rootDir, extraPath, req.Port, startCmd, false); err != nil {
 		return NativeAppRecord{}, err
 	}
@@ -253,7 +259,84 @@ func sanitizeAppName(name string) string {
 	return strings.ToLower(strings.TrimSpace(r.Replace(name)))
 }
 
+// validateStartCmd checks that start_cmd uses an allow-listed executable prefix
+// and contains no shell metacharacters or control characters (V9-15).
+func validateStartCmd(startCmd string) ([]string, error) {
+	trimmed := strings.TrimSpace(startCmd)
+	if trimmed == "" {
+		return nil, fmt.Errorf("start command cannot be empty")
+	}
+	for _, bad := range []string{";", "|", "&", "`", "$(", "${", "<", ">", "\n", "\r", "\x00"} {
+		if strings.Contains(trimmed, bad) {
+			return nil, fmt.Errorf("start command contains disallowed shell operator %q", bad)
+		}
+	}
+	fields := strings.Fields(trimmed)
+	if len(fields) == 0 {
+		return nil, fmt.Errorf("start command cannot be empty")
+	}
+	bin := fields[0]
+	base := filepath.Base(bin)
+	allowedBase := base == "node" || base == "npm" || base == "npx" || base == "python3" ||
+		base == "php" || regexp.MustCompile(`^php[89]\.\d+$`).MatchString(base)
+	if !allowedBase {
+		return nil, fmt.Errorf("executable %q is not in native app allow-list (node, npm, npx, php, python3)", bin)
+	}
+	if filepath.IsAbs(bin) {
+		clean := filepath.Clean(bin)
+		allowedDir := strings.HasPrefix(clean, phpInstallBase+"/") ||
+			strings.HasPrefix(clean, nodeInstallBase+"/") ||
+			strings.HasPrefix(clean, "/usr/bin/") ||
+			strings.HasPrefix(clean, "/usr/local/bin/")
+		if !allowedDir {
+			return nil, fmt.Errorf("executable path %q is outside allowed runtime directories", bin)
+		}
+	}
+	return fields, nil
+}
+
+func resolveExecStart(startCmd, extraPath string) (string, error) {
+	fields, err := validateStartCmd(startCmd)
+	if err != nil {
+		return "", err
+	}
+	bin := fields[0]
+	if !filepath.IsAbs(bin) {
+		for _, dir := range strings.Split(extraPath, ":") {
+			if dir == "" {
+				continue
+			}
+			cand := filepath.Join(dir, bin)
+			if info, sErr := os.Stat(cand); sErr == nil && !info.IsDir() {
+				bin = cand
+				break
+			}
+		}
+		if !filepath.IsAbs(bin) {
+			if lp, lErr := exec.LookPath(bin); lErr == nil {
+				bin = lp
+			} else {
+				// Fallback standard system path for systemd ExecStart absolute path requirement
+				bin = filepath.Join("/usr/bin", bin)
+			}
+		}
+	}
+	fields[0] = bin
+	return strings.Join(fields, " "), nil
+}
+
+func ensureNativeAppUser(rootDir string) {
+	if err := exec.Command("id", "vxpanel-app").Run(); err != nil {
+		_ = exec.Command("useradd", "--system", "--no-create-home", "--shell", "/usr/sbin/nologin", "vxpanel-app").Run()
+	}
+	_ = exec.Command("chown", "-R", "vxpanel-app:vxpanel-app", rootDir).Run()
+}
+
 func writeNativeAppUnit(safeName, rootDir, extraPath string, port int, startCmd string, restart bool) error {
+	execStart, err := resolveExecStart(startCmd, extraPath)
+	if err != nil {
+		return err
+	}
 	unitName := "videxpulse-app-" + safeName + ".service"
 	unitContent := fmt.Sprintf(`[Unit]
 Description=VidexPulse Native App (%s)
@@ -261,17 +344,23 @@ After=network.target
 
 [Service]
 Type=simple
+User=vxpanel-app
+Group=vxpanel-app
 WorkingDirectory=%s
 Environment=PATH=%s
 Environment=PORT=%d
 Environment=NODE_ENV=production
-ExecStart=/bin/sh -c %q
+ExecStart=%s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=%s
 Restart=always
 RestartSec=3
 
 [Install]
 WantedBy=multi-user.target
-`, safeName, rootDir, extraPath, port, startCmd)
+`, safeName, rootDir, extraPath, port, execStart, rootDir)
 
 	if err := os.WriteFile(filepath.Join("/etc/systemd/system", unitName), []byte(unitContent), 0644); err != nil {
 		return fmt.Errorf("write systemd unit: %w", err)
@@ -346,6 +435,7 @@ func UpdateNativeAppRuntime(db *sql.DB, name, runtimeVersion string) (NativeAppR
 		return NativeAppRecord{}, fmt.Errorf("unsupported runtime: %s", rec.Runtime)
 	}
 
+	ensureNativeAppUser(rec.RootDir)
 	if err := writeNativeAppUnit(safeName, rec.RootDir, extraPath, rec.Port, newStartCmd, true); err != nil {
 		return NativeAppRecord{}, err
 	}

@@ -1,8 +1,14 @@
 package apps
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -67,6 +73,184 @@ const (
 	nodeInstallBase = "/usr/local/vxpanel/node"
 	phpInstallBase  = "/usr/local/vxpanel/php"
 )
+
+var semverPatchRe = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
+
+func validatePatchVersion(exact, fallback string) string {
+	clean := strings.TrimSpace(strings.TrimPrefix(exact, "v"))
+	if semverPatchRe.MatchString(clean) {
+		return clean
+	}
+	return fallback
+}
+
+func fetchSingleSHA256(checksumURL string) (string, error) {
+	client := &http.Client{Timeout: 20 * time.Second}
+	resp, err := client.Get(checksumURL)
+	if err != nil {
+		return "", fmt.Errorf("fetch checksum: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("checksum HTTP %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if err != nil {
+		return "", fmt.Errorf("read checksum: %w", err)
+	}
+	fields := strings.Fields(string(body))
+	if len(fields) == 0 || !regexp.MustCompile(`^[0-9a-fA-F]{64}$`).MatchString(fields[0]) {
+		return "", fmt.Errorf("invalid SHA-256 format in %s", checksumURL)
+	}
+	return strings.ToLower(fields[0]), nil
+}
+
+func fetchManifestSHA256(manifestURL, filename string) (string, error) {
+	client := &http.Client{Timeout: 20 * time.Second}
+	resp, err := client.Get(manifestURL)
+	if err != nil {
+		return "", fmt.Errorf("fetch checksum manifest: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("checksum manifest HTTP %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", fmt.Errorf("read checksum manifest: %w", err)
+	}
+	for _, line := range strings.Split(string(body), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && filepath.Base(fields[1]) == filename && regexp.MustCompile(`^[0-9a-fA-F]{64}$`).MatchString(fields[0]) {
+			return strings.ToLower(fields[0]), nil
+		}
+	}
+	return "", fmt.Errorf("SHA-256 for %s not found in manifest", filename)
+}
+
+func downloadVerifiedFile(dlURL, expectedSHA string, maxBytes int64) (string, error) {
+	if !regexp.MustCompile(`^[0-9a-fA-F]{64}$`).MatchString(expectedSHA) {
+		return "", fmt.Errorf("invalid expected SHA-256")
+	}
+	client := &http.Client{Timeout: 180 * time.Second}
+	resp, err := client.Get(dlURL)
+	if err != nil {
+		return "", fmt.Errorf("download archive: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("archive HTTP %d", resp.StatusCode)
+	}
+	return verifyAndWriteStream(resp.Body, expectedSHA, maxBytes)
+}
+
+func verifyAndWriteStream(r io.Reader, expectedSHA string, maxBytes int64) (string, error) {
+	if !regexp.MustCompile(`^[0-9a-fA-F]{64}$`).MatchString(expectedSHA) {
+		return "", fmt.Errorf("invalid expected SHA-256")
+	}
+	tmp, err := os.CreateTemp("", "vxpanel-runtime-*")
+	if err != nil {
+		return "", fmt.Errorf("create temp archive: %w", err)
+	}
+	tmpPath := tmp.Name()
+	hasher := sha256.New()
+	n, copyErr := io.Copy(io.MultiWriter(tmp, hasher), io.LimitReader(r, maxBytes+1))
+	tmp.Close()
+	if copyErr != nil {
+		_ = os.Remove(tmpPath)
+		return "", fmt.Errorf("write archive: %w", copyErr)
+	}
+	if n > maxBytes {
+		_ = os.Remove(tmpPath)
+		return "", fmt.Errorf("archive exceeds max size (%d bytes)", maxBytes)
+	}
+	gotSHA := hex.EncodeToString(hasher.Sum(nil))
+	if !strings.EqualFold(gotSHA, expectedSHA) {
+		_ = os.Remove(tmpPath)
+		return "", fmt.Errorf("SHA-256 mismatch (expected %s, got %s)", expectedSHA, gotSHA)
+	}
+	return tmpPath, nil
+}
+
+func safeExtractTarGz(tarPath, destDir string) error {
+	f, err := os.Open(tarPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		return err
+	}
+	defer gz.Close()
+
+	cleanDest := filepath.Clean(destDir)
+	tr := tar.NewReader(gz)
+	extracted := 0
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		if filepath.IsAbs(hdr.Name) || strings.Contains(hdr.Name, "..") {
+			return fmt.Errorf("unsafe tar member path: %s", hdr.Name)
+		}
+		if hdr.Typeflag != tar.TypeReg {
+			continue
+		}
+		base := filepath.Base(hdr.Name)
+		if base == "." || base == "/" || base == ".." {
+			continue
+		}
+		target := filepath.Join(cleanDest, base)
+		if !strings.HasPrefix(target, cleanDest+string(os.PathSeparator)) {
+			return fmt.Errorf("unsafe tar target path: %s", target)
+		}
+		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0755)
+		if err != nil {
+			return err
+		}
+		const maxMemberBytes = 256 << 20
+		n, copyErr := io.Copy(out, io.LimitReader(tr, maxMemberBytes+1))
+		closeErr := out.Close()
+		if copyErr != nil {
+			_ = os.Remove(target)
+			return copyErr
+		}
+		if closeErr != nil {
+			_ = os.Remove(target)
+			return closeErr
+		}
+		if n > maxMemberBytes {
+			_ = os.Remove(target)
+			return fmt.Errorf("tar member %s exceeds size limit", base)
+		}
+		extracted++
+	}
+	if extracted == 0 {
+		return fmt.Errorf("no regular files found in archive")
+	}
+	return nil
+}
+
+func verifyELFBinary(binPath string) error {
+	f, err := os.Open(binPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	var magic [4]byte
+	if _, err := io.ReadFull(f, magic[:]); err != nil {
+		return fmt.Errorf("read binary header: %w", err)
+	}
+	if !bytes.Equal(magic[:], []byte{0x7f, 'E', 'L', 'F'}) {
+		return fmt.Errorf("%s is not a valid ELF binary", filepath.Base(binPath))
+	}
+	return nil
+}
 
 // resolvePHPBinary returns the isolated Plesk-style PHP CLI binary path if installed,
 // falling back to /usr/bin/php<version> if present on the host.
@@ -134,8 +318,9 @@ func fetchLatestPHPReleases() map[string]string {
 		if s, ok := e.EOL.(string); ok && s != "" && s <= today {
 			continue
 		}
-		if strings.TrimSpace(e.Latest) != "" {
-			latest[cycle] = strings.TrimSpace(e.Latest)
+		cleanLatest := strings.TrimSpace(e.Latest)
+		if semverPatchRe.MatchString(cleanLatest) {
+			latest[cycle] = cleanLatest
 		}
 	}
 	return latest
@@ -263,7 +448,7 @@ func fetchLatestNodeReleases() map[int]string {
 		if err != nil || major < 20 || major%2 != 0 {
 			continue
 		}
-		if !seen[major] {
+		if !seen[major] && semverPatchRe.MatchString(clean) {
 			latest[major] = clean
 			seen[major] = true
 		}
@@ -337,12 +522,9 @@ func InstallRuntime(lang, version string) (string, error) {
 
 		// Plesk-style isolated prefix installation under /usr/local/vxpanel/php/<version>/bin
 		// so every PHP version (8.3.x, 8.4.x, 8.5.x, 8.6.x, ...) runs side-by-side regardless
-		// of whether the OS distro repo (apt/ppa:ondrej/php/dnf) has published packages yet.
+		// of whether the OS distro repo (apt/packages.sury.org/dnf) has published packages yet.
 		latestMap := fetchLatestPHPReleases()
-		exact := latestMap[version]
-		if exact == "" {
-			exact = version + ".0"
-		}
+		exact := validatePatchVersion(latestMap[version], version+".0")
 		arch := "x86_64"
 		if runtime.GOARCH == "arm64" {
 			arch = "aarch64"
@@ -356,48 +538,42 @@ func InstallRuntime(lang, version string) (string, error) {
 		cliURL := fmt.Sprintf("https://dl.static-php.dev/static-php-cli/common/php-%s-cli-linux-%s.tar.gz", exact, arch)
 		fpmURL := fmt.Sprintf("https://dl.static-php.dev/static-php-cli/common/php-%s-fpm-linux-%s.tar.gz", exact, arch)
 
-		downloadExtract := func(dlURL, destDir string) error {
-			tmpTar, tErr := os.CreateTemp("", "vxpanel-php-*.tar.gz")
-			if tErr != nil {
-				return tErr
+		downloadVerifyExtract := func(dlURL, destDir, binName string) error {
+			expectedSHA, sErr := fetchSingleSHA256(dlURL + ".sha256")
+			if sErr != nil {
+				return sErr
 			}
-			tmpPath := tmpTar.Name()
-			tmpTar.Close()
+			tmpPath, dErr := downloadVerifiedFile(dlURL, expectedSHA, 256<<20)
+			if dErr != nil {
+				return dErr
+			}
 			defer os.Remove(tmpPath)
-			if out, cErr := exec.Command("curl", "-fsSL", dlURL, "-o", tmpPath).CombinedOutput(); cErr != nil {
-				return fmt.Errorf("%w (%s)", cErr, strings.TrimSpace(string(out)))
+			if xErr := safeExtractTarGz(tmpPath, destDir); xErr != nil {
+				return xErr
 			}
-			if out, xErr := exec.Command("tar", "-xzf", tmpPath, "-C", destDir).CombinedOutput(); xErr != nil {
-				return fmt.Errorf("%w (%s)", xErr, strings.TrimSpace(string(out)))
+			binPath := filepath.Join(destDir, binName)
+			if eErr := verifyELFBinary(binPath); eErr != nil {
+				_ = os.Remove(binPath)
+				return eErr
 			}
-			return nil
+			return os.Chmod(binPath, 0755)
 		}
 
-		if err := downloadExtract(cliURL, binDir); err == nil {
-			_ = os.Chmod(filepath.Join(binDir, "php"), 0755)
-			if fpmErr := downloadExtract(fpmURL, binDir); fpmErr == nil {
-				_ = os.Chmod(filepath.Join(binDir, "php-fpm"), 0755)
-			}
-			// Expose /usr/bin/php<version> if not already a real OS binary, and update /usr/local/bin/php
+		if err := downloadVerifyExtract(cliURL, binDir, "php"); err == nil {
+			_ = downloadVerifyExtract(fpmURL, binDir, "php-fpm")
+			// Expose /usr/bin/php<version> only if not already a real OS binary;
+			// never overwrite global /usr/local/bin/php across versions (V9-16).
 			sysLink := "/usr/bin/php" + version
 			if info, sErr := os.Lstat(sysLink); os.IsNotExist(sErr) || (sErr == nil && info.Mode()&os.ModeSymlink != 0) {
 				_ = os.Remove(sysLink)
 				_ = os.Symlink(filepath.Join(binDir, "php"), sysLink)
 			}
-			for _, binName := range []string{"php", "php-fpm"} {
-				src := filepath.Join(binDir, binName)
-				if _, sErr := os.Stat(src); sErr == nil {
-					linkPath := filepath.Join("/usr/local/bin", binName)
-					_ = os.Remove(linkPath)
-					_ = os.Symlink(src, linkPath)
-				}
-			}
 			return fmt.Sprintf("PHP %s installed in isolated prefix %s", exact, targetDir), nil
 		}
 
-		// Fallback to OS package manager (apt / dnf) if static-php.dev archive is unavailable
+		// Fallback to OS package manager (apt / dnf) if static-php.dev archive/checksum is unavailable
 		if _, err := exec.LookPath("apt-get"); err == nil {
-			script := fmt.Sprintf(`set -e
+			const aptScript = `set -e
 export DEBIAN_FRONTEND=noninteractive
 if ! ls /etc/apt/sources.list.d/*sury* >/dev/null 2>&1 && ! dpkg -s debsuryorg-repository-php >/dev/null 2>&1; then
   apt-get update -y
@@ -411,25 +587,29 @@ if ! ls /etc/apt/sources.list.d/*sury* >/dev/null 2>&1 && ! dpkg -s debsuryorg-r
   add-apt-repository -y --remove ppa:ondrej/php >/dev/null 2>&1 || true
 fi
 apt-get update -y
-if ! apt-cache show php%[1]s-fpm >/dev/null 2>&1; then
-  echo "PHP %[1]s (%[2]s) could not be downloaded from static-php.dev and php%[1]s-fpm is not yet published in packages.sury.org/php for this Ubuntu/Debian release." >&2
+if ! apt-cache show "php${PHP_VERSION}-fpm" >/dev/null 2>&1; then
+  echo "PHP ${PHP_VERSION} (${PHP_EXACT}) could not be downloaded with verified checksum from static-php.dev and php${PHP_VERSION}-fpm is not yet published in packages.sury.org/php for this Ubuntu/Debian release." >&2
   exit 1
 fi
-apt-get install -y php%[1]s-fpm php%[1]s-cli php%[1]s-mysql php%[1]s-xml php%[1]s-curl php%[1]s-mbstring php%[1]s-zip php%[1]s-gd php%[1]s-intl
-systemctl enable --now php%[1]s-fpm
-`, version, exact)
-			if out, err := exec.Command("bash", "-c", script).CombinedOutput(); err != nil {
+apt-get install -y "php${PHP_VERSION}-fpm" "php${PHP_VERSION}-cli" "php${PHP_VERSION}-mysql" "php${PHP_VERSION}-xml" "php${PHP_VERSION}-curl" "php${PHP_VERSION}-mbstring" "php${PHP_VERSION}-zip" "php${PHP_VERSION}-gd" "php${PHP_VERSION}-intl"
+systemctl enable --now "php${PHP_VERSION}-fpm"
+`
+			cmd := exec.Command("bash", "-c", aptScript)
+			cmd.Env = append(os.Environ(), "PHP_VERSION="+version, "PHP_EXACT="+exact)
+			if out, err := cmd.CombinedOutput(); err != nil {
 				return "", fmt.Errorf("PHP %s install failed: %w (%s)", version, err, strings.TrimSpace(string(out)))
 			}
 			return fmt.Sprintf("PHP %s (FPM + extensions) installed and running", version), nil
 		}
 		// AlmaLinux / RHEL fallback via dnf
 		nodot := strings.ReplaceAll(version, ".", "")
-		script := fmt.Sprintf(`set -e
-dnf install -y php%s-php-fpm php%s-php-cli php%s-php-mysqlnd php%s-php-xml php%s-php-mbstring || dnf install -y php php-fpm php-cli php-mysqlnd
-systemctl enable --now php%s-php-fpm || systemctl enable --now php-fpm
-`, nodot, nodot, nodot, nodot, nodot, nodot)
-		if out, err := exec.Command("bash", "-c", script).CombinedOutput(); err != nil {
+		const dnfScript = `set -e
+dnf install -y "php${PHP_NODOT}-php-fpm" "php${PHP_NODOT}-php-cli" "php${PHP_NODOT}-php-mysqlnd" "php${PHP_NODOT}-php-xml" "php${PHP_NODOT}-php-mbstring" || dnf install -y php php-fpm php-cli php-mysqlnd
+systemctl enable --now "php${PHP_NODOT}-php-fpm" || systemctl enable --now php-fpm
+`
+		cmd := exec.Command("bash", "-c", dnfScript)
+		cmd.Env = append(os.Environ(), "PHP_NODOT="+nodot)
+		if out, err := cmd.CombinedOutput(); err != nil {
 			return "", fmt.Errorf("PHP %s install failed: %w (%s)", version, err, strings.TrimSpace(string(out)))
 		}
 		return fmt.Sprintf("PHP %s installed", version), nil
@@ -443,33 +623,33 @@ systemctl enable --now php%s-php-fpm || systemctl enable --now php-fpm
 			return "", fmt.Errorf("invalid Node.js version: %s", version)
 		}
 		latestMap := fetchLatestNodeReleases()
-		exact := latestMap[major]
+		exact := validatePatchVersion(latestMap[major], "")
 		if exact == "" {
-			exact = version
-			if !strings.Contains(exact, ".") {
-				exact = version + ".0.0"
+			fallback := version
+			if !strings.Contains(fallback, ".") {
+				fallback = version + ".0.0"
 			}
+			exact = validatePatchVersion(fallback, fmt.Sprintf("%d.0.0", major))
 		}
 		arch := "x64"
 		if runtime.GOARCH == "arm64" {
 			arch = "arm64"
 		}
 		targetDir := filepath.Join(nodeInstallBase, fmt.Sprintf("v%d", major))
-		url := fmt.Sprintf("https://nodejs.org/dist/v%s/node-v%s-linux-%s.tar.xz", exact, exact, arch)
+		tarName := fmt.Sprintf("node-v%s-linux-%s.tar.xz", exact, arch)
+		baseURL := fmt.Sprintf("https://nodejs.org/dist/v%s", exact)
 		if err := os.MkdirAll(targetDir, 0755); err != nil {
 			return "", fmt.Errorf("create target dir: %w", err)
 		}
-		tmpTar, err := os.CreateTemp("", "vxpanel-node-*.tar.xz")
+		expectedSHA, err := fetchManifestSHA256(baseURL+"/SHASUMS256.txt", tarName)
 		if err != nil {
-			return "", fmt.Errorf("create temp archive: %w", err)
+			return "", fmt.Errorf("Node.js v%s checksum failed: %w", exact, err)
 		}
-		tmpTarPath := tmpTar.Name()
-		tmpTar.Close()
+		tmpTarPath, err := downloadVerifiedFile(baseURL+"/"+tarName, expectedSHA, 256<<20)
+		if err != nil {
+			return "", fmt.Errorf("Node.js v%s download failed: %w", exact, err)
+		}
 		defer os.Remove(tmpTarPath)
-
-		if out, err := exec.Command("curl", "-fsSL", url, "-o", tmpTarPath).CombinedOutput(); err != nil {
-			return "", fmt.Errorf("Node.js v%s download failed: %w (%s)", exact, err, strings.TrimSpace(string(out)))
-		}
 		if out, err := exec.Command("tar", "-xJf", tmpTarPath, "-C", targetDir, "--strip-components=1").CombinedOutput(); err != nil {
 			return "", fmt.Errorf("Node.js v%s extract failed: %w (%s)", exact, err, strings.TrimSpace(string(out)))
 		}
@@ -510,24 +690,28 @@ func UninstallRuntime(lang, version string) (string, error) {
 			removedIsolated = true
 		}
 		if _, err := exec.LookPath("apt-get"); err == nil {
-			script := fmt.Sprintf(`set -e
+			const aptUninstall = `set -e
 export DEBIAN_FRONTEND=noninteractive
-systemctl stop php%[1]s-fpm || true
-systemctl disable php%[1]s-fpm || true
-apt-get remove -y "php%[1]s-*" || true
+systemctl stop "php${PHP_VERSION}-fpm" || true
+systemctl disable "php${PHP_VERSION}-fpm" || true
+apt-get remove -y "php${PHP_VERSION}-*" || true
 apt-get autoremove -y || true
-`, version)
-			if out, err := exec.Command("bash", "-c", script).CombinedOutput(); err != nil && !removedIsolated {
+`
+			cmd := exec.Command("bash", "-c", aptUninstall)
+			cmd.Env = append(os.Environ(), "PHP_VERSION="+version)
+			if out, err := cmd.CombinedOutput(); err != nil && !removedIsolated {
 				return "", fmt.Errorf("PHP %s uninstall failed: %w (%s)", version, err, strings.TrimSpace(string(out)))
 			}
 			return fmt.Sprintf("PHP %s uninstalled", version), nil
 		}
 		nodot := strings.ReplaceAll(version, ".", "")
-		script := fmt.Sprintf(`set -e
-systemctl stop php%s-php-fpm || true
-dnf remove -y "php%s-*" || true
-`, nodot, nodot)
-		if out, err := exec.Command("bash", "-c", script).CombinedOutput(); err != nil && !removedIsolated {
+		const dnfUninstall = `set -e
+systemctl stop "php${PHP_NODOT}-php-fpm" || true
+dnf remove -y "php${PHP_NODOT}-*" || true
+`
+		cmd := exec.Command("bash", "-c", dnfUninstall)
+		cmd.Env = append(os.Environ(), "PHP_NODOT="+nodot)
+		if out, err := cmd.CombinedOutput(); err != nil && !removedIsolated {
 			return "", fmt.Errorf("PHP %s uninstall failed: %w (%s)", version, err, strings.TrimSpace(string(out)))
 		}
 		return fmt.Sprintf("PHP %s uninstalled", version), nil
