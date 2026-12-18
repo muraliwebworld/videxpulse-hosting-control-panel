@@ -402,6 +402,15 @@ EOF
   echo -e "  Security Stack : CrowdSec IPS + Kernel Sysctl + Host Firewall"
   echo -e "  Config File    : ${CONFIG_DIR}/config.env"
   echo -e "  Credentials    : ${YELLOW}${creds_file}${NC} (mode 0600 — read & delete after login)"
+  echo -e "${GREEN}------------------------------------------------------------------${NC}"
+  echo -e "  ${YELLOW}Cloud Firewall / AWS Lightsail / EC2 Networking (Required Ports):${NC}"
+  echo -e "    22/tcp            SSH"
+  echo -e "    80/tcp            HTTP & Let's Encrypt / ACME SSL"
+  echo -e "    443/tcp + udp     HTTPS & HTTP/3 (Caddy / Nginx)"
+  echo -e "    ${VXPANEL_PORT}/tcp          Initial Panel Setup (https://${server_ip}:${VXPANEL_PORT})"
+  echo -e "    21/tcp            FTP (optional, + 40000-40100/tcp passive)"
+  echo -e "  ${BLUE}Lightsail Tip:${NC} Instance -> Networking -> IPv4 Firewall -> + Add rule -> Custom -> TCP -> ${VXPANEL_PORT}"
+  echo -e "  ${BLUE}Next Step    :${NC} Map a domain (e.g. panel.yourdomain.com -> 127.0.0.1:${VXPANEL_PORT}), then close ${VXPANEL_PORT}/tcp."
   echo -e "${GREEN}==================================================================${NC}"
 }
 

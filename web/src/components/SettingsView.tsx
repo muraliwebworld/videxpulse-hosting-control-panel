@@ -215,6 +215,60 @@ function FirewallPanel() {
 
       {msg && <p className="text-xs text-indigo-300">{msg}</p>}
 
+      <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3 text-xs">
+        <div>
+          <h3 className="text-sm font-semibold text-white">Cloud Firewall &amp; Lightsail / EC2 Networking (Sample Rules)</h3>
+          <p className="text-slate-400 mt-0.5">
+            In addition to host UFW/Firewalld rules below, open these ports in your cloud provider&apos;s security group
+            (e.g. <span className="text-indigo-300">AWS Lightsail → Instance → Networking → IPv4/IPv6 Firewall → + Add rule → Custom</span>):
+          </p>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse">
+            <thead>
+              <tr className="border-b border-slate-800 text-slate-400">
+                <th className="py-1.5 pr-4 font-medium">Application</th>
+                <th className="py-1.5 pr-4 font-medium">Protocol</th>
+                <th className="py-1.5 pr-4 font-medium">Port / Range</th>
+                <th className="py-1.5 font-medium">Purpose</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/60 font-mono text-[11px] text-slate-200">
+              <tr>
+                <td className="py-1.5 pr-4 font-sans">SSH</td>
+                <td className="py-1.5 pr-4">TCP</td>
+                <td className="py-1.5 pr-4 text-emerald-300">22</td>
+                <td className="py-1.5 font-sans text-slate-400">Server SSH access (restrict to your IP if possible)</td>
+              </tr>
+              <tr>
+                <td className="py-1.5 pr-4 font-sans">HTTP</td>
+                <td className="py-1.5 pr-4">TCP</td>
+                <td className="py-1.5 pr-4 text-emerald-300">80</td>
+                <td className="py-1.5 font-sans text-slate-400">Web traffic &amp; Let&apos;s Encrypt / ACME SSL verification</td>
+              </tr>
+              <tr>
+                <td className="py-1.5 pr-4 font-sans">HTTPS</td>
+                <td className="py-1.5 pr-4">TCP / UDP</td>
+                <td className="py-1.5 pr-4 text-emerald-300">443</td>
+                <td className="py-1.5 font-sans text-slate-400">HTTPS &amp; HTTP/3 (Caddy / Nginx)</td>
+              </tr>
+              <tr>
+                <td className="py-1.5 pr-4 font-sans">Custom (VXPanel)</td>
+                <td className="py-1.5 pr-4">TCP</td>
+                <td className="py-1.5 pr-4 text-amber-300">8443</td>
+                <td className="py-1.5 font-sans text-slate-400">First-time setup (<code className="text-indigo-300">https://&lt;IP&gt;:8443</code>); close after mapping domain to <code className="text-indigo-300">443</code></td>
+              </tr>
+              <tr>
+                <td className="py-1.5 pr-4 font-sans">Custom (FTP)</td>
+                <td className="py-1.5 pr-4">TCP</td>
+                <td className="py-1.5 pr-4 text-slate-300">21, 40000-40100</td>
+                <td className="py-1.5 font-sans text-slate-400">Optional — only needed if you use FTP Users</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
       <pre className="p-4 rounded-xl bg-slate-950 border border-slate-800 font-mono text-xs text-slate-200 overflow-x-auto whitespace-pre-wrap">
         {rules || 'Loading firewall rules...'}
       </pre>
