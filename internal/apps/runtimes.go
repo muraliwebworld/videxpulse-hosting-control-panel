@@ -236,6 +236,120 @@ func safeExtractTarGz(tarPath, destDir string) error {
 	return nil
 }
 
+// safeExtractTarXz decompresses an .xz tarball via xz -dc and extracts it in Go
+// with path-traversal, symlink-escape, and per-member size protections (V9-14).
+func safeExtractTarXz(xzPath, destDir string, stripComponents int) error {
+	cmd := exec.Command("xz", "-dc", xzPath)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("xz start failed: %w", err)
+	}
+	extractErr := safeExtractTarStream(stdout, destDir, stripComponents)
+	waitErr := cmd.Wait()
+	if extractErr != nil {
+		return extractErr
+	}
+	if waitErr != nil {
+		return fmt.Errorf("xz decompress failed: %w (%s)", waitErr, strings.TrimSpace(stderr.String()))
+	}
+	return nil
+}
+
+func safeExtractTarStream(r io.Reader, destDir string, stripComponents int) error {
+	cleanDest := filepath.Clean(destDir)
+	tr := tar.NewReader(r)
+	extracted := 0
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		if filepath.IsAbs(hdr.Name) || strings.Contains(hdr.Name, "..") {
+			return fmt.Errorf("unsafe tar member path: %s", hdr.Name)
+		}
+		rel := filepath.ToSlash(strings.TrimPrefix(hdr.Name, "./"))
+		for i := 0; i < stripComponents; i++ {
+			idx := strings.IndexByte(rel, '/')
+			if idx < 0 {
+				rel = ""
+				break
+			}
+			rel = rel[idx+1:]
+		}
+		rel = strings.TrimPrefix(rel, "/")
+		if rel == "" || rel == "." {
+			continue
+		}
+		target := filepath.Join(cleanDest, filepath.FromSlash(rel))
+		if target != cleanDest && !strings.HasPrefix(target, cleanDest+string(os.PathSeparator)) {
+			return fmt.Errorf("unsafe tar target path: %s", target)
+		}
+		switch hdr.Typeflag {
+		case tar.TypeDir:
+			if err := os.MkdirAll(target, 0755); err != nil {
+				return err
+			}
+		case tar.TypeReg:
+			if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+				return err
+			}
+			mode := os.FileMode(hdr.Mode) & 0777
+			if mode == 0 {
+				mode = 0644
+			}
+			out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+			if err != nil {
+				return err
+			}
+			const maxMemberBytes = 256 << 20
+			n, copyErr := io.Copy(out, io.LimitReader(tr, maxMemberBytes+1))
+			closeErr := out.Close()
+			if copyErr != nil {
+				_ = os.Remove(target)
+				return copyErr
+			}
+			if closeErr != nil {
+				_ = os.Remove(target)
+				return closeErr
+			}
+			if n > maxMemberBytes {
+				_ = os.Remove(target)
+				return fmt.Errorf("tar member %s exceeds size limit", rel)
+			}
+			extracted++
+		case tar.TypeSymlink:
+			if filepath.IsAbs(hdr.Linkname) {
+				return fmt.Errorf("unsafe absolute symlink in tar: %s -> %s", rel, hdr.Linkname)
+			}
+			resolvedLink := filepath.Clean(filepath.Join(filepath.Dir(target), filepath.FromSlash(hdr.Linkname)))
+			if resolvedLink != cleanDest && !strings.HasPrefix(resolvedLink, cleanDest+string(os.PathSeparator)) {
+				return fmt.Errorf("unsafe symlink target escapes destDir: %s -> %s", rel, hdr.Linkname)
+			}
+			if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+				return err
+			}
+			_ = os.Remove(target)
+			if err := os.Symlink(hdr.Linkname, target); err != nil {
+				return err
+			}
+		default:
+			continue
+		}
+	}
+	if extracted == 0 {
+		return fmt.Errorf("no regular files found in archive")
+	}
+	return nil
+}
+
 func verifyELFBinary(binPath string) error {
 	f, err := os.Open(binPath)
 	if err != nil {
@@ -650,16 +764,11 @@ systemctl enable --now "php${PHP_NODOT}-php-fpm" || systemctl enable --now php-f
 			return "", fmt.Errorf("Node.js v%s download failed: %w", exact, err)
 		}
 		defer os.Remove(tmpTarPath)
-		if out, err := exec.Command("tar", "-xJf", tmpTarPath, "-C", targetDir, "--strip-components=1").CombinedOutput(); err != nil {
-			return "", fmt.Errorf("Node.js v%s extract failed: %w (%s)", exact, err, strings.TrimSpace(string(out)))
+		if err := safeExtractTarXz(tmpTarPath, targetDir, 1); err != nil {
+			return "", fmt.Errorf("Node.js v%s extract failed: %w", exact, err)
 		}
-		for _, binName := range []string{"node", "npm", "npx"} {
-			linkPath := filepath.Join("/usr/local/bin", binName)
-			_ = os.Remove(linkPath)
-			if err := os.Symlink(filepath.Join(targetDir, "bin", binName), linkPath); err != nil {
-				return "", fmt.Errorf("symlink %s failed: %w", binName, err)
-			}
-		}
+		// Keep each Node.js version isolated under /usr/local/vxpanel/node/v<major>/bin
+		// without overwriting global /usr/local/bin/{node,npm,npx} symlinks (V9-16).
 		return fmt.Sprintf("Node.js v%s installed at %s", exact, targetDir), nil
 
 	default:

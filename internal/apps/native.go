@@ -325,11 +325,23 @@ func resolveExecStart(startCmd, extraPath string) (string, error) {
 	return strings.Join(fields, " "), nil
 }
 
+func isSafeNativeAppRoot(rootDir string) (string, bool) {
+	clean := filepath.Clean(rootDir)
+	if !strings.HasPrefix(clean, "/var/www/") || clean == "/var/www" {
+		return "", false
+	}
+	return clean, true
+}
+
 func ensureNativeAppUser(rootDir string) {
+	clean, ok := isSafeNativeAppRoot(rootDir)
+	if !ok {
+		return
+	}
 	if err := exec.Command("id", "vxpanel-app").Run(); err != nil {
 		_ = exec.Command("useradd", "--system", "--no-create-home", "--shell", "/usr/sbin/nologin", "vxpanel-app").Run()
 	}
-	_ = exec.Command("chown", "-R", "vxpanel-app:vxpanel-app", rootDir).Run()
+	_ = exec.Command("chown", "-R", "vxpanel-app:vxpanel-app", clean).Run()
 }
 
 func writeNativeAppUnit(safeName, rootDir, extraPath string, port int, startCmd string, restart bool) error {
@@ -398,6 +410,10 @@ func UpdateNativeAppRuntime(db *sql.DB, name, runtimeVersion string) (NativeAppR
 	if rec.Runtime == "static" {
 		return NativeAppRecord{}, fmt.Errorf("static apps do not use a PHP or Node.js runtime version")
 	}
+	if _, err := validateStartCmd(rec.StartCmd); err != nil {
+		return NativeAppRecord{}, fmt.Errorf("stored start_cmd for %q is no longer valid: %w", safeName, err)
+	}
+	appRoot := filepath.Join("/var/www", safeName)
 
 	extraPath := "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 	newStartCmd := rec.StartCmd
@@ -418,7 +434,7 @@ func UpdateNativeAppRuntime(db *sql.DB, name, runtimeVersion string) (NativeAppR
 		}
 		// If start_cmd uses PHP's built-in server (-S 127.0.0.1:<port> -t <rootDir>), update binary path
 		if strings.Contains(newStartCmd, fmt.Sprintf("-S 127.0.0.1:%d", rec.Port)) {
-			newStartCmd = fmt.Sprintf("%s -S 127.0.0.1:%d -t %s", phpBin, rec.Port, rec.RootDir)
+			newStartCmd = fmt.Sprintf("%s -S 127.0.0.1:%d -t %s", phpBin, rec.Port, appRoot)
 		}
 	case "nodejs":
 		if rtVer != "" {
@@ -435,8 +451,8 @@ func UpdateNativeAppRuntime(db *sql.DB, name, runtimeVersion string) (NativeAppR
 		return NativeAppRecord{}, fmt.Errorf("unsupported runtime: %s", rec.Runtime)
 	}
 
-	ensureNativeAppUser(rec.RootDir)
-	if err := writeNativeAppUnit(safeName, rec.RootDir, extraPath, rec.Port, newStartCmd, true); err != nil {
+	ensureNativeAppUser(appRoot)
+	if err := writeNativeAppUnit(safeName, appRoot, extraPath, rec.Port, newStartCmd, true); err != nil {
 		return NativeAppRecord{}, err
 	}
 

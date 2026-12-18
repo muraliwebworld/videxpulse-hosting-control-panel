@@ -180,3 +180,44 @@ func TestValidateStartCmd_V9_15(t *testing.T) {
 		}
 	}
 }
+
+func TestSafeExtractTarStream_V9_14_Node(t *testing.T) {
+	// Rejects symlink escaping destDir
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	_ = tw.WriteHeader(&tar.Header{Name: "node-v26/bin/escape", Typeflag: tar.TypeSymlink, Linkname: "../../../etc/passwd", Mode: 0777})
+	_ = tw.Close()
+	if err := safeExtractTarStream(bytes.NewReader(buf.Bytes()), t.TempDir(), 1); err == nil {
+		t.Fatal("expected symlink escaping destDir to be rejected")
+	}
+
+	// Accepts valid stripped structure + internal relative symlink
+	buf.Reset()
+	tw = tar.NewWriter(&buf)
+	_ = tw.WriteHeader(&tar.Header{Name: "node-v26/lib/npm-cli.js", Typeflag: tar.TypeReg, Size: 2, Mode: 0755})
+	_, _ = tw.Write([]byte("ok"))
+	_ = tw.WriteHeader(&tar.Header{Name: "node-v26/bin/npm", Typeflag: tar.TypeSymlink, Linkname: "../lib/npm-cli.js", Mode: 0777})
+	_ = tw.Close()
+
+	dest := t.TempDir()
+	if err := safeExtractTarStream(bytes.NewReader(buf.Bytes()), dest, 1); err != nil {
+		t.Fatalf("expected valid stripped tar stream to succeed, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dest, "lib", "npm-cli.js")); err != nil {
+		t.Fatalf("expected lib/npm-cli.js to exist, got %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(dest, "bin", "npm")); err != nil {
+		t.Fatalf("expected bin/npm symlink to exist, got %v", err)
+	}
+}
+
+func TestIsSafeNativeAppRoot_V9_17(t *testing.T) {
+	if _, ok := isSafeNativeAppRoot("/var/www/sarwa-spa"); !ok {
+		t.Fatal("expected /var/www/sarwa-spa to be allowed")
+	}
+	for _, bad := range []string{"/", "/etc", "/var/www", "/var/www/", "/var/www/../etc"} {
+		if _, ok := isSafeNativeAppRoot(bad); ok {
+			t.Errorf("expected %q to be rejected", bad)
+		}
+	}
+}
