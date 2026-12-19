@@ -9,6 +9,7 @@ import {
   FolderArchive,
   Save,
   Shield,
+  Trash2,
   Upload,
   CheckCircle2,
   AlertCircle,
@@ -54,6 +55,52 @@ export function FileManagerView() {
   } | null>(null);
   const [nameInput, setNameInput] = useState('');
   const [nameError, setNameError] = useState('');
+  const [uploadState, setUploadState] = useState<{
+    filename: string;
+    percent: number;
+    phase: 'uploading' | 'extracting';
+  } | null>(null);
+  const [deleteTargets, setDeleteTargets] = useState<string[] | null>(null);
+  const [deleting, setDeleting] = useState(false);
+
+  const uploadWithProgress = (
+    formData: FormData,
+    filename: string,
+    autoExtract: boolean
+  ): Promise<{ ok: boolean; data: Record<string, unknown> }> =>
+    new Promise((resolve) => {
+      setUploadState({ filename, percent: 0, phase: 'uploading' });
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', '/api/v1/files/upload', true);
+      xhr.withCredentials = true;
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable) {
+          const pct = Math.min(100, Math.round((ev.loaded / ev.total) * 100));
+          setUploadState({
+            filename,
+            percent: pct,
+            phase: pct >= 100 && autoExtract ? 'extracting' : 'uploading',
+          });
+        }
+      };
+      xhr.onload = () => {
+        setUploadState(null);
+        if (xhr.status === 401) {
+          window.dispatchEvent(new Event('vxpanel:unauthorized'));
+        }
+        try {
+          const data = JSON.parse(xhr.responseText || '{}');
+          resolve({ ok: xhr.status >= 200 && xhr.status < 300, data });
+        } catch {
+          resolve({ ok: false, data: { error: `Upload failed (HTTP ${xhr.status})` } });
+        }
+      };
+      xhr.onerror = () => {
+        setUploadState(null);
+        resolve({ ok: false, data: { error: 'Network error during upload' } });
+      };
+      xhr.send(formData);
+    });
 
   const loadDir = async (targetPath: string) => {
     setLoading(true);
@@ -146,16 +193,12 @@ export function FileManagerView() {
     const formData = new FormData();
     formData.append('dir', cwd);
     formData.append('file', file);
-    const res = await apiFetch('/api/v1/files/upload', {
-      method: 'POST',
-      body: formData,
-    });
-    const data = await res.json();
-    if (res.ok) {
+    const { ok, data } = await uploadWithProgress(formData, file.name, false);
+    if (ok) {
       setToast({ type: 'ok', text: `Uploaded ${file.name} (${data.bytes} bytes)` });
       loadDir(cwd);
     } else {
-      setToast({ type: 'err', text: data.error || 'Upload failed' });
+      setToast({ type: 'err', text: String(data.error || 'Upload failed') });
     }
   };
 
@@ -220,19 +263,15 @@ export function FileManagerView() {
       if (clean) {
         formData.append('extract_dir', `${cwd.replace(/\/$/, '')}/${clean}`);
       }
-      const res = await apiFetch('/api/v1/files/upload', {
-        method: 'POST',
-        body: formData,
-      });
-      const data = await res.json();
-      if (res.ok) {
+      const { ok, data } = await uploadWithProgress(formData, modal.file.name, true);
+      if (ok) {
         setToast({
           type: 'ok',
           text: `Uploaded & extracted ${modal.file.name} (${data.extracted_files ?? 0} files)`,
         });
         loadDir(cwd);
       } else {
-        setToast({ type: 'err', text: data.error || 'Upload failed' });
+        setToast({ type: 'err', text: String(data.error || 'Upload failed') });
       }
     } else if (modal.mode === 'extract-zip' && modal.entry) {
       const targetDir = clean ? `${cwd.replace(/\/$/, '')}/${clean}` : cwd;
@@ -300,6 +339,37 @@ export function FileManagerView() {
       loadDir(cwd);
     } else {
       setToast({ type: 'err', text: data.error || 'Permission update failed' });
+    }
+  };
+
+  const confirmDelete = async () => {
+    if (!deleteTargets || deleteTargets.length === 0) return;
+    setDeleting(true);
+    setToast(null);
+    try {
+      const res = await apiFetch('/api/v1/files/delete', {
+        method: 'POST',
+        body: JSON.stringify({ paths: deleteTargets }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        if (selectedFile && deleteTargets.some((p) => selectedFile === p || selectedFile.startsWith(p + '/'))) {
+          setSelectedFile(null);
+          setEditorContent('');
+          setDirty(false);
+        }
+        setToast({
+          type: 'ok',
+          text: `Deleted ${data.deleted ?? deleteTargets.length} item(s).`,
+        });
+        setDeleteTargets(null);
+        await loadDir(cwd);
+      } else {
+        setToast({ type: 'err', text: data.error || 'Delete failed' });
+        setDeleteTargets(null);
+      }
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -375,17 +445,50 @@ export function FileManagerView() {
           </label>
 
           {selectedCount > 0 && (
-            <button
-              type="button"
-              onClick={handleCompressSelected}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-medium text-white"
-            >
-              <Archive className="w-3.5 h-3.5" />
-              <span>Compress ({selectedCount}) to ZIP</span>
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={handleCompressSelected}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-medium text-white"
+              >
+                <Archive className="w-3.5 h-3.5" />
+                <span>Compress ({selectedCount}) to ZIP</span>
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setDeleteTargets(entries.filter((e) => checkedPaths[e.path]).map((e) => e.path))
+                }
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600/20 border border-rose-500/40 hover:bg-rose-600/40 text-xs font-medium text-rose-300"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Delete ({selectedCount})</span>
+              </button>
+            </>
           )}
         </div>
       </div>
+
+      {uploadState && (
+        <div className="bg-indigo-950/40 border border-indigo-500/40 rounded-xl px-4 py-3 space-y-2 text-xs">
+          <div className="flex items-center justify-between text-indigo-200 font-medium">
+            <span className="truncate pr-3">
+              {uploadState.phase === 'extracting'
+                ? `Extracting ${uploadState.filename} on server...`
+                : `Uploading ${uploadState.filename}...`}
+            </span>
+            <span className="font-mono shrink-0">{uploadState.percent}%</span>
+          </div>
+          <div className="w-full h-2 rounded-full bg-slate-900 overflow-hidden">
+            <div
+              className={`h-full rounded-full transition-all duration-150 ${
+                uploadState.phase === 'extracting' ? 'bg-emerald-500 animate-pulse w-full' : 'bg-indigo-500'
+              }`}
+              style={uploadState.phase === 'uploading' ? { width: `${uploadState.percent}%` } : undefined}
+            />
+          </div>
+        </div>
+      )}
 
       {toast && (
         <div
@@ -491,6 +594,14 @@ export function FileManagerView() {
                         <Download className="w-3.5 h-3.5" />
                       </button>
                     )}
+                    <button
+                      type="button"
+                      onClick={() => setDeleteTargets([entry.path])}
+                      className="p-1 rounded bg-slate-800 hover:bg-rose-600/40 text-rose-300"
+                      title={entry.is_dir ? 'Delete folder' : 'Delete file'}
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
                   </div>
                 </div>
               ))
@@ -534,6 +645,51 @@ export function FileManagerView() {
           )}
         </div>
       </div>
+
+      {deleteTargets && (
+        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-slate-900 border border-rose-500/40 rounded-xl p-5 space-y-4 text-xs">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+                <Trash2 className="w-4 h-4 text-rose-400" />
+                <span>Confirm Delete</span>
+              </h3>
+              <button
+                type="button"
+                onClick={() => setDeleteTargets(null)}
+                className="text-slate-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-slate-300">
+              Permanently delete {deleteTargets.length} selected item(s)? Folders and all contents inside will be removed.
+            </p>
+            <div className="max-h-36 overflow-y-auto bg-slate-950 border border-slate-800 rounded-lg p-2.5 space-y-1 font-mono text-[11px] text-rose-200">
+              {deleteTargets.map((p) => (
+                <div key={p} className="truncate">{p}</div>
+              ))}
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDeleteTargets(null)}
+                className="px-3 py-1.5 rounded bg-slate-800 text-slate-200"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={confirmDelete}
+                className="px-4 py-1.5 rounded bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white font-medium"
+              >
+                {deleting ? 'Deleting...' : 'Delete Permanently'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {chmodEntry && (
         <div className="fixed inset-0 bg-black/70 flex items-center justify-center p-4 z-50">

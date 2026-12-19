@@ -366,7 +366,7 @@ func verifyELFBinary(binPath string) error {
 	return nil
 }
 
-// resolvePHPBinary returns the isolated Plesk-style PHP CLI binary path if installed,
+// resolvePHPBinary returns the isolated PHP CLI binary path if installed,
 // falling back to /usr/bin/php<version> if present on the host.
 func resolvePHPBinary(version string) string {
 	if version == "" {
@@ -634,7 +634,7 @@ func InstallRuntime(lang, version string) (string, error) {
 			return "", fmt.Errorf("PHP %s is end-of-life (EOL); please install PHP 8.3 or newer", version)
 		}
 
-		// Plesk-style isolated prefix installation under /usr/local/vxpanel/php/<version>/bin
+		// Isolated prefix installation under /usr/local/vxpanel/php/<version>/bin
 		// so every PHP version (8.3.x, 8.4.x, 8.5.x, 8.6.x, ...) runs side-by-side regardless
 		// of whether the OS distro repo (apt/packages.sury.org/dnf) has published packages yet.
 		latestMap := fetchLatestPHPReleases()

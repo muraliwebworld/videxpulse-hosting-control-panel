@@ -35,6 +35,12 @@ export function SSLStatusView() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
+  // Let's Encrypt issuance state (for Nginx / custom domains)
+  const [leDomain, setLeDomain] = useState('');
+  const [leEmail, setLeEmail] = useState('');
+  const [leBusy, setLeBusy] = useState(false);
+  const [leMsg, setLeMsg] = useState<{ ok: boolean; text: string } | null>(null);
+
   // Custom cert upload form
   const [domain, setDomain] = useState('');
   const [certPem, setCertPem] = useState('');
@@ -78,6 +84,40 @@ export function SSLStatusView() {
     reader.onload = () => setter(String(reader.result || ''));
     reader.readAsText(file);
     e.target.value = '';
+  };
+
+  const handleIssueLetsEncrypt = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLeBusy(true);
+    setLeMsg(null);
+    try {
+      const res = await apiFetch('/api/v1/ssl/letsencrypt', {
+        method: 'POST',
+        body: JSON.stringify({ domain: leDomain.trim(), email: leEmail.trim() }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 202) {
+        setLeMsg({
+          ok: true,
+          text: data.message || `Issuing Let's Encrypt SSL for ${leDomain.trim()} in background... Caddy/Nginx will briefly restart during verification. Click Probe Now in ~15 seconds.`,
+        });
+        setLeDomain('');
+        setTimeout(() => void runProbe(), 18000);
+      } else if (res.ok) {
+        setLeMsg({
+          ok: true,
+          text: `Let's Encrypt SSL issued and mapped to ${data.cert?.domain || leDomain}.`,
+        });
+        setLeDomain('');
+        await runProbe();
+      } else {
+        setLeMsg({ ok: false, text: data.error || 'Failed to issue Let\'s Encrypt certificate' });
+      }
+    } catch {
+      setLeMsg({ ok: false, text: 'Network error while issuing certificate.' });
+    } finally {
+      setLeBusy(false);
+    }
   };
 
   const handleUploadCustom = async (e: React.FormEvent) => {
@@ -218,6 +258,69 @@ export function SSLStatusView() {
             </table>
           </div>
         </div>
+      </div>
+
+      {/* Issue Free Let's Encrypt SSL for Nginx / Custom Domains */}
+      <div className="space-y-4">
+        <div>
+          <h3 className="text-lg font-semibold text-white">Issue Free Let&apos;s Encrypt SSL (Nginx)</h3>
+          <p className="text-xs text-slate-400">
+            Automatically generate a Let&apos;s Encrypt TLS certificate via Certbot and enable HTTPS on your Nginx site. Make sure the domain&apos;s DNS A record points to this server first.
+          </p>
+        </div>
+
+        <form onSubmit={handleIssueLetsEncrypt} className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4 text-xs">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-slate-400 mb-1">Domain Name</label>
+              <input
+                type="text"
+                required
+                placeholder="test.sarwa.in"
+                value={leDomain}
+                onChange={(e) => setLeDomain(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-white font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-slate-400 mb-1">Admin Email (for expiry notices)</label>
+              <input
+                type="email"
+                required
+                placeholder="admin@yourdomain.com"
+                value={leEmail}
+                onChange={(e) => setLeEmail(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-white"
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <span className="text-[11px] text-slate-500">
+              Caddy &amp; Nginx briefly pause for a few seconds during ACME port-80 verification, then restart automatically.
+            </span>
+            <button
+              type="submit"
+              disabled={leBusy}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-medium text-white"
+            >
+              <Lock className={`w-3.5 h-3.5 ${leBusy ? 'animate-pulse' : ''}`} />
+              <span>{leBusy ? 'Issuing Certificate...' : 'Issue Let\'s Encrypt SSL'}</span>
+            </button>
+          </div>
+
+          {leMsg && (
+            <div
+              className={`px-3 py-2 rounded-lg border ${
+                leMsg.ok
+                  ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                  : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+              }`}
+            >
+              {leMsg.text}
+            </div>
+          )}
+        </form>
       </div>
 
       {/* Custom Non-Let's Encrypt SSL Certificates */}

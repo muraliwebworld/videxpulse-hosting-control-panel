@@ -227,6 +227,13 @@ func (n *NginxDriver) testConfig() error {
 }
 
 func (n *NginxDriver) Reload() error {
+	if exec.Command("systemctl", "is-active", "--quiet", "nginx").Run() != nil {
+		cmd := exec.Command("systemctl", "start", "nginx")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("nginx start failed (check if Caddy is already bound to ports 80/443): %w (%s)", err, strings.TrimSpace(string(out)))
+		}
+		return nil
+	}
 	cmd := exec.Command("systemctl", "reload", "nginx")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("nginx reload failed: %w (%s)", err, strings.TrimSpace(string(out)))

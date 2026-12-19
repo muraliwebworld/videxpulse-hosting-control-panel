@@ -5,7 +5,6 @@ import {
   FileText,
   Info,
   KeyRound,
-  Link2,
   Play,
   Plus,
   RefreshCw,
@@ -25,7 +24,6 @@ interface DBItem {
 }
 
 export function DatabasesView({
-  onNavigate,
   onDeployStarted,
 }: {
   onNavigate?: (tab: string) => void;
@@ -34,7 +32,6 @@ export function DatabasesView({
   const [databases, setDatabases] = useState<DBItem[]>([]);
   const [containers, setContainers] = useState<string[]>([]);
   const [pmaRunning, setPmaRunning] = useState(false);
-  const [pmaDomain, setPmaDomain] = useState('');
   const [container, setContainer] = useState('');
   const [newDB, setNewDB] = useState('');
   const [msg, setMsg] = useState('');
@@ -56,7 +53,6 @@ export function DatabasesView({
       setDatabases(data.databases || []);
       setContainers(list);
       setPmaRunning(!!data.phpmyadmin_running);
-      setPmaDomain(data.phpmyadmin_domain || '');
       if (list.length > 0 && (!container || !list.includes(container))) {
         setContainer(list[0]);
       } else if (list.length === 0) {
@@ -128,7 +124,7 @@ export function DatabasesView({
       if (res.ok) {
         onDeployStarted?.();
         setMsg(
-          'phpMyAdmin deployment started in background (127.0.0.1:8088). Map a domain (e.g. pma.yourdomain.com → 127.0.0.1:8088) in Websites & Proxy to open it directly over HTTPS.'
+          'phpMyAdmin deployment started in background (6 MB SQL/ZIP import limit, built-in SSO on this panel domain at /pma/).'
         );
         await loadDatabases();
       } else {
@@ -136,6 +132,24 @@ export function DatabasesView({
       }
     } finally {
       setBusy(false);
+    }
+  };
+
+  const openPMASession = async (targetContainer: string, targetDB = '') => {
+    setMsg('');
+    if (!targetContainer) {
+      setMsg('No running MariaDB container selected for phpMyAdmin.');
+      return;
+    }
+    const res = await apiFetch('/api/v1/databases/pma-session', {
+      method: 'POST',
+      body: JSON.stringify({ container: targetContainer, database: targetDB }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.url) {
+      window.open(data.url, '_blank', 'noopener,noreferrer');
+    } else {
+      setMsg(`Failed to open phpMyAdmin session: ${data.error || res.statusText}`);
     }
   };
 
@@ -273,24 +287,15 @@ export function DatabasesView({
             </button>
           )}
 
-          {pmaRunning && pmaDomain ? (
-            <a
-              href={`https://${pmaDomain}`}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-medium text-white"
-            >
-              <ExternalLink className="w-3.5 h-3.5" />
-              <span>Open phpMyAdmin ({pmaDomain})</span>
-            </a>
-          ) : pmaRunning && onNavigate ? (
+          {pmaRunning ? (
             <button
               type="button"
-              onClick={() => onNavigate('sites')}
-              className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-amber-600/20 border border-amber-500/40 hover:bg-amber-600/30 text-xs font-medium text-amber-200"
+              onClick={() => openPMASession(container || containers[0] || '')}
+              disabled={busy || containers.length === 0}
+              className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-medium text-white"
             >
-              <Link2 className="w-3.5 h-3.5" />
-              <span>phpMyAdmin Running (:8088) — Map Domain</span>
+              <ExternalLink className="w-3.5 h-3.5" />
+              <span>Open phpMyAdmin</span>
             </button>
           ) : (
             <button
@@ -304,6 +309,16 @@ export function DatabasesView({
           )}
           {pmaRunning && (
             <>
+              <button
+                type="button"
+                onClick={launchPMA}
+                disabled={busy}
+                title="Apply latest 6 MB SQL/ZIP import limit & SSO config"
+                className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 disabled:opacity-50"
+              >
+                <RotateCw className="w-3.5 h-3.5 text-amber-400" />
+                <span>Update Config</span>
+              </button>
               <button
                 type="button"
                 onClick={openPMALogs}
@@ -420,24 +435,14 @@ export function DatabasesView({
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
-                    {pmaRunning && pmaDomain ? (
-                      <a
-                        href={`https://${pmaDomain}`}
-                        target="_blank"
-                        rel="noopener noreferrer"
+                    {pmaRunning ? (
+                      <button
+                        type="button"
+                        onClick={() => openPMASession(d.container, d.database)}
                         className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-600/20 border border-emerald-500/30 text-emerald-300 hover:bg-emerald-600/30 font-medium"
                       >
                         <ExternalLink className="w-3.5 h-3.5" />
                         <span>phpMyAdmin</span>
-                      </a>
-                    ) : pmaRunning && onNavigate ? (
-                      <button
-                        type="button"
-                        onClick={() => onNavigate('sites')}
-                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-300"
-                      >
-                        <Link2 className="w-3.5 h-3.5" />
-                        <span>Map phpMyAdmin Domain</span>
                       </button>
                     ) : (
                       <button

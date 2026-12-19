@@ -278,8 +278,16 @@ networks:
 			return "", "", fmt.Errorf("render compose template: %w", err)
 		}
 
-		// Preserve existing compose secrets if redeploying
-		if _, err := os.Stat(composePath); os.IsNotExist(err) {
+		// Preserve existing compose secrets if redeploying (except phpMyAdmin utility which holds no secrets
+		// and needs refreshed SSO/upload-limit mounts on redeploy).
+		if req.Template == TemplatePhpMyAdmin {
+			if err := writePhpMyAdminConfigs(stackDir); err != nil {
+				return "", "", fmt.Errorf("write phpMyAdmin configs: %w", err)
+			}
+			if err := os.WriteFile(composePath, rendered.Bytes(), 0600); err != nil {
+				return "", "", fmt.Errorf("write docker-compose.yml: %w", err)
+			}
+		} else if _, err := os.Stat(composePath); os.IsNotExist(err) {
 			if err := os.WriteFile(composePath, rendered.Bytes(), 0600); err != nil {
 				return "", "", fmt.Errorf("write docker-compose.yml: %w", err)
 			}
@@ -1048,6 +1056,12 @@ services:
       - "127.0.0.1:8088:80"
     environment:
       PMA_ARBITRARY: "1"
+      UPLOAD_LIMIT: "6M"
+      MEMORY_LIMIT: "512M"
+      MAX_EXECUTION_TIME: "600"
+    volumes:
+      - ./uploads.ini:/usr/local/etc/php/conf.d/vxpanel-uploads.ini:ro
+      - ./config.user.inc.php:/etc/phpmyadmin/config.user.inc.php:ro
     networks:
       - videxpulse_net
 
@@ -1055,6 +1069,64 @@ networks:
   videxpulse_net:
     external: true
 `
+
+const phpMyAdminUploadsINI = `; Managed by VXPanel - phpMyAdmin SQL/ZIP import limits (6MB upload)
+upload_max_filesize = 6M
+post_max_size = 16M
+memory_limit = 512M
+max_execution_time = 600
+max_input_time = 600
+max_input_vars = 10000
+`
+
+const phpMyAdminConfigPHP = `<?php
+// Managed by VXPanel - single-domain SSO & import tuning
+$cfg['ExecTimeLimit'] = 600;
+$cfg['MemoryLimit'] = '512M';
+$cfg['MaxTableList'] = 250;
+$cfg['SendErrorReports'] = 'never';
+
+// Build full PmaAbsoluteUri from forwarded proto + host so post-import redirects
+// and AJAX requests never lose POST parameters or hit the wrong path.
+$vxProto = (($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? 'https') === 'http') ? 'http' : 'https';
+$vxFwdHost = preg_replace('/[^a-zA-Z0-9.:-]/', '', $_SERVER['HTTP_X_FORWARDED_HOST'] ?? ($_SERVER['HTTP_HOST'] ?? ''));
+if ($vxFwdHost !== '') {
+    $cfg['PmaAbsoluteUri'] = $vxProto . '://' . $vxFwdHost . '/pma/';
+} else {
+    $cfg['PmaAbsoluteUri'] = '/pma/';
+}
+
+// Credentials are injected strictly on loopback by VXPanel after admin auth &
+// one-time token verification; any client-supplied X-VX-PMA-* headers are stripped.
+$vxHost = $_SERVER['HTTP_X_VX_PMA_HOST'] ?? '';
+$vxUser = $_SERVER['HTTP_X_VX_PMA_USER'] ?? '';
+$vxPass = $_SERVER['HTTP_X_VX_PMA_PASS'] ?? '';
+$vxDB   = $_SERVER['HTTP_X_VX_PMA_DB'] ?? '';
+
+if ($vxHost !== '' && $vxUser !== '') {
+    $i = 1;
+    $cfg['Servers'][$i]['auth_type'] = 'config';
+    $cfg['Servers'][$i]['host'] = $vxHost;
+    $cfg['Servers'][$i]['port'] = '3306';
+    $cfg['Servers'][$i]['user'] = $vxUser;
+    $cfg['Servers'][$i]['password'] = $vxPass;
+    $cfg['Servers'][$i]['AllowNoPassword'] = false;
+    $cfg['Servers'][$i]['compress'] = false;
+    if ($vxDB !== '') {
+        $cfg['Servers'][$i]['only_db'] = $vxDB;
+    }
+}
+`
+
+func writePhpMyAdminConfigs(stackDir string) error {
+	if err := os.MkdirAll(stackDir, 0755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(stackDir, "uploads.ini"), []byte(phpMyAdminUploadsINI), 0644); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(stackDir, "config.user.inc.php"), []byte(phpMyAdminConfigPHP), 0644)
+}
 
 const mariaDBComposeTemplate = `# Managed by VXPanel - Standalone MariaDB Server (for Native Apps, PHP, Joomla, & Custom DBs)
 services:

@@ -70,9 +70,10 @@ export function TerminalView() {
       setStatus('disconnected');
     };
 
-    ws.onclose = () => {
+    ws.onclose = (event) => {
       setStatus('disconnected');
-      term.write('\r\n\x1b[33m[VXPanel PTY session closed]\x1b[0m\r\n');
+      const codeInfo = event.code && event.code !== 1000 && event.code !== 1001 ? ` (code ${event.code})` : '';
+      term.write(`\r\n\x1b[33m[VXPanel PTY session closed${codeInfo}]\x1b[0m\r\n`);
     };
 
     // Send user keystrokes as binary frames so JSON resize frames stay unambiguous

@@ -232,16 +232,21 @@ func (m *Manager) HandleUpload(w http.ResponseWriter, r *http.Request) {
 		if extractDir == "" {
 			extractDir = targetDir
 		}
-		if err := os.MkdirAll(extractDir, 0755); err == nil {
-			if safeExtractDir, rErr := m.resolveSafePath(extractDir, true); rErr == nil {
-				if cnt, uErr := unzipArchive(safeDest, safeExtractDir); uErr == nil {
-					extractedCount = cnt
-				} else {
-					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "uploaded but extract failed: " + uErr.Error()})
-					return
-				}
-			}
+		safeExtractDir, rErr := m.resolveSafePath(extractDir, false)
+		if rErr != nil {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "uploaded but extract path rejected: " + rErr.Error()})
+			return
 		}
+		if err := os.MkdirAll(safeExtractDir, 0755); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "uploaded but failed to create extract folder: " + err.Error()})
+			return
+		}
+		cnt, uErr := unzipArchive(safeDest, safeExtractDir)
+		if uErr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "uploaded but extract failed: " + uErr.Error()})
+			return
+		}
+		extractedCount = cnt
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -262,6 +267,9 @@ func unzipArchive(zipPath, destDir string) (int, error) {
 	cleanDest := filepath.Clean(destDir)
 	count := 0
 	for _, f := range zr.File {
+		if f.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
 		targetPath := filepath.Clean(filepath.Join(cleanDest, f.Name))
 		rel, rErr := filepath.Rel(cleanDest, targetPath)
 		if rErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
@@ -289,11 +297,16 @@ func unzipArchive(zipPath, destDir string) (int, error) {
 			_ = rc.Close()
 			return count, err
 		}
-		_, copyErr := io.Copy(outFile, rc)
+		const maxExtractedFileBytes = 256 << 20
+		n, copyErr := io.Copy(outFile, io.LimitReader(rc, maxExtractedFileBytes+1))
 		_ = outFile.Close()
 		_ = rc.Close()
 		if copyErr != nil {
 			return count, copyErr
+		}
+		if n > maxExtractedFileBytes {
+			_ = os.Remove(targetPath)
+			return count, fmt.Errorf("zip entry %s exceeds 256 MB safety limit", f.Name)
 		}
 		count++
 	}
@@ -319,13 +332,13 @@ func (m *Manager) HandleExtract(w http.ResponseWriter, r *http.Request) {
 	if targetDir == "" {
 		targetDir = filepath.Dir(safeZip)
 	}
-	if err := os.MkdirAll(targetDir, 0755); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
-	}
-	safeTarget, err := m.resolveSafePath(targetDir, true)
+	safeTarget, err := m.resolveSafePath(targetDir, false)
 	if err != nil {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := os.MkdirAll(safeTarget, 0755); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
 	count, err := unzipArchive(safeZip, safeTarget)
@@ -479,6 +492,38 @@ func (m *Manager) HandleChmod(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "updated", "path": safeTarget, "mode": fmt.Sprintf("%04o", perm)})
+}
+
+// HandleDelete removes one or more files or folders strictly inside AllowedRoots (POST /api/v1/files/delete).
+func (m *Manager) HandleDelete(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Paths []string `json:"paths"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Paths) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "at least one path is required"})
+		return
+	}
+
+	deleted := 0
+	for _, rawPath := range req.Paths {
+		safeTarget, err := m.resolveSafePath(rawPath, true)
+		if err != nil {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
+			return
+		}
+		for _, root := range m.AllowedRoots {
+			if filepath.Clean(safeTarget) == filepath.Clean(root) {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "cannot delete root directory: " + root})
+				return
+			}
+		}
+		if err := os.RemoveAll(safeTarget); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to delete " + filepath.Base(safeTarget) + ": " + err.Error()})
+			return
+		}
+		deleted++
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "deleted", "deleted": deleted})
 }
 
 func writeJSON(w http.ResponseWriter, status int, data any) {

@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"strings"
@@ -39,8 +41,32 @@ func NewHandler(jwtSecret string, validateFn ...func(string) (*auth.Claims, erro
 				if origin == "" {
 					return true
 				}
-				origin = strings.TrimPrefix(strings.TrimPrefix(origin, "https://"), "http://")
-				return strings.EqualFold(origin, r.Host)
+				u, err := url.Parse(origin)
+				if err != nil {
+					log.Printf("[Terminal] CheckOrigin parse error: origin=%q err=%v", origin, err)
+					return false
+				}
+				originHost := u.Hostname()
+				stripPort := func(h string) string {
+					h = strings.TrimSpace(h)
+					if host, _, err := net.SplitHostPort(h); err == nil {
+						return host
+					}
+					return h
+				}
+				if strings.EqualFold(originHost, stripPort(r.Host)) {
+					return true
+				}
+				for _, hdr := range []string{"X-Forwarded-Host", "X-Original-Host"} {
+					if xfh := strings.TrimSpace(r.Header.Get(hdr)); xfh != "" {
+						first := strings.TrimSpace(strings.Split(xfh, ",")[0])
+						if strings.EqualFold(originHost, stripPort(first)) {
+							return true
+						}
+					}
+				}
+				log.Printf("[Terminal] CheckOrigin rejected: origin=%q originHost=%q host=%q xfh=%q", origin, originHost, r.Host, r.Header.Get("X-Forwarded-Host"))
+				return false
 			},
 		},
 	}
@@ -137,6 +163,21 @@ func (h *Handler) ServeWS(w http.ResponseWriter, r *http.Request) {
 
 	// 1. PTY stdout/stderr -> WebSocket Binary Frame
 	done := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(25 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				if err := safeWrite(websocket.PingMessage, nil); err != nil {
+					cleanup()
+					return
+				}
+			}
+		}
+	}()
 	go func() {
 		defer close(done)
 		buf := make([]byte, 4096)

@@ -13,6 +13,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/http/httputil"
 	"net/url"
 	"os"
 	"os/exec"
@@ -55,20 +56,32 @@ var (
 	BuildDate = "unknown"
 )
 
+type pmaSession struct {
+	Container string
+	Database  string
+	User      string
+	Password  string
+	Actor     string
+	ExpiresAt time.Time
+}
+
 type App struct {
-	DB       *sql.DB
-	OSDriver osdriver.OSDriver
-	Proxy    *proxy.DualProxyManager
-	Docker   *docker.Provisioner
-	FTP      *ftp.Manager
-	Cron     *cron.Manager
-	Events   *events.Bus
-	Backup   *backup.Scheduler
-	SSL      *ssl.Monitor
-	Port     string
-	bgMu     sync.RWMutex
-	bgJobs   map[string]*docker.DeployJob
-	lastScan any
+	DB          *sql.DB
+	OSDriver    osdriver.OSDriver
+	Proxy       *proxy.DualProxyManager
+	Docker      *docker.Provisioner
+	FTP         *ftp.Manager
+	Cron        *cron.Manager
+	Events      *events.Bus
+	Backup      *backup.Scheduler
+	SSL         *ssl.Monitor
+	Port        string
+	bgMu        sync.RWMutex
+	bgJobs      map[string]*docker.DeployJob
+	pmaMu       sync.Mutex
+	pmaTokens   map[string]*pmaSession
+	pmaSessions map[string]*pmaSession
+	lastScan    any
 }
 
 func main() {
@@ -178,8 +191,10 @@ func main() {
 			Events:   eventBus,
 			Backup:   backup.NewScheduler(database, eventBus, dataDir+"/backups"),
 			SSL:      ssl.NewMonitor(database, eventBus),
-			Port:     port,
-			bgJobs:   make(map[string]*docker.DeployJob),
+			Port:        port,
+			bgJobs:      make(map[string]*docker.DeployJob),
+			pmaTokens:   make(map[string]*pmaSession),
+			pmaSessions: make(map[string]*pmaSession),
 		}
 		app.Backup.SealKey = vxcrypto.DeriveKey(jwtSecret)
 		app.StartServer(jwtSecret)
@@ -236,7 +251,6 @@ func (a *App) StartServer(jwtSecret string) {
 		r.Post("/auth/login", authMgr.HandleLogin)
 		r.Post("/auth/2fa/verify", authMgr.Handle2FAVerify)
 		r.Post("/auth/logout", authMgr.HandleLogout)
-		r.Get("/terminal/ws", termHandler.ServeWS) // Authenticates via ?token= query param
 
 		// Protected routes (JWT or VXPANEL_API_TOKEN required)
 		r.Group(func(r chi.Router) {
@@ -343,6 +357,7 @@ func (a *App) StartServer(jwtSecret string) {
 				r.Post("/users/{id}/reset-password", a.handleResetUserPassword)
 				r.Post("/users/{id}/reset-2fa", a.handleResetUser2FA)
 				r.Post("/databases", a.handleCreateDatabase)
+				r.Post("/databases/pma-session", a.handleCreatePMASession)
 				r.Delete("/databases", a.handleDeleteDatabase)
 				r.Post("/databases/password", a.handleUpdateDatabasePassword)
 				r.Post("/ftp/users", a.handleCreateFTPUser)
@@ -358,11 +373,13 @@ func (a *App) StartServer(jwtSecret string) {
 				r.Post("/files/compress", fileMgr.HandleCompress)
 				r.Get("/files/download", fileMgr.HandleDownload)
 				r.Post("/files/chmod", fileMgr.HandleChmod)
+				r.Post("/files/delete", fileMgr.HandleDelete)
 
 				// Backups & SSL mutations
 				r.Post("/backups/config", a.handleSaveBackupConfig)
 				r.Post("/backups/run", a.handleRunBackup)
 				r.Post("/ssl/custom", a.handleUploadCustomCert)
+				r.Post("/ssl/letsencrypt", a.handleIssueLetsEncrypt)
 				r.Delete("/ssl/custom/{domain}", a.handleDeleteCustomCert)
 
 				// Event Bus & n8n Webhooks mutations
@@ -426,10 +443,21 @@ func (a *App) StartServer(jwtSecret string) {
 	// Serve embedded React UI for all non-API routes
 	r.Handle("/*", vxpanel.SPAHandler())
 
+	// Mount phpMyAdmin SSO, reverse proxy, and Browser Terminal WebSocket outside chi's 60s timeout
+	// so long-running PTY sessions and 6MB SQL/ZIP imports never time out or drop.
+	rootMux := http.NewServeMux()
+	rootMux.HandleFunc("/api/v1/terminal/ws", termHandler.ServeWS)
+	rootMux.HandleFunc("/pma/vxpanel-sso", a.handlePMASSOLogin)
+	rootMux.Handle("/pma/", a.newPMAReverseProxy())
+	rootMux.HandleFunc("/pma", func(w http.ResponseWriter, req *http.Request) {
+		http.Redirect(w, req, "/pma/", http.StatusMovedPermanently)
+	})
+	rootMux.Handle("/", r)
+
 	addr := ":" + a.Port
 	if getEnv("VXPANEL_INSECURE_HTTP", "false") == "true" {
 		log.Printf("VXPanel v%s starting on http://%s (OS: %s)", Version, addr, a.OSDriver.Info().ID)
-		if err := http.ListenAndServe(addr, r); err != nil {
+		if err := http.ListenAndServe(addr, rootMux); err != nil {
 			log.Fatalf("Server failed: %v", err)
 		}
 		return
@@ -441,7 +469,7 @@ func (a *App) StartServer(jwtSecret string) {
 		log.Fatalf("TLS setup failed: %v", err)
 	}
 	log.Printf("VXPanel v%s starting on https://%s (OS: %s)", Version, addr, a.OSDriver.Info().ID)
-	if err := http.ListenAndServeTLS(addr, certPath, keyPath, r); err != nil {
+	if err := http.ListenAndServeTLS(addr, certPath, keyPath, rootMux); err != nil {
 		log.Fatalf("TLS server failed: %v", err)
 	}
 }
@@ -456,7 +484,7 @@ func securityHeadersMiddleware(next http.Handler) http.Handler {
 		h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
 		h.Set("Permissions-Policy", "camera=(), display-capture=(), geolocation=(), microphone=(), payment=(), usb=()")
 		h.Set("Cross-Origin-Opener-Policy", "same-origin")
-		h.Set("Content-Security-Policy", "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; img-src 'self' data: blob:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; worker-src 'self' blob:; manifest-src 'self';")
+		h.Set("Content-Security-Policy", "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; img-src 'self' data: blob:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' wss: ws:; worker-src 'self' blob:; manifest-src 'self';")
 		if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
 			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 		}
@@ -1353,24 +1381,11 @@ func (a *App) handleUploadCustomCert(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Map certificate onto active proxy for this domain
-	var engine, upstream string
-	var sslEnabled, wafEnabled bool
-	err = a.DB.QueryRow(
-		`SELECT proxy_engine, upstream_target, ssl_enabled, waf_enabled FROM sites WHERE domain = ?`,
-		rec.Domain,
-	).Scan(&engine, &upstream, &sslEnabled, &wafEnabled)
-	if err == nil {
+	// Map certificate onto active proxy for this domain (preserving site_settings, rules & custom directives)
+	var engine string
+	if err = a.DB.QueryRow(`SELECT proxy_engine FROM sites WHERE domain = ?`, rec.Domain).Scan(&engine); err == nil {
 		if engine == string(proxy.EngineNginx) {
-			_ = a.Proxy.UpsertSite(proxy.SiteConfig{
-				Domain:         rec.Domain,
-				Engine:         proxy.EngineNginx,
-				UpstreamTarget: upstream,
-				SSLEnabled:     true,
-				WAFEnabled:     wafEnabled,
-				CustomCertPath: rec.CertPath,
-				CustomKeyPath:  rec.KeyPath,
-			})
+			_ = a.applySiteWithRules(rec.Domain)
 		} else {
 			_ = a.Proxy.Caddy.ApplyCustomCert(rec.Domain, rec.CertPath, rec.KeyPath)
 		}
@@ -1378,6 +1393,65 @@ func (a *App) handleUploadCustomCert(w http.ResponseWriter, r *http.Request) {
 
 	db.RecordAudit(a.DB, auth.ActorFromContext(r), "ssl.custom.upload", rec.Domain, rec.Issuer)
 	writeJSON(w, http.StatusOK, map[string]any{"status": "mapped", "cert": rec})
+}
+
+func (a *App) handleIssueLetsEncrypt(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Domain string `json:"domain"`
+		Email  string `json:"email"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
+		return
+	}
+	domain := strings.ToLower(strings.TrimSpace(req.Domain))
+	email := strings.TrimSpace(req.Email)
+	if !isValidDomain(domain) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid domain name"})
+		return
+	}
+	if !regexp.MustCompile(`^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}$`).MatchString(email) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid email address is required"})
+		return
+	}
+
+	jobKey := "ssl-" + domain
+	if a.isBgJobRunning(jobKey) {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "SSL issuance is already running for " + domain})
+		return
+	}
+	actor := auth.ActorFromContext(r)
+	a.startBgJob(jobKey, "ssl", fmt.Sprintf("Issuing Let's Encrypt SSL for %s...", domain))
+
+	go func() {
+		// Allow the 202 response to flush to the browser before Certbot briefly pauses Caddy/Nginx
+		time.Sleep(400 * time.Millisecond)
+		rec, err := ssl.IssueLetsEncryptCert(a.DB, "/etc/vxpanel/certs/custom", domain, email)
+		if err != nil {
+			a.finishBgJob(jobKey, "failed", fmt.Sprintf("SSL issuance failed for %s: %s", domain, err.Error()))
+			return
+		}
+		var engine string
+		if err := a.DB.QueryRow(`SELECT proxy_engine FROM sites WHERE domain = ?`, rec.Domain).Scan(&engine); err == nil {
+			_, _ = a.DB.Exec(`UPDATE sites SET ssl_enabled = 1 WHERE domain = ?`, rec.Domain)
+			if engine == string(proxy.EngineNginx) {
+				if applyErr := a.applySiteWithRules(rec.Domain); applyErr != nil {
+					a.finishBgJob(jobKey, "failed", fmt.Sprintf("Certificate issued for %s, but nginx reload failed: %s", domain, applyErr.Error()))
+					return
+				}
+			} else {
+				_ = a.Proxy.Caddy.ApplyCustomCert(rec.Domain, rec.CertPath, rec.KeyPath)
+			}
+		}
+		db.RecordAudit(a.DB, actor, "ssl.letsencrypt.issue", rec.Domain, rec.Issuer)
+		a.finishBgJob(jobKey, "running", fmt.Sprintf("Let's Encrypt SSL issued and enabled for %s.", rec.Domain))
+	}()
+
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"status":  "issuing",
+		"domain":  domain,
+		"message": fmt.Sprintf("Issuing Let's Encrypt SSL for %s in background. Caddy/Nginx will briefly restart during verification; check the top status bar and click Probe Now in ~15 seconds.", domain),
+	})
 }
 
 func (a *App) handleDeleteCustomCert(w http.ResponseWriter, r *http.Request) {
@@ -2594,6 +2668,199 @@ func (a *App) handleListDatabases(w http.ResponseWriter, r *http.Request) {
 		"databases":          dbs,
 		"phpmyadmin_running": pmaRunning,
 		"phpmyadmin_domain":  pmaDomain,
+	})
+}
+
+var validDBNameRe = regexp.MustCompile(`^[a-zA-Z0-9_$-]{1,64}$`)
+
+func readContainerDBRootPassword(container string) (string, error) {
+	out, err := exec.Command("docker", "inspect", "--format", "{{range .Config.Env}}{{println .}}{{end}}", container).CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("inspect container %s failed: %w", container, err)
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "MARIADB_ROOT_PASSWORD=") {
+			return strings.TrimPrefix(line, "MARIADB_ROOT_PASSWORD="), nil
+		}
+		if strings.HasPrefix(line, "MYSQL_ROOT_PASSWORD=") {
+			return strings.TrimPrefix(line, "MYSQL_ROOT_PASSWORD="), nil
+		}
+	}
+	return "", fmt.Errorf("no MariaDB/MySQL root password found in container %s", container)
+}
+
+func (a *App) cleanupExpiredPMASessionsLocked(now time.Time) {
+	for k, v := range a.pmaTokens {
+		if now.After(v.ExpiresAt) {
+			delete(a.pmaTokens, k)
+		}
+	}
+	for k, v := range a.pmaSessions {
+		if now.After(v.ExpiresAt) {
+			delete(a.pmaSessions, k)
+		}
+	}
+}
+
+func (a *App) handleCreatePMASession(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Container string `json:"container"`
+		Database  string `json:"database"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || !isValidContainerName(req.Container) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid MariaDB container is required"})
+		return
+	}
+	if req.Database != "" && !validDBNameRe.MatchString(req.Database) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid database name"})
+		return
+	}
+	rootPass, err := readContainerDBRootPassword(req.Container)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	tokBytes := make([]byte, 32)
+	if _, err := rand.Read(tokBytes); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to generate session token"})
+		return
+	}
+	token := hex.EncodeToString(tokBytes)
+	now := time.Now()
+	actor := auth.ActorFromContext(r)
+
+	a.pmaMu.Lock()
+	a.cleanupExpiredPMASessionsLocked(now)
+	a.pmaTokens[token] = &pmaSession{
+		Container: req.Container,
+		Database:  req.Database,
+		User:      "root",
+		Password:  rootPass,
+		Actor:     actor,
+		ExpiresAt: now.Add(60 * time.Second),
+	}
+	a.pmaMu.Unlock()
+
+	db.RecordAudit(a.DB, actor, "database.pma_session", req.Container, req.Database)
+	targetURL := "/pma/vxpanel-sso?token=" + url.QueryEscape(token)
+	writeJSON(w, http.StatusOK, map[string]string{"url": targetURL})
+}
+
+func (a *App) handlePMASSOLogin(w http.ResponseWriter, r *http.Request) {
+	token := strings.TrimSpace(r.URL.Query().Get("token"))
+	if len(token) != 64 {
+		http.Error(w, "Invalid or missing phpMyAdmin session token.", http.StatusForbidden)
+		return
+	}
+	now := time.Now()
+	a.pmaMu.Lock()
+	a.cleanupExpiredPMASessionsLocked(now)
+	sess, ok := a.pmaTokens[token]
+	if ok {
+		delete(a.pmaTokens, token) // single-use token
+	}
+	if !ok || now.After(sess.ExpiresAt) {
+		a.pmaMu.Unlock()
+		http.Error(w, "phpMyAdmin session token expired or already used. Please launch again from Databases.", http.StatusForbidden)
+		return
+	}
+	sidBytes := make([]byte, 32)
+	_, _ = rand.Read(sidBytes)
+	sid := hex.EncodeToString(sidBytes)
+	sess.ExpiresAt = now.Add(2 * time.Hour)
+	a.pmaSessions[sid] = sess
+	a.pmaMu.Unlock()
+
+	http.SetCookie(w, &http.Cookie{
+		Name:     "vx_pma_auth",
+		Value:    sid,
+		Path:     "/pma/",
+		MaxAge:   7200,
+		HttpOnly: true,
+		Secure:   r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"),
+		SameSite: http.SameSiteLaxMode,
+	})
+	dest := "/pma/"
+	if sess.Database != "" {
+		dest = "/pma/index.php?route=/database/structure&db=" + url.QueryEscape(sess.Database)
+	}
+	http.Redirect(w, r, dest, http.StatusFound)
+}
+
+func (a *App) newPMAReverseProxy() http.Handler {
+	target, _ := url.Parse("http://127.0.0.1:8088")
+	rp := httputil.NewSingleHostReverseProxy(target)
+	rp.Transport = &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   15 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ResponseHeaderTimeout: 10 * time.Minute,
+		IdleConnTimeout:       90 * time.Second,
+	}
+	rp.ModifyResponse = func(resp *http.Response) error {
+		if loc := resp.Header.Get("Location"); loc != "" {
+			loc = strings.Replace(loc, "http://127.0.0.1:8088/", "/pma/", 1)
+			loc = strings.Replace(loc, "http://localhost:8088/", "/pma/", 1)
+			resp.Header.Set("Location", loc)
+		}
+		h := resp.Header
+		h.Set("X-Frame-Options", "SAMEORIGIN")
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		// phpMyAdmin requires inline scripts/eval for its UI & AJAX import progress bar
+		h.Set("Content-Security-Policy", "default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; frame-ancestors 'self'; form-action 'self';")
+		return nil
+	}
+	rp.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+		http.Error(w, "phpMyAdmin backend (127.0.0.1:8088) is not reachable. Deploy or restart phpMyAdmin in Databases.", http.StatusBadGateway)
+	}
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ck, err := r.Cookie("vx_pma_auth")
+		if err != nil || len(ck.Value) != 64 {
+			http.Error(w, "Unauthorized: please open phpMyAdmin from VXPanel -> Databases.", http.StatusUnauthorized)
+			return
+		}
+		now := time.Now()
+		a.pmaMu.Lock()
+		a.cleanupExpiredPMASessionsLocked(now)
+		sess, ok := a.pmaSessions[ck.Value]
+		a.pmaMu.Unlock()
+		if !ok || now.After(sess.ExpiresAt) {
+			http.Error(w, "phpMyAdmin session expired. Please open phpMyAdmin again from VXPanel -> Databases.", http.StatusUnauthorized)
+			return
+		}
+
+		if r.Method == http.MethodGet && r.URL.Path == "/pma/index.php" && r.URL.Query().Get("route") == "/import" {
+			dest := "/pma/index.php?route=/server/import"
+			if sess.Database != "" {
+				dest = "/pma/index.php?route=/database/structure&db=" + url.QueryEscape(sess.Database)
+			}
+			http.Redirect(w, r, dest, http.StatusFound)
+			return
+		}
+
+		// Strip any client-supplied credential headers before injecting server-verified session values
+		r.Header.Del("X-VX-PMA-Host")
+		r.Header.Del("X-VX-PMA-User")
+		r.Header.Del("X-VX-PMA-Pass")
+		r.Header.Del("X-VX-PMA-DB")
+		r.Header.Set("X-VX-PMA-Host", sess.Container)
+		r.Header.Set("X-VX-PMA-User", sess.User)
+		r.Header.Set("X-VX-PMA-Pass", sess.Password)
+		r.Header.Set("X-VX-PMA-DB", sess.Database)
+		if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+			r.Header.Set("X-Forwarded-Proto", "https")
+		} else {
+			r.Header.Set("X-Forwarded-Proto", "http")
+		}
+		if r.Host != "" {
+			r.Header.Set("X-Forwarded-Host", r.Host)
+		}
+		http.StripPrefix("/pma", rp).ServeHTTP(w, r)
 	})
 }
 
