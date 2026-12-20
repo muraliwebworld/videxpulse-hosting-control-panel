@@ -61,9 +61,13 @@ func (c *CaddyDriver) EnsureACMERoute() error {
 	if err != nil {
 		return fmt.Errorf("check ACME route: %w", err)
 	}
-	checkResp.Body.Close()
-
 	if checkResp.StatusCode == http.StatusOK {
+		// Read existing route and skip redundant PATCH when it already matches desired semantics (N-29).
+		existingRaw, readErr := io.ReadAll(io.LimitReader(checkResp.Body, 8192))
+		checkResp.Body.Close()
+		if readErr == nil && bytes.Equal(canonicalJSON(existingRaw), canonicalJSON(acmePayload)) {
+			return nil
+		}
 		// Refresh in place so upgraded configs receive pass_thru/root/no-hide immediately.
 		req, err := http.NewRequest(http.MethodPatch, c.AdminURL+"/id/"+acmeRouteID, bytes.NewReader(acmePayload))
 		if err != nil {
@@ -83,6 +87,7 @@ func (c *CaddyDriver) EnsureACMERoute() error {
 		}
 		return nil
 	}
+	checkResp.Body.Close()
 
 	// Insert at index 0 so it evaluates before site routes (which are terminal).
 	req, err := http.NewRequest(http.MethodPut, c.AdminURL+"/config/apps/http/servers/vxpanel_srv/routes/0", bytes.NewReader(acmePayload))
@@ -112,9 +117,10 @@ func (c *CaddyDriver) ensureBaseServer() error {
 		resp.Body.Close()
 		trimmed := strings.TrimSpace(string(raw))
 		if resp.StatusCode == http.StatusOK && readErr == nil && strings.HasPrefix(trimmed, "[") {
+			// Best-effort: the ACME route is a prerequisite for Let's Encrypt, not for site
+			// upsert. A failure here must not block unrelated site operations (N-27).
 			if err := c.EnsureACMERoute(); err != nil {
 				log.Printf("[Proxy] warning: could not ensure ACME webroot route: %v", err)
-				return err
 			}
 			return nil
 		}
@@ -350,6 +356,18 @@ func buildCaddySubroutes(cfg SiteConfig) []map[string]any {
 	return subroutes
 }
 
+func canonicalJSON(raw []byte) []byte {
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return nil
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return nil
+	}
+	return b
+}
+
 func (c *CaddyDriver) RemoveSite(domain string) error {
 	routeID := siteRouteID(domain)
 	req, _ := http.NewRequest(http.MethodDelete, fmt.Sprintf("%s/id/%s", c.AdminURL, routeID), nil)
@@ -358,6 +376,10 @@ func (c *CaddyDriver) RemoveSite(domain string) error {
 		return err
 	}
 	defer res.Body.Close()
+	if res.StatusCode >= 300 && res.StatusCode != http.StatusNotFound {
+		errBytes, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
+		return fmt.Errorf("caddy rejected route delete (%d): %s", res.StatusCode, strings.TrimSpace(string(errBytes)))
+	}
 	return nil
 }
 

@@ -51,7 +51,7 @@ import (
 )
 
 var (
-	Version   = "v1.0.9"
+	Version   = "v1.0.10"
 	Commit    = "dev"
 	BuildDate = "unknown"
 )
@@ -853,11 +853,26 @@ func (a *App) watchCaddyRoutes(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			adminURL := a.Proxy.Caddy.AdminURL
+			if adminURL == "" {
+				adminURL = "http://127.0.0.1:2019"
+			}
+			// The ACME webroot route is server-level and independent of any site, so self-heal it
+			// before the active-site short-circuit (N-28).
+			if acmeResp, acmeErr := client.Get(adminURL + "/id/vx_acme_webroot"); acmeErr == nil {
+				acmeResp.Body.Close()
+				if acmeResp.StatusCode != http.StatusOK {
+					if err := a.Proxy.Caddy.EnsureACMERoute(); err != nil {
+						log.Printf("[Proxy] failed to self-heal ACME webroot route: %v", err)
+					}
+				}
+			}
+
 			var activeCount int
 			if err := a.DB.QueryRow(`SELECT COUNT(*) FROM sites WHERE proxy_engine IN ('caddy', 'nginx') AND status = 'active'`).Scan(&activeCount); err != nil || activeCount == 0 {
 				continue
 			}
-			resp, err := client.Get("http://127.0.0.1:2019/config/apps/http/servers/vxpanel_srv/routes")
+			resp, err := client.Get(adminURL + "/config/apps/http/servers/vxpanel_srv/routes")
 			if err != nil {
 				continue
 			}
@@ -868,15 +883,6 @@ func (a *App) watchCaddyRoutes(ctx context.Context) {
 				log.Printf("[Proxy] Caddy routes missing after Caddy restart/upgrade; re-syncing %d site(s) from SQLite...", activeCount)
 				a.syncCaddyRoutes()
 				continue
-			}
-			// Self-heal the hoisted ACME webroot route if it was dropped or failed on an earlier call (N-23).
-			if acmeResp, acmeErr := client.Get("http://127.0.0.1:2019/id/vx_acme_webroot"); acmeErr == nil {
-				acmeResp.Body.Close()
-				if acmeResp.StatusCode != http.StatusOK {
-					if err := a.Proxy.Caddy.EnsureACMERoute(); err != nil {
-						log.Printf("[Proxy] failed to self-heal ACME webroot route: %v", err)
-					}
-				}
 			}
 		}
 	}
@@ -1487,6 +1493,14 @@ func (a *App) handleIssueLetsEncrypt(w http.ResponseWriter, r *http.Request) {
 	var exists int
 	if err := a.DB.QueryRow(`SELECT COUNT(*) FROM sites WHERE domain = ?`, domain).Scan(&exists); err != nil || exists == 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "domain is not configured as a site in VXPanel"})
+		return
+	}
+
+	// Fail closed if the prerequisite ACME challenge route cannot be prepared (N-27).
+	if err := a.Proxy.Caddy.EnsureACMERoute(); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{
+			"error": fmt.Sprintf("cannot prepare ACME challenge route: %s", err.Error()),
+		})
 		return
 	}
 
