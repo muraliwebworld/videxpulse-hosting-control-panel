@@ -867,6 +867,16 @@ func (a *App) watchCaddyRoutes(ctx context.Context) {
 			if resp.StatusCode != http.StatusOK || !strings.HasPrefix(trimmed, "[") || trimmed == "[]" {
 				log.Printf("[Proxy] Caddy routes missing after Caddy restart/upgrade; re-syncing %d site(s) from SQLite...", activeCount)
 				a.syncCaddyRoutes()
+				continue
+			}
+			// Self-heal the hoisted ACME webroot route if it was dropped or failed on an earlier call (N-23).
+			if acmeResp, acmeErr := client.Get("http://127.0.0.1:2019/id/vx_acme_webroot"); acmeErr == nil {
+				acmeResp.Body.Close()
+				if acmeResp.StatusCode != http.StatusOK {
+					if err := a.Proxy.Caddy.EnsureACMERoute(); err != nil {
+						log.Printf("[Proxy] failed to self-heal ACME webroot route: %v", err)
+					}
+				}
 			}
 		}
 	}
@@ -1876,6 +1886,11 @@ func (a *App) handleListSiteRules(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) handleCreateSiteRule(w http.ResponseWriter, r *http.Request) {
 	domain := chi.URLParam(r, "domain")
+	var exists int
+	if err := a.DB.QueryRow(`SELECT COUNT(*) FROM sites WHERE domain = ?`, domain).Scan(&exists); err != nil || exists == 0 {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "domain is not configured as a site in VXPanel"})
+		return
+	}
 	var req proxy.SiteRule
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.SourcePath == "" || req.TargetURL == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "source_path and target_url are required"})
@@ -1903,6 +1918,11 @@ func (a *App) handleCreateSiteRule(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) handleDeleteSiteRule(w http.ResponseWriter, r *http.Request) {
 	domain := chi.URLParam(r, "domain")
+	var exists int
+	if err := a.DB.QueryRow(`SELECT COUNT(*) FROM sites WHERE domain = ?`, domain).Scan(&exists); err != nil || exists == 0 {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "domain is not configured as a site in VXPanel"})
+		return
+	}
 	id, err := strconv.Atoi(chi.URLParam(r, "id"))
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid id"})

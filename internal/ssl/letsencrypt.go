@@ -89,9 +89,11 @@ func IssueLetsEncryptCertLocked(db *sql.DB, certDir, domain, email string) (Cust
 	if err := os.MkdirAll(challengeDir, 0755); err != nil {
 		return CustomCertRecord{}, fmt.Errorf("create ACME webroot: %w", err)
 	}
-	_ = os.Chmod(ACMEWebroot, 0755)
-	_ = os.Chmod(filepath.Join(ACMEWebroot, ".well-known"), 0755)
-	_ = os.Chmod(challengeDir, 0755)
+	for _, dir := range []string{ACMEWebroot, filepath.Join(ACMEWebroot, ".well-known"), challengeDir} {
+		if err := os.Chmod(dir, 0755); err != nil {
+			log.Printf("[SSL] warning: chmod 0755 %s failed: %v", dir, err)
+		}
+	}
 
 	// Zero-downtime HTTP-01 challenge served by Caddy (does not pause any hosted site)
 	webrootArgs := []string{

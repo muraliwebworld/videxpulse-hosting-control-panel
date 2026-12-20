@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"strings"
@@ -31,8 +32,10 @@ const (
 	acmeChallengeGl = "/.well-known/acme-challenge/*"
 )
 
-// buildCaddyACMERoute returns the single server-level HTTP-01 ACME challenge route (N-17, N-18).
+// buildCaddyACMERoute returns the single server-level HTTP-01 ACME challenge route (N-17, N-18, N-22).
 // pass_thru lets non-existent challenge paths fall through to the matched site/app instead of 403.
+// No hide list is set because the route match already restricts it to /.well-known/acme-challenge/*
+// and Caddy's file_server hide does not support '!' negation syntax (N-22).
 func buildCaddyACMERoute() map[string]any {
 	return map[string]any{
 		"@id": acmeRouteID,
@@ -43,36 +46,62 @@ func buildCaddyACMERoute() map[string]any {
 			"handler":   "file_server",
 			"root":      ACMEWebroot,
 			"pass_thru": true,
-			"hide":      []string{"*", "!" + acmeChallengeGl},
 		}},
 	}
 }
 
-// ensureACMERoute ensures the single hoisted ACME webroot route exists on an already-initialized server.
-func (c *CaddyDriver) ensureACMERoute() {
+// EnsureACMERoute ensures the single hoisted ACME webroot route exists on an already-initialized server (N-23).
+// It checks HTTP status codes on both PATCH and PUT and returns an explicit error on failure.
+func (c *CaddyDriver) EnsureACMERoute() error {
 	acmePayload, err := json.Marshal(buildCaddyACMERoute())
 	if err != nil {
-		return
+		return fmt.Errorf("marshal ACME route: %w", err)
 	}
 	checkResp, err := c.Client.Get(c.AdminURL + "/id/" + acmeRouteID)
-	if err == nil {
-		checkResp.Body.Close()
-		if checkResp.StatusCode == http.StatusOK {
-			// Refresh in place so upgraded configs receive pass_thru/hide/new root immediately.
-			req, _ := http.NewRequest(http.MethodPatch, c.AdminURL+"/id/"+acmeRouteID, bytes.NewReader(acmePayload))
-			req.Header.Set("Content-Type", "application/json")
-			if resp, err := c.Client.Do(req); err == nil {
-				resp.Body.Close()
-			}
-			return
+	if err != nil {
+		return fmt.Errorf("check ACME route: %w", err)
+	}
+	checkResp.Body.Close()
+
+	if checkResp.StatusCode == http.StatusOK {
+		// Refresh in place so upgraded configs receive pass_thru/root/no-hide immediately.
+		req, err := http.NewRequest(http.MethodPatch, c.AdminURL+"/id/"+acmeRouteID, bytes.NewReader(acmePayload))
+		if err != nil {
+			return fmt.Errorf("build ACME route PATCH: %w", err)
 		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := c.Client.Do(req)
+		if err != nil {
+			log.Printf("[Proxy] failed to patch ACME route %s: %v", acmeRouteID, err)
+			return fmt.Errorf("patch ACME route: %w", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode >= 300 {
+			errBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			log.Printf("[Proxy] Caddy rejected ACME route PATCH (%d): %s", resp.StatusCode, strings.TrimSpace(string(errBytes)))
+			return fmt.Errorf("caddy rejected ACME route PATCH (%d): %s", resp.StatusCode, strings.TrimSpace(string(errBytes)))
+		}
+		return nil
 	}
+
 	// Insert at index 0 so it evaluates before site routes (which are terminal).
-	req, _ := http.NewRequest(http.MethodPut, c.AdminURL+"/config/apps/http/servers/vxpanel_srv/routes/0", bytes.NewReader(acmePayload))
-	req.Header.Set("Content-Type", "application/json")
-	if resp, err := c.Client.Do(req); err == nil {
-		resp.Body.Close()
+	req, err := http.NewRequest(http.MethodPut, c.AdminURL+"/config/apps/http/servers/vxpanel_srv/routes/0", bytes.NewReader(acmePayload))
+	if err != nil {
+		return fmt.Errorf("build ACME route PUT: %w", err)
 	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.Client.Do(req)
+	if err != nil {
+		log.Printf("[Proxy] failed to insert ACME route %s: %v", acmeRouteID, err)
+		return fmt.Errorf("insert ACME route: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		errBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		log.Printf("[Proxy] Caddy rejected ACME route PUT (%d): %s", resp.StatusCode, strings.TrimSpace(string(errBytes)))
+		return fmt.Errorf("caddy rejected ACME route PUT (%d): %s", resp.StatusCode, strings.TrimSpace(string(errBytes)))
+	}
+	return nil
 }
 
 // ensureBaseServer guarantees the primary HTTP/HTTPS server block ('vxpanel_srv') and its routes array exist in Caddy.
@@ -83,7 +112,10 @@ func (c *CaddyDriver) ensureBaseServer() error {
 		resp.Body.Close()
 		trimmed := strings.TrimSpace(string(raw))
 		if resp.StatusCode == http.StatusOK && readErr == nil && strings.HasPrefix(trimmed, "[") {
-			c.ensureACMERoute()
+			if err := c.EnsureACMERoute(); err != nil {
+				log.Printf("[Proxy] warning: could not ensure ACME webroot route: %v", err)
+				return err
+			}
 			return nil
 		}
 	}
