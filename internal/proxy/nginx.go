@@ -90,10 +90,14 @@ server {
         proxy_cache off;
         {{- end }}
 
+        set $vx_proto http;
+        if ($http_x_forwarded_proto = "https") {
+            set $vx_proto https;
+        }
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $http_x_forwarded_proto;
+        proxy_set_header X-Forwarded-Proto $vx_proto;
 
         proxy_connect_timeout 60s;
         proxy_send_timeout {{ .ProxyReadTimeout }};

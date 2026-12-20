@@ -190,7 +190,7 @@ install_proxies() {
     else
       dnf install -y -q nginx
       if [[ -f /etc/nginx/nginx.conf ]]; then
-        sed -i 's/listen       80;/listen       127.0.0.1:8089;/g; s/listen       \[::\]:80;/listen       [::1]:8089;/g' /etc/nginx/nginx.conf || true
+        sed -i 's/listen       80;/listen       127.0.0.1:18080;/g; s/listen       \[::\]:80;/listen       [::1]:18080;/g' /etc/nginx/nginx.conf || true
       fi
     fi
     mkdir -p "${CONFIG_DIR}/nginx/sites-enabled"
@@ -198,7 +198,7 @@ install_proxies() {
       sed -i "s|include /etc/nginx/conf.d/\*.conf;|include /etc/nginx/conf.d/*.conf;\n    include ${CONFIG_DIR}/nginx/sites-enabled/*.conf;|" /etc/nginx/nginx.conf || true
     fi
     systemctl enable --now nginx || true
-    log_ok "Nginx installed and active (default port shifted to 127.0.0.1:8089 to avoid Caddy :80 conflict)."
+    log_ok "Nginx installed and active (backend listener on 127.0.0.1:18080 behind Caddy Edge TLS)."
   fi
 }
 
@@ -294,6 +294,9 @@ setup_vxpanel() {
   log_info "Setting up VXPanel directories and configuration..."
   mkdir -p "${DATA_DIR}/backups" "${DATA_DIR}/stacks" "${CONFIG_DIR}/certs" "${LOG_DIR}"
   chmod 700 "${DATA_DIR}" "${CONFIG_DIR}"
+  # Shared HTTP-01 ACME webroot sits outside ${DATA_DIR} (0700) so unprivileged caddy can serve challenges (N-17).
+  mkdir -p /var/lib/vxpanel-acme/.well-known/acme-challenge
+  chmod 755 /var/lib/vxpanel-acme /var/lib/vxpanel-acme/.well-known /var/lib/vxpanel-acme/.well-known/acme-challenge
 
   local jwt_secret api_token admin_pass
   jwt_secret="$(openssl rand -hex 32)"

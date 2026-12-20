@@ -224,6 +224,9 @@ func (a *App) StartServer(jwtSecret string) {
 	copilot := ai.NewCoPilot(mcpSrv)
 	termHandler := terminal.NewHandler(jwtSecret, authMgr.ValidateAccessToken)
 	fileMgr := files.NewManager("/var/www", "/var/lib/vxpanel/stacks")
+	fileMgr.AuditFn = func(actor, action, target, detail string) {
+		db.RecordAudit(a.DB, actor, action, target, detail)
+	}
 
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
@@ -367,13 +370,27 @@ func (a *App) StartServer(jwtSecret string) {
 				// Chrooted File Manager
 				r.Get("/files/list", fileMgr.HandleList)
 				r.Get("/files/read", fileMgr.HandleRead)
-				r.Post("/files/write", fileMgr.HandleWrite)
-				r.Post("/files/upload", fileMgr.HandleUpload)
-				r.Post("/files/extract", fileMgr.HandleExtract)
-				r.Post("/files/compress", fileMgr.HandleCompress)
-				r.Get("/files/download", fileMgr.HandleDownload)
-				r.Post("/files/chmod", fileMgr.HandleChmod)
-				r.Post("/files/delete", fileMgr.HandleDelete)
+				r.Post("/files/write", func(w http.ResponseWriter, r *http.Request) {
+					fileMgr.HandleWrite(w, r.WithContext(files.WithActor(r.Context(), auth.ActorFromContext(r))))
+				})
+				r.Post("/files/upload", func(w http.ResponseWriter, r *http.Request) {
+					fileMgr.HandleUpload(w, r.WithContext(files.WithActor(r.Context(), auth.ActorFromContext(r))))
+				})
+				r.Post("/files/extract", func(w http.ResponseWriter, r *http.Request) {
+					fileMgr.HandleExtract(w, r.WithContext(files.WithActor(r.Context(), auth.ActorFromContext(r))))
+				})
+				r.Post("/files/compress", func(w http.ResponseWriter, r *http.Request) {
+					fileMgr.HandleCompress(w, r.WithContext(files.WithActor(r.Context(), auth.ActorFromContext(r))))
+				})
+				r.Get("/files/download", func(w http.ResponseWriter, r *http.Request) {
+					fileMgr.HandleDownload(w, r.WithContext(files.WithActor(r.Context(), auth.ActorFromContext(r))))
+				})
+				r.Post("/files/chmod", func(w http.ResponseWriter, r *http.Request) {
+					fileMgr.HandleChmod(w, r.WithContext(files.WithActor(r.Context(), auth.ActorFromContext(r))))
+				})
+				r.Post("/files/delete", func(w http.ResponseWriter, r *http.Request) {
+					fileMgr.HandleDelete(w, r.WithContext(files.WithActor(r.Context(), auth.ActorFromContext(r))))
+				})
 
 				// Backups & SSL mutations
 				r.Post("/backups/config", a.handleSaveBackupConfig)
@@ -455,9 +472,10 @@ func (a *App) StartServer(jwtSecret string) {
 	rootMux.Handle("/", r)
 
 	addr := ":" + a.Port
+	rootHandler := securityHeadersMiddleware(rootMux)
 	if getEnv("VXPANEL_INSECURE_HTTP", "false") == "true" {
 		log.Printf("VXPanel v%s starting on http://%s (OS: %s)", Version, addr, a.OSDriver.Info().ID)
-		if err := http.ListenAndServe(addr, rootMux); err != nil {
+		if err := http.ListenAndServe(addr, rootHandler); err != nil {
 			log.Fatalf("Server failed: %v", err)
 		}
 		return
@@ -469,7 +487,7 @@ func (a *App) StartServer(jwtSecret string) {
 		log.Fatalf("TLS setup failed: %v", err)
 	}
 	log.Printf("VXPanel v%s starting on https://%s (OS: %s)", Version, addr, a.OSDriver.Info().ID)
-	if err := http.ListenAndServeTLS(addr, certPath, keyPath, rootMux); err != nil {
+	if err := http.ListenAndServeTLS(addr, certPath, keyPath, rootHandler); err != nil {
 		log.Fatalf("TLS server failed: %v", err)
 	}
 }
@@ -479,10 +497,21 @@ func (a *App) StartServer(jwtSecret string) {
 func securityHeadersMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
-		h.Set("X-Frame-Options", "DENY")
-		h.Set("X-Content-Type-Options", "nosniff")
-		h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
 		h.Set("Permissions-Policy", "camera=(), display-capture=(), geolocation=(), microphone=(), payment=(), usb=()")
+		if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
+		if strings.HasPrefix(r.URL.Path, "/pma/") || r.URL.Path == "/pma" {
+			// Let the phpMyAdmin proxy ModifyResponse be the single authoritative source
+			// for X-Frame-Options, X-Content-Type-Options, Referrer-Policy & CSP so headers
+			// are never duplicated (N-11).
+			h.Set("Cache-Control", "no-store")
+			next.ServeHTTP(w, r)
+			return
+		}
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
 		h.Set("Cross-Origin-Opener-Policy", "same-origin")
 		connectSrc := "'self'"
 		if isValidDomain(strings.Split(r.Host, ":")[0]) || strings.HasPrefix(r.Host, "127.0.0.1") || strings.HasPrefix(r.Host, "localhost") {
@@ -493,9 +522,6 @@ func securityHeadersMiddleware(next http.Handler) http.Handler {
 			connectSrc = "'self' " + wsScheme + r.Host
 		}
 		h.Set("Content-Security-Policy", "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; img-src 'self' data: blob:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src "+connectSrc+"; worker-src 'self' blob:; manifest-src 'self';")
-		if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
-			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
-		}
 		if strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/" || !strings.Contains(r.URL.Path, ".") {
 			h.Set("Cache-Control", "no-store")
 		}
@@ -989,6 +1015,23 @@ func (a *App) handleDeleteSite(w http.ResponseWriter, r *http.Request) {
 	}
 
 	_, _ = a.DB.Exec(`DELETE FROM sites WHERE domain = ?`, domain)
+	// If deleting www.<apex>, clear redirect_www on <apex> so it does not redirect to a nonexistent host (N-19).
+	if strings.HasPrefix(strings.ToLower(domain), "www.") {
+		apex := domain[4:]
+		var rawSettings string
+		if err := a.DB.QueryRow(`SELECT COALESCE(site_settings, '{}') FROM sites WHERE domain = ?`, apex).Scan(&rawSettings); err == nil {
+			var settingsMap map[string]any
+			if json.Unmarshal([]byte(rawSettings), &settingsMap) == nil {
+				if rw, ok := settingsMap["redirect_www"].(bool); ok && rw {
+					settingsMap["redirect_www"] = false
+					if updated, mErr := json.Marshal(settingsMap); mErr == nil {
+						_, _ = a.DB.Exec(`UPDATE sites SET site_settings = ? WHERE domain = ?`, string(updated), apex)
+						_ = a.applySiteWithRules(apex)
+					}
+				}
+			}
+		}
+	}
 	db.RecordAudit(a.DB, auth.ActorFromContext(r), "site.delete", domain, engine)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted", "domain": domain})
 }
@@ -1431,18 +1474,26 @@ func (a *App) handleIssueLetsEncrypt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	jobKey := "ssl-" + domain
-	if a.isBgJobRunning(jobKey) {
-		writeJSON(w, http.StatusConflict, map[string]string{"error": "SSL issuance is already running for " + domain})
+	var exists int
+	if err := a.DB.QueryRow(`SELECT COUNT(*) FROM sites WHERE domain = ?`, domain).Scan(&exists); err != nil || exists == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "domain is not configured as a site in VXPanel"})
+		return
+	}
+
+	// jobKey is purely for UI status-bar tracking; serialization is owned exclusively by ssl.TryAcquireIssuance() (N-15, N-21).
+	const jobKey = "ssl-letsencrypt"
+	if !ssl.TryAcquireIssuance() {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "another Let's Encrypt certificate issuance is already running; please wait a moment and try again"})
 		return
 	}
 	actor := auth.ActorFromContext(r)
 	a.startBgJob(jobKey, "ssl", fmt.Sprintf("Issuing Let's Encrypt SSL for %s...", domain))
 
 	go func() {
-		// Allow the 202 response to flush to the browser before Certbot briefly pauses Caddy/Nginx
-		time.Sleep(400 * time.Millisecond)
-		rec, err := ssl.IssueLetsEncryptCert(a.DB, "/etc/vxpanel/certs/custom", domain, email)
+		defer ssl.ReleaseIssuance()
+		// Ensure Caddy has the /.well-known/acme-challenge/* webroot route loaded before Certbot runs (N-16)
+		_ = a.applySiteWithRules(domain)
+		rec, err := ssl.IssueLetsEncryptCertLocked(a.DB, "/etc/vxpanel/certs/custom", domain, email)
 		if err != nil {
 			a.finishBgJob(jobKey, "failed", fmt.Sprintf("SSL issuance failed for %s: %s", domain, err.Error()))
 			return
@@ -1923,6 +1974,13 @@ func (a *App) handleSaveSiteSettings(w http.ResponseWriter, r *http.Request) {
 	if s.RedirectWWW && strings.HasPrefix(strings.ToLower(domain), "www.") {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "redirect_www cannot be enabled on a domain that already starts with 'www.'"})
 		return
+	}
+	if s.RedirectWWW {
+		var wwwExists int
+		if err := a.DB.QueryRow(`SELECT COUNT(*) FROM sites WHERE domain = ?`, "www."+domain).Scan(&wwwExists); err != nil || wwwExists == 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("create the 'www.%s' site route first before enabling Redirect non-www to www", domain)})
+			return
+		}
 	}
 	if s.ClientMaxBody != "" && !regexp.MustCompile(`^\d+[kKmMgG]?$`).MatchString(strings.TrimSpace(s.ClientMaxBody)) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid client_max_body (e.g. 100M)"})
@@ -2764,12 +2822,29 @@ func (a *App) handleCreatePMASession(w http.ResponseWriter, r *http.Request) {
 	a.pmaMu.Unlock()
 
 	db.RecordAudit(a.DB, actor, "database.pma_session", req.Container, req.Database)
-	targetURL := "/pma/vxpanel-sso?token=" + url.QueryEscape(token)
-	writeJSON(w, http.StatusOK, map[string]string{"url": targetURL})
+	writeJSON(w, http.StatusOK, map[string]string{
+		"sso_url": "/pma/vxpanel-sso",
+		"token":   token,
+	})
 }
 
 func (a *App) handlePMASSOLogin(w http.ResponseWriter, r *http.Request) {
-	token := strings.TrimSpace(r.URL.Query().Get("token"))
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed: use POST to exchange the phpMyAdmin SSO token.", http.StatusMethodNotAllowed)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 4096) // Prevent unauthenticated multipart disk spill (N-12)
+	token := strings.TrimSpace(r.FormValue("token"))
+	if token == "" {
+		var body struct {
+			Token string `json:"token"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err == nil {
+			token = strings.TrimSpace(body.Token)
+		}
+	}
 	if len(token) != 64 {
 		http.Error(w, "Invalid or missing phpMyAdmin session token.", http.StatusForbidden)
 		return
@@ -2816,7 +2891,7 @@ func (a *App) handlePMASSOLogin(w http.ResponseWriter, r *http.Request) {
 	if sess.Database != "" {
 		dest = "/pma/index.php?route=/database/structure&db=" + url.QueryEscape(sess.Database)
 	}
-	http.Redirect(w, r, dest, http.StatusFound)
+	http.Redirect(w, r, dest, http.StatusSeeOther)
 }
 
 func (a *App) newPMAReverseProxy() http.Handler {
@@ -2843,6 +2918,9 @@ func (a *App) newPMAReverseProxy() http.Handler {
 		h.Del("X-VX-PMA-User")
 		h.Del("X-VX-PMA-Pass")
 		h.Del("X-VX-PMA-DB")
+		h.Del("X-Frame-Options")
+		h.Del("X-Content-Type-Options")
+		h.Del("Referrer-Policy")
 		h.Set("X-Frame-Options", "SAMEORIGIN")
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "strict-origin-when-cross-origin")

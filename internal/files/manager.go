@@ -2,6 +2,7 @@ package files
 
 import (
 	"archive/zip"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -26,8 +27,30 @@ type FileEntry struct {
 	ModTime   time.Time `json:"mod_time"`
 }
 
+type actorContextKey struct{}
+
+// WithActor attaches the authenticated panel actor to the request context for file audit logging.
+func WithActor(ctx context.Context, actor string) context.Context {
+	return context.WithValue(ctx, actorContextKey{}, actor)
+}
+
+// ActorFromContext extracts the authenticated panel actor from the request context.
+func ActorFromContext(ctx context.Context) string {
+	if v, ok := ctx.Value(actorContextKey{}).(string); ok {
+		return v
+	}
+	return ""
+}
+
+func (m *Manager) audit(r *http.Request, action, target, detail string) {
+	if m.AuditFn != nil {
+		m.AuditFn(ActorFromContext(r.Context()), action, target, detail)
+	}
+}
+
 type Manager struct {
 	AllowedRoots []string
+	AuditFn      func(actor, action, target, detail string)
 }
 
 func NewManager(roots ...string) *Manager {
@@ -187,7 +210,7 @@ func (m *Manager) HandleWrite(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-
+	m.audit(r, "files.write", safeFile, "")
 	writeJSON(w, http.StatusOK, map[string]string{"status": "saved", "path": safeFile})
 }
 
@@ -250,6 +273,7 @@ func (m *Manager) HandleUpload(w http.ResponseWriter, r *http.Request) {
 		extractedCount = cnt
 	}
 
+	m.audit(r, "files.upload", safeDest, fmt.Sprintf("%d bytes", written))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":          "uploaded",
 		"path":            safeDest,
@@ -358,6 +382,7 @@ func (m *Manager) HandleExtract(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	m.audit(r, "files.extract", safeZip, safeTarget)
 	writeJSON(w, http.StatusOK, map[string]any{"status": "extracted", "target_dir": safeTarget, "files": count})
 }
 
@@ -449,6 +474,7 @@ func (m *Manager) HandleCompress(w http.ResponseWriter, r *http.Request) {
 
 	_ = zw.Close()
 	_ = zf.Close()
+	m.audit(r, "files.compress", safeOut, fmt.Sprintf("%d items", len(req.Paths)))
 	writeJSON(w, http.StatusOK, map[string]string{"status": "compressed", "path": safeOut, "name": filepath.Base(safeOut)})
 }
 
@@ -465,6 +491,7 @@ func (m *Manager) HandleDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filepath.Base(safeFile)))
+	m.audit(r, "files.download", safeFile, fmt.Sprintf("%d bytes", info.Size()))
 	http.ServeFile(w, r, safeFile)
 }
 
@@ -509,6 +536,7 @@ func (m *Manager) HandleChmod(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	m.audit(r, "files.chmod", safeTarget, fmt.Sprintf("%04o recursive=%v", perm, req.Recursive))
 	writeJSON(w, http.StatusOK, map[string]string{"status": "updated", "path": safeTarget, "mode": fmt.Sprintf("%04o", perm)})
 }
 
@@ -539,6 +567,7 @@ func (m *Manager) HandleDelete(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to delete " + filepath.Base(safeTarget) + ": " + err.Error()})
 			return
 		}
+		m.audit(r, "files.delete", safeTarget, "")
 		deleted++
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "deleted", "deleted": deleted})

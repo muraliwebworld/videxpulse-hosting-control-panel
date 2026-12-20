@@ -3,16 +3,21 @@ package ssl
 import (
 	"database/sql"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
+
+	"github.com/muraliwebworld/vxpanel-web-panel/internal/proxy"
 )
 
 var (
 	leDomainRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$`)
 	leEmailRe  = regexp.MustCompile(`^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}$`)
+	leIssueMu  sync.Mutex
 )
 
 func isServiceActive(name string) bool {
@@ -40,10 +45,33 @@ func ensureCertbotInstalled() error {
 	return fmt.Errorf("certbot is not installed and no supported package manager (apt-get/dnf) was found")
 }
 
-// IssueLetsEncryptCert obtains a free Let's Encrypt TLS certificate for domain using
-// certbot --standalone, saves it into certDir + custom_certs, and restores any
-// stopped proxy services (caddy/nginx) before returning.
+// ACMEWebroot references proxy.ACMEWebroot so Certbot and Caddy never drift (N-17).
+const ACMEWebroot = proxy.ACMEWebroot
+
+// TryAcquireIssuance acquires the single global Let's Encrypt issuance lock (N-15).
+// Callers that receive true must call ReleaseIssuance when finished.
+func TryAcquireIssuance() bool {
+	return leIssueMu.TryLock()
+}
+
+// ReleaseIssuance releases the single global Let's Encrypt issuance lock.
+func ReleaseIssuance() {
+	leIssueMu.Unlock()
+}
+
+// IssueLetsEncryptCert acquires the global issuance lock and obtains a Let's Encrypt TLS certificate.
 func IssueLetsEncryptCert(db *sql.DB, certDir, domain, email string) (CustomCertRecord, error) {
+	if !TryAcquireIssuance() {
+		return CustomCertRecord{}, fmt.Errorf("another Let's Encrypt certificate issuance is already in progress; please wait and try again")
+	}
+	defer ReleaseIssuance()
+	return IssueLetsEncryptCertLocked(db, certDir, domain, email)
+}
+
+// IssueLetsEncryptCertLocked obtains a free Let's Encrypt TLS certificate assuming the caller
+// already holds the global lock via TryAcquireIssuance (N-15).
+// It uses zero-downtime --webroot via Caddy's /.well-known/acme-challenge/* handler first (N-16).
+func IssueLetsEncryptCertLocked(db *sql.DB, certDir, domain, email string) (CustomCertRecord, error) {
 	domain = strings.ToLower(strings.TrimSpace(domain))
 	email = strings.TrimSpace(email)
 	if !leDomainRe.MatchString(domain) {
@@ -57,34 +85,58 @@ func IssueLetsEncryptCert(db *sql.DB, certDir, domain, email string) (CustomCert
 		return CustomCertRecord{}, err
 	}
 
-	caddyWasActive := isServiceActive("caddy")
-	nginxWasActive := isServiceActive("nginx")
-	if caddyWasActive {
-		_ = exec.Command("systemctl", "stop", "caddy").Run()
+	challengeDir := filepath.Join(ACMEWebroot, ".well-known", "acme-challenge")
+	if err := os.MkdirAll(challengeDir, 0755); err != nil {
+		return CustomCertRecord{}, fmt.Errorf("create ACME webroot: %w", err)
 	}
-	if nginxWasActive {
-		_ = exec.Command("systemctl", "stop", "nginx").Run()
-	}
-	defer func() {
-		if caddyWasActive {
-			_ = exec.Command("systemctl", "start", "caddy").Run()
-		}
-		if nginxWasActive {
-			_ = exec.Command("systemctl", "start", "nginx").Run()
-		}
-	}()
+	_ = os.Chmod(ACMEWebroot, 0755)
+	_ = os.Chmod(filepath.Join(ACMEWebroot, ".well-known"), 0755)
+	_ = os.Chmod(challengeDir, 0755)
 
-	args := []string{
+	// Zero-downtime HTTP-01 challenge served by Caddy (does not pause any hosted site)
+	webrootArgs := []string{
 		"certonly",
-		"--standalone",
+		"--webroot",
+		"-w", ACMEWebroot,
 		"--non-interactive",
 		"--agree-tos",
 		"--keep-until-expiring",
 		"--email", email,
 		"-d", domain,
 	}
-	if out, err := exec.Command("certbot", args...).CombinedOutput(); err != nil {
-		return CustomCertRecord{}, fmt.Errorf("certbot failed for %s: %w (%s)", domain, err, strings.TrimSpace(string(out)))
+	webrootOut, webrootErr := exec.Command("certbot", webrootArgs...).CombinedOutput()
+	if webrootErr != nil {
+		log.Printf("[SSL] certbot --webroot failed for %s: %v (%s) — falling back to --standalone", domain, webrootErr, strings.TrimSpace(string(webrootOut)))
+		// Fall back to --standalone only if webroot challenge did not succeed (e.g. port 80 proxy not serving webroot yet)
+		caddyWasActive := isServiceActive("caddy")
+		nginxWasActive := isServiceActive("nginx")
+		if caddyWasActive {
+			_ = exec.Command("systemctl", "stop", "caddy").Run()
+		}
+		if nginxWasActive {
+			_ = exec.Command("systemctl", "stop", "nginx").Run()
+		}
+		defer func() {
+			if caddyWasActive {
+				_ = exec.Command("systemctl", "start", "caddy").Run()
+			}
+			if nginxWasActive {
+				_ = exec.Command("systemctl", "start", "nginx").Run()
+			}
+		}()
+
+		standaloneArgs := []string{
+			"certonly",
+			"--standalone",
+			"--non-interactive",
+			"--agree-tos",
+			"--keep-until-expiring",
+			"--email", email,
+			"-d", domain,
+		}
+		if out, err := exec.Command("certbot", standaloneArgs...).CombinedOutput(); err != nil {
+			return CustomCertRecord{}, fmt.Errorf("certbot failed for %s (webroot: %s; standalone: %w: %s)", domain, strings.TrimSpace(string(webrootOut)), err, strings.TrimSpace(string(out)))
+		}
 	}
 
 	liveDir := filepath.Join("/etc/letsencrypt/live", domain)

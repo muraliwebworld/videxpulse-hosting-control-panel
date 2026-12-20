@@ -18,3 +18,4 @@
 config.env
 .DS_Store
 SECURITY_*AUDIT*.md
+*_test.go

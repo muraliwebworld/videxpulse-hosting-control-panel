@@ -146,8 +146,21 @@ export function DatabasesView({
       body: JSON.stringify({ container: targetContainer, database: targetDB }),
     });
     const data = await res.json().catch(() => ({}));
-    if (res.ok && data.url) {
-      window.open(data.url, '_blank', 'noopener,noreferrer');
+    if (res.ok && data.token && data.sso_url) {
+      // Exchange one-time SSO token via POST so it never appears in URLs, history, or proxy logs (V9-25)
+      const form = document.createElement('form');
+      form.method = 'POST';
+      form.action = data.sso_url;
+      form.target = '_blank';
+      form.rel = 'noopener noreferrer';
+      const input = document.createElement('input');
+      input.type = 'hidden';
+      input.name = 'token';
+      input.value = data.token;
+      form.appendChild(input);
+      document.body.appendChild(form);
+      form.submit();
+      form.remove();
     } else {
       setMsg(`Failed to open phpMyAdmin session: ${data.error || res.statusText}`);
     }

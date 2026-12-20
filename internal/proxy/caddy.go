@@ -23,6 +23,58 @@ func NewCaddyDriver(adminURL string) *CaddyDriver {
 	}
 }
 
+const (
+	// ACMEWebroot is stored outside /var/lib/vxpanel (which is chmod 700 root:root)
+	// so the unprivileged caddy user can traverse and serve HTTP-01 challenge files (N-17).
+	ACMEWebroot     = "/var/lib/vxpanel-acme"
+	acmeRouteID     = "vx_acme_webroot"
+	acmeChallengeGl = "/.well-known/acme-challenge/*"
+)
+
+// buildCaddyACMERoute returns the single server-level HTTP-01 ACME challenge route (N-17, N-18).
+// pass_thru lets non-existent challenge paths fall through to the matched site/app instead of 403.
+func buildCaddyACMERoute() map[string]any {
+	return map[string]any{
+		"@id": acmeRouteID,
+		"match": []map[string]any{{
+			"path": []string{acmeChallengeGl},
+		}},
+		"handle": []map[string]any{{
+			"handler":   "file_server",
+			"root":      ACMEWebroot,
+			"pass_thru": true,
+			"hide":      []string{"*", "!" + acmeChallengeGl},
+		}},
+	}
+}
+
+// ensureACMERoute ensures the single hoisted ACME webroot route exists on an already-initialized server.
+func (c *CaddyDriver) ensureACMERoute() {
+	acmePayload, err := json.Marshal(buildCaddyACMERoute())
+	if err != nil {
+		return
+	}
+	checkResp, err := c.Client.Get(c.AdminURL + "/id/" + acmeRouteID)
+	if err == nil {
+		checkResp.Body.Close()
+		if checkResp.StatusCode == http.StatusOK {
+			// Refresh in place so upgraded configs receive pass_thru/hide/new root immediately.
+			req, _ := http.NewRequest(http.MethodPatch, c.AdminURL+"/id/"+acmeRouteID, bytes.NewReader(acmePayload))
+			req.Header.Set("Content-Type", "application/json")
+			if resp, err := c.Client.Do(req); err == nil {
+				resp.Body.Close()
+			}
+			return
+		}
+	}
+	// Insert at index 0 so it evaluates before site routes (which are terminal).
+	req, _ := http.NewRequest(http.MethodPut, c.AdminURL+"/config/apps/http/servers/vxpanel_srv/routes/0", bytes.NewReader(acmePayload))
+	req.Header.Set("Content-Type", "application/json")
+	if resp, err := c.Client.Do(req); err == nil {
+		resp.Body.Close()
+	}
+}
+
 // ensureBaseServer guarantees the primary HTTP/HTTPS server block ('vxpanel_srv') and its routes array exist in Caddy.
 func (c *CaddyDriver) ensureBaseServer() error {
 	resp, err := c.Client.Get(c.AdminURL + "/config/apps/http/servers/vxpanel_srv/routes")
@@ -31,6 +83,7 @@ func (c *CaddyDriver) ensureBaseServer() error {
 		resp.Body.Close()
 		trimmed := strings.TrimSpace(string(raw))
 		if resp.StatusCode == http.StatusOK && readErr == nil && strings.HasPrefix(trimmed, "[") {
+			c.ensureACMERoute()
 			return nil
 		}
 	}
@@ -41,7 +94,7 @@ func (c *CaddyDriver) ensureBaseServer() error {
 				"servers": map[string]any{
 					"vxpanel_srv": map[string]any{
 						"listen": []string{":80", ":443"},
-						"routes": []any{},
+						"routes": []any{buildCaddyACMERoute()},
 					},
 				},
 			},
@@ -123,7 +176,51 @@ func (c *CaddyDriver) UpsertSite(cfg SiteConfig) error {
 		}
 	}
 
+	subroutes := buildCaddySubroutes(cfg)
+	subroutes = append(subroutes, map[string]any{"handle": handlers})
+
+	routePayload := map[string]any{
+		"@id": routeID,
+		"match": []map[string]any{
+			{"host": []string{cfg.Domain}},
+		},
+		"handle": []map[string]any{
+			{
+				"handler": "subroute",
+				"routes":  subroutes,
+			},
+		},
+		"terminal": true,
+	}
+
+	body, err := json.Marshal(routePayload)
+	if err != nil {
+		return err
+	}
+
+	endpoint := fmt.Sprintf("%s/config/apps/http/servers/vxpanel_srv/routes", c.AdminURL)
+	req, _ := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+
+	res, err := c.Client.Do(req)
+	if err != nil {
+		return fmt.Errorf("caddy add route failed: %w", err)
+	}
+	defer res.Body.Close()
+
+	if res.StatusCode >= 300 {
+		errBytes, _ := io.ReadAll(res.Body)
+		return fmt.Errorf("caddy rejected route (%d): %s", res.StatusCode, string(errBytes))
+	}
+
+	return nil
+}
+
+func buildCaddySubroutes(cfg SiteConfig) []map[string]any {
 	subroutes := []map[string]any{}
+	// Only apply non-www -> www redirect on apex/non-www domains to prevent self-redirect loops (V9-19, V9-24).
+	// Exempt /.well-known/acme-challenge/* from redirects so HTTP-01 ACME validation always succeeds (V9-23).
+	// The ACME file_server itself is hoisted once at the server level (vx_acme_webroot, N-18).
 	isNonWWW := !strings.HasPrefix(strings.ToLower(cfg.Domain), "www.")
 	if cfg.RedirectWWW && isNonWWW {
 		scheme := "{http.request.scheme}"
@@ -131,6 +228,9 @@ func (c *CaddyDriver) UpsertSite(cfg SiteConfig) error {
 			scheme = "https"
 		}
 		subroutes = append(subroutes, map[string]any{
+			"match": []map[string]any{{
+				"not": []map[string]any{{"path": []string{"/.well-known/acme-challenge/*"}}},
+			}},
 			"handle": []map[string]any{{
 				"handler":     "static_response",
 				"status_code": 301,
@@ -139,7 +239,10 @@ func (c *CaddyDriver) UpsertSite(cfg SiteConfig) error {
 		})
 	} else if cfg.ForceHTTPS {
 		subroutes = append(subroutes, map[string]any{
-			"match": []map[string]any{{"protocol": "http"}},
+			"match": []map[string]any{{
+				"protocol": "http",
+				"not":      []map[string]any{{"path": []string{"/.well-known/acme-challenge/*"}}},
+			}},
 			"handle": []map[string]any{{
 				"handler":     "static_response",
 				"status_code": 301,
@@ -212,43 +315,7 @@ func (c *CaddyDriver) UpsertSite(cfg SiteConfig) error {
 			})
 		}
 	}
-	subroutes = append(subroutes, map[string]any{"handle": handlers})
-
-	routePayload := map[string]any{
-		"@id": routeID,
-		"match": []map[string]any{
-			{"host": []string{cfg.Domain}},
-		},
-		"handle": []map[string]any{
-			{
-				"handler": "subroute",
-				"routes":  subroutes,
-			},
-		},
-		"terminal": true,
-	}
-
-	body, err := json.Marshal(routePayload)
-	if err != nil {
-		return err
-	}
-
-	endpoint := fmt.Sprintf("%s/config/apps/http/servers/vxpanel_srv/routes", c.AdminURL)
-	req, _ := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-
-	res, err := c.Client.Do(req)
-	if err != nil {
-		return fmt.Errorf("caddy add route failed: %w", err)
-	}
-	defer res.Body.Close()
-
-	if res.StatusCode >= 300 {
-		errBytes, _ := io.ReadAll(res.Body)
-		return fmt.Errorf("caddy rejected route (%d): %s", res.StatusCode, string(errBytes))
-	}
-
-	return nil
+	return subroutes
 }
 
 func (c *CaddyDriver) RemoveSite(domain string) error {
