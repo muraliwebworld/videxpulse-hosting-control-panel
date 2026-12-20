@@ -17,7 +17,7 @@ const STACK_CATEGORIES: {
   {
     id: 'wordpress',
     name: 'WordPress + Redis',
-    desc: 'WordPress 6 (PHP 8.3) + MariaDB 11.4 + tuned allkeys-lru Redis object cache.',
+    desc: 'WordPress (latest version) + MariaDB (latest version) + tuned allkeys-lru Redis object cache.',
     icon: <Globe className="w-5 h-5 text-sky-400" />,
   },
   {

@@ -85,7 +85,7 @@ const CATEGORY_META: Record<
   },
   wordpress: {
     title: 'WordPress + MariaDB + Redis Cache',
-    desc: 'Deploy one or more isolated WordPress 6 (PHP 8.3) + MariaDB 11.4 + Redis stacks, each on its own localhost port.',
+    desc: 'Deploy one or more isolated WordPress (latest version) + MariaDB (latest version) + Redis stacks, each on its own localhost port.',
     templates: ['wordpress'],
     cards: [],
   },
@@ -204,7 +204,7 @@ export function StackDetailView({
     const cleanName = wpName.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '-');
     if (!cleanName) return;
     setDeploying('wordpress');
-    setProgressText(`Provisioning WordPress stack '${cleanName}' (MariaDB 11.4 + Redis 7 + WordPress PHP 8.3) on 127.0.0.1:${wpPort}...`);
+    setProgressText(`Provisioning WordPress stack '${cleanName}' (MariaDB latest + Redis + WordPress latest) on 127.0.0.1:${wpPort}...`);
     setFeedback(null);
     try {
       const res = await apiFetch('/api/v1/stacks/deploy', {

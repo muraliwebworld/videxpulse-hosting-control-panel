@@ -193,7 +193,7 @@ networks:
     id: 'wordpress',
     title: 'WordPress + MariaDB + Redis Object Cache',
     badge: 'WordPress',
-    summary: 'One-click WordPress 6 (PHP 8.3) stack with MariaDB 11.4 and pre-wired Redis allkeys-lru cache.',
+    summary: 'One-click WordPress (latest version) stack with MariaDB (latest version) and pre-wired Redis allkeys-lru cache.',
     steps: [
       'Go to AI & App Stacks → click Deploy Stack on WordPress + MariaDB + Redis Cache (listens on 127.0.0.1:8081).',
       'Go to Websites & Proxy → add your domain pointing to 127.0.0.1:8081 via Caddy.',
