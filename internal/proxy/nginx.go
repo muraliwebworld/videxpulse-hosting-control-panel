@@ -19,27 +19,16 @@ func NewNginxDriver(sitesDir string) *NginxDriver {
 	return &NginxDriver{SitesDir: sitesDir}
 }
 
-const nginxVhostTemplate = `# Managed by VidexPulse - Do not edit manually
-    {{- if and .ForceHTTPS .CustomCertPath }}
+const nginxVhostTemplate = `# Managed by VidexPulse - Backend Nginx behind Caddy Edge TLS (127.0.0.1:18080)
+# Do not edit manually. Caddy handles ports 80/443, Auto-SSL, and HTTP->HTTPS redirects.
 server {
-    listen 80;
-    listen [::]:80;
+    listen 127.0.0.1:18080;
     server_name {{ .Domain }};
-    return 301 https://{{ if .RedirectWWW }}www.{{ .NonWWWDomain }}{{ else }}{{ .Domain }}{{ end }}$request_uri;
-}
-{{- end }}
-server {
-    {{- if not (and .ForceHTTPS .CustomCertPath) }}
-    listen 80;
-    listen [::]:80;
-    {{- end }}
-    {{- if .CustomCertPath }}
-    listen 443 ssl;
-    listen [::]:443 ssl;
-    ssl_certificate {{ .CustomCertPath }};
-    ssl_certificate_key {{ .CustomKeyPath }};
-    {{- end }}
-    server_name {{ .Domain }};
+
+    # Trust Caddy loopback proxy for real visitor IP & HTTPS detection
+    set_real_ip_from 127.0.0.1;
+    real_ip_header X-Forwarded-For;
+    real_ip_recursive on;
 
     client_max_body_size {{ .ClientMaxBody }};
     {{- if .IndexFiles }}
@@ -57,9 +46,7 @@ server {
     add_header X-Content-Type-Options "nosniff" always;
     add_header Referrer-Policy "strict-origin-when-cross-origin" always;
     add_header Permissions-Policy "camera=(), display-capture=(), geolocation=(), microphone=(), payment=(), usb=()" always;
-    {{- if .CustomCertPath }}
     add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
-    {{- end }}
     {{- end }}
 
     # Access & Error Logs for CrowdSec & AI Log Diagnostics
@@ -85,12 +72,6 @@ server {
     {{- end }}
     {{- end }}
 
-    {{- if .RedirectWWW }}
-    if ($host = '{{ .NonWWWDomain }}') {
-        return 301 {{ if .ForceHTTPS }}https{{ else }}$scheme{{ end }}://www.{{ .NonWWWDomain }}$request_uri;
-    }
-    {{- end }}
-
     {{- if .CustomDirectives }}
     {{ .CustomDirectives }}
     {{- end }}
@@ -112,7 +93,7 @@ server {
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Proto $http_x_forwarded_proto;
 
         proxy_connect_timeout 60s;
         proxy_send_timeout {{ .ProxyReadTimeout }};

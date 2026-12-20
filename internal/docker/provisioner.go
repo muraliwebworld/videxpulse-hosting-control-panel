@@ -1026,6 +1026,9 @@ services:
       WORDPRESS_DB_USER: {{ .DBUser }}
       WORDPRESS_DB_PASSWORD: {{ .DBPassword }}
       WORDPRESS_CONFIG_EXTRA: |
+        if (isset($$_SERVER['HTTP_X_FORWARDED_PROTO']) && $$_SERVER['HTTP_X_FORWARDED_PROTO'] === 'https') {
+            $$_SERVER['HTTPS'] = 'on';
+        }
         define('WP_REDIS_HOST', '{{ .Name }}-redis-1');
         define('WP_REDIS_PORT', 6379);
         define('WP_CACHE_KEY_SALT', '{{ .Domain }}:');

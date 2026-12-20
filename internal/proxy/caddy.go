@@ -88,6 +88,7 @@ func (c *CaddyDriver) UpsertSite(cfg SiteConfig) error {
 		"headers": map[string]any{
 			"request": map[string]any{
 				"set": map[string][]string{
+					"Host":              {"{http.request.host}"},
 					"X-Forwarded-Proto": {"{http.request.scheme}"},
 					"X-Real-IP":         {"{http.request.remote.host}"},
 				},
@@ -103,18 +104,23 @@ func (c *CaddyDriver) UpsertSite(cfg SiteConfig) error {
 		}
 	}
 
-	handlers := []map[string]any{
-		{
-			"handler": "headers",
-			"response": map[string]any{
-				"set": map[string][]string{
-					"X-Frame-Options":        {"SAMEORIGIN"},
-					"X-Content-Type-Options": {"nosniff"},
-					"Referrer-Policy":        {"strict-origin-when-cross-origin"},
+	var handlers []map[string]any
+	if cfg.PreserveUpstreamHeaders {
+		handlers = []map[string]any{reverseProxyHandler}
+	} else {
+		handlers = []map[string]any{
+			{
+				"handler": "headers",
+				"response": map[string]any{
+					"set": map[string][]string{
+						"X-Frame-Options":        {"SAMEORIGIN"},
+						"X-Content-Type-Options": {"nosniff"},
+						"Referrer-Policy":        {"strict-origin-when-cross-origin"},
+					},
 				},
 			},
-		},
-		reverseProxyHandler,
+			reverseProxyHandler,
+		}
 	}
 
 	subroutes := []map[string]any{}

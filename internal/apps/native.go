@@ -87,7 +87,10 @@ func DeployNativeApp(db *sql.DB, driver osdriver.OSDriver, req NativeAppRequest)
 			_ = driver.InstallPackages("nodejs", "npm")
 		}
 		if _, err := os.Stat(filepath.Join(rootDir, "package.json")); err == nil {
-			_ = exec.Command("sh", "-c", fmt.Sprintf("PATH=%q cd %q && npm install --omit=dev", extraPath, rootDir)).Run()
+			npmCmd := exec.Command("npm", "install", "--omit=dev")
+			npmCmd.Dir = rootDir
+			npmCmd.Env = append(os.Environ(), "PATH="+extraPath)
+			_ = npmCmd.Run()
 		} else {
 			// Create a starter Node.js HTTP server if directory is empty
 			starter := fmt.Sprintf("const http = require('http');\nconst port = process.env.PORT || %d;\nhttp.createServer((req, res) => { res.end('VidexPulse Node.js App (%s) running!'); }).listen(port, '127.0.0.1');\n", req.Port, safeName)
@@ -109,10 +112,15 @@ func DeployNativeApp(db *sql.DB, driver osdriver.OSDriver, req NativeAppRequest)
 		indexFile := filepath.Join(rootDir, "index.php")
 		if _, err := os.Stat(indexFile); os.IsNotExist(err) {
 			zipPath := filepath.Join(rootDir, "joomla.zip")
-			dlCmd := exec.Command("sh", "-c", fmt.Sprintf("curl -fsSL -L 'https://downloads.joomla.org/cms/joomla5/5-2-2/Joomla_5-2-2-Stable-Full_Package.zip?format=zip' -o %q && unzip -oq %q -d %q && rm -f %q", zipPath, zipPath, rootDir, zipPath))
-			if out, err := dlCmd.CombinedOutput(); err != nil {
-				return NativeAppRecord{}, fmt.Errorf("joomla download/extract failed: %w (%s)", err, strings.TrimSpace(string(out)))
+			const joomlaURL = "https://downloads.joomla.org/cms/joomla5/5-2-2/Joomla_5-2-2-Stable-Full_Package.zip?format=zip"
+			if out, err := exec.Command("curl", "-fsSL", "-L", joomlaURL, "-o", zipPath).CombinedOutput(); err != nil {
+				return NativeAppRecord{}, fmt.Errorf("joomla download failed: %w (%s)", err, strings.TrimSpace(string(out)))
 			}
+			if out, err := exec.Command("unzip", "-oq", zipPath, "-d", rootDir).CombinedOutput(); err != nil {
+				_ = os.Remove(zipPath)
+				return NativeAppRecord{}, fmt.Errorf("joomla extract failed: %w (%s)", err, strings.TrimSpace(string(out)))
+			}
+			_ = os.Remove(zipPath)
 		}
 		if startCmd == "" {
 			startCmd = fmt.Sprintf("%s -S 127.0.0.1:%d -t %s", phpBin, req.Port, rootDir)

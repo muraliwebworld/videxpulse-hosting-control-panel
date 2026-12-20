@@ -193,6 +193,7 @@ func (m *Manager) HandleWrite(w http.ResponseWriter, r *http.Request) {
 
 // HandleUpload streams multipart file uploads safely (POST /api/v1/files/upload).
 func (m *Manager) HandleUpload(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 512<<20) // 512 MB max upload
 	if err := r.ParseMultipartForm(64 << 20); err != nil { // 64 MB memory buffer
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid multipart upload"})
 		return
@@ -266,9 +267,15 @@ func unzipArchive(zipPath, destDir string) (int, error) {
 
 	cleanDest := filepath.Clean(destDir)
 	count := 0
+	var totalBytes int64
+	const maxExtractedFiles = 10000
+	const maxExtractedTotalBytes = 1 << 30 // 1 GiB
 	for _, f := range zr.File {
 		if f.Mode()&os.ModeSymlink != 0 {
 			continue
+		}
+		if count >= maxExtractedFiles {
+			return count, fmt.Errorf("zip archive exceeds max entry limit (%d files)", maxExtractedFiles)
 		}
 		targetPath := filepath.Clean(filepath.Join(cleanDest, f.Name))
 		rel, rErr := filepath.Rel(cleanDest, targetPath)
@@ -307,6 +314,11 @@ func unzipArchive(zipPath, destDir string) (int, error) {
 		if n > maxExtractedFileBytes {
 			_ = os.Remove(targetPath)
 			return count, fmt.Errorf("zip entry %s exceeds 256 MB safety limit", f.Name)
+		}
+		totalBytes += n
+		if totalBytes > maxExtractedTotalBytes {
+			_ = os.Remove(targetPath)
+			return count, fmt.Errorf("zip archive exceeds 1 GiB total extraction limit")
 		}
 		count++
 	}
@@ -397,6 +409,9 @@ func (m *Manager) HandleCompress(w http.ResponseWriter, r *http.Request) {
 			if wErr != nil {
 				return wErr
 			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				return nil // Skip symlinks so files outside AllowedRoots can never be zipped
+			}
 			rel, rErr := filepath.Rel(baseParent, path)
 			if rErr != nil {
 				return rErr
@@ -479,6 +494,9 @@ func (m *Manager) HandleChmod(w http.ResponseWriter, r *http.Request) {
 		if err := filepath.Walk(safeTarget, func(p string, info os.FileInfo, wErr error) error {
 			if wErr != nil {
 				return wErr
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				return nil // Never chmod symlink targets outside AllowedRoots
 			}
 			return os.Chmod(p, perm)
 		}); err != nil {

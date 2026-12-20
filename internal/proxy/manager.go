@@ -8,8 +8,9 @@ import (
 type EngineType string
 
 const (
-	EngineCaddy EngineType = "caddy"
-	EngineNginx EngineType = "nginx"
+	EngineCaddy      EngineType = "caddy"
+	EngineNginx      EngineType = "nginx"
+	NginxBackendAddr            = "127.0.0.1:18080"
 )
 
 type SiteRule struct {
@@ -38,8 +39,9 @@ type SiteConfig struct {
 	CustomDirectives string     `json:"custom_directives,omitempty"`
 	ApacheDirectives string     `json:"apache_directives,omitempty"`
 	Rules            []SiteRule `json:"rules,omitempty"`
-	CustomCertPath   string     `json:"custom_cert_path,omitempty"`
-	CustomKeyPath    string     `json:"custom_key_path,omitempty"`
+	CustomCertPath          string     `json:"custom_cert_path,omitempty"`
+	CustomKeyPath           string     `json:"custom_key_path,omitempty"`
+	PreserveUpstreamHeaders bool       `json:"-"`
 }
 
 type Driver interface {
@@ -73,7 +75,25 @@ func (m *DualProxyManager) UpsertSite(cfg SiteConfig) error {
 	case EngineCaddy, "":
 		return m.Caddy.UpsertSite(cfg)
 	case EngineNginx:
-		return m.Nginx.UpsertSite(cfg)
+		if err := m.Nginx.UpsertSite(cfg); err != nil {
+			return err
+		}
+		// Put Caddy in front of Nginx (Edge TLS on 80/443 -> Nginx HTTP loopback on 127.0.0.1:8080)
+		// so every Nginx domain gets automatic HTTPS/ACME with zero port conflicts.
+		edgeCfg := SiteConfig{
+			Domain:                  cfg.Domain,
+			Engine:                  EngineCaddy,
+			UpstreamTarget:          NginxBackendAddr,
+			SSLEnabled:              true,
+			WAFEnabled:              false, // Handled by Nginx backend
+			ForceHTTPS:              cfg.ForceHTTPS,
+			RedirectWWW:             cfg.RedirectWWW,
+			PreserveUpstreamHeaders: true, // Preserve Nginx custom CSP / X-Frame-Options headers
+		}
+		if err := m.Caddy.UpsertSite(edgeCfg); err != nil {
+			return fmt.Errorf("nginx updated on %s, but caddy edge sync failed: %w", NginxBackendAddr, err)
+		}
+		return nil
 	default:
 		return fmt.Errorf("unsupported proxy engine: %s", cfg.Engine)
 	}
@@ -84,6 +104,7 @@ func (m *DualProxyManager) RemoveSite(domain string, engine EngineType) error {
 	case EngineCaddy, "":
 		return m.Caddy.RemoveSite(domain)
 	case EngineNginx:
+		_ = m.Caddy.RemoveSite(domain)
 		return m.Nginx.RemoveSite(domain)
 	default:
 		return fmt.Errorf("unsupported proxy engine: %s", engine)

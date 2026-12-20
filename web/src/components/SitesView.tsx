@@ -77,7 +77,6 @@ export function SitesView() {
   const [settingsDomain, setSettingsDomain] = useState<string | null>(null);
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const [settingsLoading, setSettingsLoading] = useState(false);
-  const [settingsHasCert, setSettingsHasCert] = useState(false);
   const [siteSettings, setSiteSettings] = useState(DEFAULT_SITE_SETTINGS);
 
   const loadSites = async () => {
@@ -263,7 +262,6 @@ export function SitesView() {
   const openSettingsModal = async (targetDomain: string) => {
     setSettingsDomain(targetDomain);
     setSettingsError(null);
-    setSettingsHasCert(false);
     setSiteSettings(DEFAULT_SITE_SETTINGS);
     setSettingsLoading(true);
     try {
@@ -273,7 +271,6 @@ export function SitesView() {
         return;
       }
       const data = await res.json();
-      setSettingsHasCert(Boolean(data.has_custom_cert));
       if (data.settings) setSiteSettings(data.settings);
     } catch {
       setSettingsError('Failed to load site settings');
@@ -627,9 +624,9 @@ location ^~ /management/wp-json/ {
                 This domain currently uses <strong>Caddy</strong>. The HTTP→HTTPS and non-www→www redirects apply to both Caddy and Nginx, while Additional Nginx Directives only apply when the Proxy Engine is set to <strong>Nginx</strong>.
               </div>
             )}
-            {sites.find((s) => s.domain === settingsDomain)?.proxy_engine === 'nginx' && !settingsHasCert && (
-              <div className="px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-slate-300">
-                Note: On <strong>Nginx</strong> sites, <strong>HTTP → HTTPS (301)</strong> requires a custom SSL certificate uploaded in <strong>SSL Monitor</strong> before the 443 listener and redirect become active.
+            {sites.find((s) => s.domain === settingsDomain)?.proxy_engine === 'nginx' && (
+              <div className="px-3 py-2 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-300">
+                <strong>Edge TLS Architecture:</strong> Caddy automatically manages HTTPS/Auto-SSL and HTTP→HTTPS / www redirects on ports <strong>80/443</strong> and forwards requests to this Nginx backend on <strong>127.0.0.1:18080</strong>. Custom Nginx Directives and security headers pass through untouched.
               </div>
             )}
             {settingsError && (

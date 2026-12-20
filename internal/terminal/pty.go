@@ -57,15 +57,20 @@ func NewHandler(jwtSecret string, validateFn ...func(string) (*auth.Claims, erro
 				if strings.EqualFold(originHost, stripPort(r.Host)) {
 					return true
 				}
-				for _, hdr := range []string{"X-Forwarded-Host", "X-Original-Host"} {
-					if xfh := strings.TrimSpace(r.Header.Get(hdr)); xfh != "" {
-						first := strings.TrimSpace(strings.Split(xfh, ",")[0])
-						if strings.EqualFold(originHost, stripPort(first)) {
-							return true
+				// Only trust forwarded host headers when the connection comes from a local reverse proxy
+				if remoteHost, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+					if ip := net.ParseIP(remoteHost); ip != nil && ip.IsLoopback() {
+						for _, hdr := range []string{"X-Forwarded-Host", "X-Original-Host"} {
+							if xfh := strings.TrimSpace(r.Header.Get(hdr)); xfh != "" {
+								first := strings.TrimSpace(strings.Split(xfh, ",")[0])
+								if strings.EqualFold(originHost, stripPort(first)) {
+									return true
+								}
+							}
 						}
 					}
 				}
-				log.Printf("[Terminal] CheckOrigin rejected: origin=%q originHost=%q host=%q xfh=%q", origin, originHost, r.Host, r.Header.Get("X-Forwarded-Host"))
+				log.Printf("[Terminal] CheckOrigin rejected: origin=%q originHost=%q host=%q remote=%q xfh=%q", origin, originHost, r.Host, r.RemoteAddr, r.Header.Get("X-Forwarded-Host"))
 				return false
 			},
 		},

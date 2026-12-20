@@ -243,7 +243,14 @@ export function DatabasesView({
       });
       const data = await res.json();
       if (res.ok) {
-        setMsg(`Password updated for '${pwModal.user}' in ${pwModal.container}.`);
+        if (data.synced_stack) {
+          onDeployStarted?.();
+          setMsg(
+            `Password updated for '${pwModal.user}' — WordPress stack '${data.synced_stack}' is syncing docker-compose.yml and restarting automatically.`
+          );
+        } else {
+          setMsg(`Password updated for '${pwModal.user}' in ${pwModal.container}.`);
+        }
         setPwModal(null);
         setPwInput('');
       } else {

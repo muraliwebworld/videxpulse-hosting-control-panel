@@ -484,7 +484,15 @@ func securityHeadersMiddleware(next http.Handler) http.Handler {
 		h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
 		h.Set("Permissions-Policy", "camera=(), display-capture=(), geolocation=(), microphone=(), payment=(), usb=()")
 		h.Set("Cross-Origin-Opener-Policy", "same-origin")
-		h.Set("Content-Security-Policy", "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; img-src 'self' data: blob:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' wss: ws:; worker-src 'self' blob:; manifest-src 'self';")
+		connectSrc := "'self'"
+		if isValidDomain(strings.Split(r.Host, ":")[0]) || strings.HasPrefix(r.Host, "127.0.0.1") || strings.HasPrefix(r.Host, "localhost") {
+			wsScheme := "wss://"
+			if r.TLS == nil && !strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+				wsScheme = "ws://"
+			}
+			connectSrc = "'self' " + wsScheme + r.Host
+		}
+		h.Set("Content-Security-Policy", "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; img-src 'self' data: blob:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src "+connectSrc+"; worker-src 'self' blob:; manifest-src 'self';")
 		if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
 			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 		}
@@ -820,7 +828,7 @@ func (a *App) watchCaddyRoutes(ctx context.Context) {
 			return
 		case <-ticker.C:
 			var activeCount int
-			if err := a.DB.QueryRow(`SELECT COUNT(*) FROM sites WHERE proxy_engine = 'caddy' AND status = 'active'`).Scan(&activeCount); err != nil || activeCount == 0 {
+			if err := a.DB.QueryRow(`SELECT COUNT(*) FROM sites WHERE proxy_engine IN ('caddy', 'nginx') AND status = 'active'`).Scan(&activeCount); err != nil || activeCount == 0 {
 				continue
 			}
 			resp, err := client.Get("http://127.0.0.1:2019/config/apps/http/servers/vxpanel_srv/routes")
@@ -842,19 +850,27 @@ func (a *App) syncCaddyRoutes() {
 	// Wait briefly for caddy.service if both are booting together
 	time.Sleep(2 * time.Second)
 	a.importCaddyfileSites()
-	rows, err := a.DB.Query(`SELECT domain, upstream_target, ssl_enabled, waf_enabled FROM sites WHERE proxy_engine = 'caddy' AND status = 'active'`)
+	rows, err := a.DB.Query(`SELECT domain, proxy_engine FROM sites WHERE proxy_engine IN ('caddy', 'nginx') AND status = 'active'`)
 	if err != nil {
 		return
 	}
-	defer rows.Close()
-
+	type siteEntry struct {
+		domain string
+		engine string
+	}
+	var entries []siteEntry
 	for rows.Next() {
-		var cfg proxy.SiteConfig
-		cfg.Engine = proxy.EngineCaddy
-		if err := rows.Scan(&cfg.Domain, &cfg.UpstreamTarget, &cfg.SSLEnabled, &cfg.WAFEnabled); err == nil {
-			if err := a.Proxy.UpsertSite(cfg); err != nil {
-				log.Printf("[Proxy] Failed to restore Caddy route for %s: %v", cfg.Domain, err)
-			}
+		var e siteEntry
+		if err := rows.Scan(&e.domain, &e.engine); err == nil {
+			entries = append(entries, e)
+		}
+	}
+	rows.Close()
+
+	// Apply routes after closing rows to avoid deadlocking SQLite with SetMaxOpenConns(1)
+	for _, e := range entries {
+		if err := a.applySiteWithRules(e.domain); err != nil {
+			log.Printf("[Proxy] Failed to restore %s route for %s: %v", e.engine, e.domain, err)
 		}
 	}
 }
@@ -1406,7 +1422,7 @@ func (a *App) handleIssueLetsEncrypt(w http.ResponseWriter, r *http.Request) {
 	}
 	domain := strings.ToLower(strings.TrimSpace(req.Domain))
 	email := strings.TrimSpace(req.Email)
-	if !isValidDomain(domain) {
+	if !regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$`).MatchString(domain) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid domain name"})
 		return
 	}
@@ -2732,6 +2748,11 @@ func (a *App) handleCreatePMASession(w http.ResponseWriter, r *http.Request) {
 
 	a.pmaMu.Lock()
 	a.cleanupExpiredPMASessionsLocked(now)
+	if len(a.pmaTokens) >= 256 {
+		a.pmaMu.Unlock()
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many pending phpMyAdmin sessions; try again shortly"})
+		return
+	}
 	a.pmaTokens[token] = &pmaSession{
 		Container: req.Container,
 		Database:  req.Database,
@@ -2766,8 +2787,18 @@ func (a *App) handlePMASSOLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sidBytes := make([]byte, 32)
-	_, _ = rand.Read(sidBytes)
+	if _, err := rand.Read(sidBytes); err != nil {
+		a.pmaMu.Unlock()
+		http.Error(w, "Failed to generate phpMyAdmin session.", http.StatusInternalServerError)
+		return
+	}
 	sid := hex.EncodeToString(sidBytes)
+	if len(a.pmaSessions) >= 256 {
+		for k := range a.pmaSessions {
+			delete(a.pmaSessions, k)
+			break
+		}
+	}
 	sess.ExpiresAt = now.Add(2 * time.Hour)
 	a.pmaSessions[sid] = sess
 	a.pmaMu.Unlock()
@@ -2779,7 +2810,7 @@ func (a *App) handlePMASSOLogin(w http.ResponseWriter, r *http.Request) {
 		MaxAge:   7200,
 		HttpOnly: true,
 		Secure:   r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"),
-		SameSite: http.SameSiteLaxMode,
+		SameSite: http.SameSiteStrictMode,
 	})
 	dest := "/pma/"
 	if sess.Database != "" {
@@ -2802,11 +2833,16 @@ func (a *App) newPMAReverseProxy() http.Handler {
 	}
 	rp.ModifyResponse = func(resp *http.Response) error {
 		if loc := resp.Header.Get("Location"); loc != "" {
-			loc = strings.Replace(loc, "http://127.0.0.1:8088/", "/pma/", 1)
-			loc = strings.Replace(loc, "http://localhost:8088/", "/pma/", 1)
+			for _, prefix := range []string{"http://127.0.0.1:8088/", "https://127.0.0.1:8088/", "http://localhost:8088/", "https://localhost:8088/"} {
+				loc = strings.Replace(loc, prefix, "/pma/", 1)
+			}
 			resp.Header.Set("Location", loc)
 		}
 		h := resp.Header
+		h.Del("X-VX-PMA-Host")
+		h.Del("X-VX-PMA-User")
+		h.Del("X-VX-PMA-Pass")
+		h.Del("X-VX-PMA-DB")
 		h.Set("X-Frame-Options", "SAMEORIGIN")
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
@@ -2890,8 +2926,94 @@ func (a *App) handleUpdateDatabasePassword(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": strings.TrimSpace(string(out))})
 		return
 	}
-	db.RecordAudit(a.DB, auth.ActorFromContext(r), "database.password", req.Container+"/"+cleanUser, "")
-	writeJSON(w, http.StatusOK, map[string]string{"status": "password updated", "username": cleanUser})
+	// Automatically sync changed DB credentials (root or app user) into the matching
+	// stack's docker-compose.yml and recreate affected containers in background.
+	syncedStack := ""
+	if rows, qErr := a.DB.Query(`SELECT name, template, db_user, compose_path FROM stacks WHERE compose_path != ''`); qErr == nil {
+		type stackMatch struct {
+			name        string
+			template    string
+			dbUser      string
+			composePath string
+		}
+		var matches []stackMatch
+		for rows.Next() {
+			var m stackMatch
+			if rows.Scan(&m.name, &m.template, &m.dbUser, &m.composePath) == nil {
+				containerMatches := strings.HasPrefix(req.Container, m.name+"-") ||
+					strings.HasPrefix(req.Container, m.name+"_") ||
+					(m.template == "mariadb" && req.Container == "vxpanel_mariadb")
+				if !containerMatches {
+					continue
+				}
+				if cleanUser == "root" || m.dbUser == cleanUser || m.dbUser == "" {
+					matches = append(matches, m)
+				}
+			}
+		}
+		rows.Close()
+		for _, m := range matches {
+			changed, err := updateComposeDBPassword(m.composePath, cleanUser, req.Password)
+			if err == nil && changed {
+				syncedStack = m.name
+				jobKey := "stack-pw-" + m.name
+				a.startBgJob(jobKey, m.template, fmt.Sprintf("Syncing new DB password & restarting stack '%s'...", m.name))
+				go func(stackName, cp, jk string) {
+					upCmd := exec.Command("docker", "compose", "-f", cp, "up", "-d")
+					if out, err := upCmd.CombinedOutput(); err != nil {
+						a.finishBgJob(jk, "failed", fmt.Sprintf("Stack '%s' restart failed after DB password change: %s", stackName, strings.TrimSpace(string(out))))
+						return
+					}
+					a.finishBgJob(jk, "running", fmt.Sprintf("Stack '%s' synced with new DB password and restarted.", stackName))
+				}(m.name, m.composePath, jobKey)
+			}
+		}
+	}
+
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "database.password", req.Container+"/"+cleanUser, syncedStack)
+	writeJSON(w, http.StatusOK, map[string]string{
+		"status":       "password updated",
+		"username":     cleanUser,
+		"synced_stack": syncedStack,
+	})
+}
+
+func updateComposeDBPassword(composePath, dbUser, newPass string) (bool, error) {
+	cleanPath := filepath.Clean(composePath)
+	stacksRoot := filepath.Clean(getEnv("VXPANEL_DATA_DIR", "/var/lib/vxpanel") + "/stacks")
+	if !strings.HasPrefix(cleanPath, stacksRoot+string(os.PathSeparator)) {
+		return false, fmt.Errorf("compose path outside stacks root: %s", cleanPath)
+	}
+	raw, err := os.ReadFile(cleanPath)
+	if err != nil {
+		return false, err
+	}
+	yamlQuoted := "'" + strings.ReplaceAll(newPass, "'", "''") + "'"
+	lines := strings.Split(string(raw), "\n")
+	keys := []string{"WORDPRESS_DB_PASSWORD:", "MARIADB_PASSWORD:", "MYSQL_PASSWORD:", "DB_PASSWORD:", "DB_POSTGRESDB_PASSWORD:"}
+	if dbUser == "root" {
+		keys = []string{"MARIADB_ROOT_PASSWORD:", "MYSQL_ROOT_PASSWORD:"}
+	}
+	changed := false
+	for i, line := range lines {
+		trimmed := strings.TrimLeft(line, " \t")
+		indent := line[:len(line)-len(trimmed)]
+		for _, k := range keys {
+			if strings.HasPrefix(trimmed, k) {
+				lines[i] = indent + k + " " + yamlQuoted
+				changed = true
+				break
+			}
+		}
+	}
+	if !changed {
+		return false, nil
+	}
+	tmpPath := cleanPath + ".vxtmp"
+	if err := os.WriteFile(tmpPath, []byte(strings.Join(lines, "\n")), 0600); err != nil {
+		return false, err
+	}
+	return true, os.Rename(tmpPath, cleanPath)
 }
 
 func (a *App) handleListFTPUsers(w http.ResponseWriter, r *http.Request) {
