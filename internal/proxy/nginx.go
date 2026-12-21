@@ -6,9 +6,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"text/template"
 )
+
+var safeDomainFileRe = regexp.MustCompile(`[^a-z0-9._\-]`)
 
 type NginxDriver struct {
 	SitesDir string
@@ -53,8 +56,12 @@ server {
     access_log /var/log/nginx/{{ .SafeName }}.access.log;
     error_log  /var/log/nginx/{{ .SafeName }}.error.log warn;
 
-    {{- if .WAFEnabled }}
-    # Built-in VidexPulse WAF: block sensitive dotfiles, xmlrpc, and common SQLi/XSS/traversal patterns
+    {{- if and .WAFEnabled .ModSecAvailable (ne .WAFMode "off") }}
+    # ModSecurity v3 + OWASP CRS v4 (managed by VidexPulse)
+    modsecurity on;
+    modsecurity_rules_file /etc/nginx/modsec/main-{{ .SafeName }}.conf;
+    {{- else if .WAFEnabled }}
+    # Built-in VidexPulse WAF (fallback when ModSecurity module is not installed)
     location ~* /\.(env|git|hg|svn|htaccess) { return 403; }
     location ~* /(wp-config\.php|xmlrpc\.php) { return 403; }
     if ($request_uri ~* "(\.\./|<script|%3cscript|union\+select|union%20select)") { return 403; }
@@ -107,7 +114,7 @@ server {
 `
 
 func renderNginxVhost(cfg SiteConfig) (string, error) {
-	safeName := sanitizeDomainFilename(cfg.Domain)
+	safeName := SanitizeDomainFilename(cfg.Domain)
 	tmpl, err := template.New("nginx_vhost").Parse(nginxVhostTemplate)
 	if err != nil {
 		return "", fmt.Errorf("parse nginx template: %w", err)
@@ -120,10 +127,22 @@ func renderNginxVhost(cfg SiteConfig) (string, error) {
 	nonWWW := strings.TrimPrefix(cfg.Domain, "www.")
 	canRedirectWWW := cfg.RedirectWWW && !strings.HasPrefix(strings.ToLower(cfg.Domain), "www.")
 
+	wafMode := strings.ToLower(strings.TrimSpace(cfg.WAFMode))
+	if wafMode == "" {
+		if cfg.WAFEnabled {
+			wafMode = "detect"
+		} else {
+			wafMode = "off"
+		}
+	}
+
 	data := map[string]any{
 		"Domain":           cfg.Domain,
 		"SafeName":         safeName,
 		"UpstreamURL":      normalizeHTTPURL(cfg.UpstreamTarget),
+		"WAFEnabled":       cfg.WAFEnabled,
+		"WAFMode":          wafMode,
+		"ModSecAvailable":  cfg.ModSecAvailable,
 		"ClientMaxBody":    cfg.ClientMaxBody,
 		"ProxyReadTimeout": readTimeout,
 		"GzipEnabled":      cfg.GzipEnabled,
@@ -151,7 +170,7 @@ func (n *NginxDriver) UpsertSite(cfg SiteConfig) error {
 		return err
 	}
 
-	safeName := sanitizeDomainFilename(cfg.Domain)
+	safeName := SanitizeDomainFilename(cfg.Domain)
 	finalPath := filepath.Join(n.SitesDir, safeName+".conf")
 	backupPath := finalPath + ".bak"
 	tempPath := finalPath + ".tmp"
@@ -192,7 +211,7 @@ func (n *NginxDriver) UpsertSite(cfg SiteConfig) error {
 }
 
 func (n *NginxDriver) RemoveSite(domain string) error {
-	safeName := sanitizeDomainFilename(domain)
+	safeName := SanitizeDomainFilename(domain)
 	finalPath := filepath.Join(n.SitesDir, safeName+".conf")
 	if err := os.Remove(finalPath); err != nil && !os.IsNotExist(err) {
 		return err
@@ -226,7 +245,10 @@ func (n *NginxDriver) Reload() error {
 	return nil
 }
 
-func sanitizeDomainFilename(domain string) string {
-	r := strings.NewReplacer("/", "_", "\\", "_", "..", "_", " ", "_")
-	return r.Replace(strings.ToLower(strings.TrimSpace(domain)))
+// SanitizeDomainFilename normalizes a domain into a safe filename token.
+// Single source of truth shared by Nginx vhost and ModSecurity entrypoint filenames (W-10).
+func SanitizeDomainFilename(domain string) string {
+	d := strings.ToLower(strings.TrimSpace(domain))
+	d = strings.ReplaceAll(d, "..", "_")
+	return safeDomainFileRe.ReplaceAllString(d, "_")
 }

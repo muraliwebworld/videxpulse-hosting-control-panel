@@ -18,7 +18,7 @@ func ReadSiteLogs(domain, engine, logType string, lines int) (string, error) {
 	}
 
 	if engine == string(EngineNginx) {
-		safeName := sanitizeDomainFilename(domain)
+		safeName := SanitizeDomainFilename(domain)
 		logPath := filepath.Join("/var/log/nginx", fmt.Sprintf("%s.%s.log", safeName, logType))
 		out, err := exec.Command("tail", "-n", fmt.Sprintf("%d", lines), logPath).CombinedOutput()
 		if err != nil {
@@ -59,7 +59,7 @@ func ClearSiteLogs(domain, engine, logType string) error {
 		logType = "access"
 	}
 	if engine == string(EngineNginx) {
-		safeName := sanitizeDomainFilename(domain)
+		safeName := SanitizeDomainFilename(domain)
 		logPath := filepath.Join("/var/log/nginx", fmt.Sprintf("%s.%s.log", safeName, logType))
 		if _, err := os.Stat(logPath); os.IsNotExist(err) {
 			return nil

@@ -1,0 +1,352 @@
+import React, { useEffect, useState } from 'react';
+import { Shield, ShieldAlert, ShieldCheck, Download, RefreshCw, Plus, X, AlertTriangle } from 'lucide-react';
+import { apiFetch } from '../lib/api';
+
+interface WAFStatus {
+  modsec_available: boolean;
+  module_path: string;
+  crs_installed: boolean;
+  crs_version: string;
+  audit_log_path: string;
+  blocked_24h: number;
+  detected_24h: number;
+  sites_blocking: number;
+  sites_detecting: number;
+  sites_off: number;
+  sites_caddy_only: number;
+}
+
+interface WAFEvent {
+  id: number;
+  domain: string;
+  client_ip: string;
+  method: string;
+  uri: string;
+  rule_id: number;
+  message: string;
+  severity: string;
+  action: 'blocked' | 'detected';
+  created_at: string;
+}
+
+export function WAFView({ onJobStarted }: { onJobStarted?: () => void }) {
+  const [status, setStatus] = useState<WAFStatus | null>(null);
+  const [events, setEvents] = useState<WAFEvent[]>([]);
+  const [domainFilter, setDomainFilter] = useState('');
+  const [actionFilter, setActionFilter] = useState('');
+  const [notice, setNotice] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const [excludeTarget, setExcludeTarget] = useState<{ domain: string; rule_id: number; uri: string } | null>(null);
+  const [excludePath, setExcludePath] = useState('');
+  const [excludeReason, setExcludeReason] = useState('');
+
+  const loadData = async () => {
+    try {
+      const qs = new URLSearchParams();
+      if (domainFilter.trim()) qs.set('domain', domainFilter.trim());
+      if (actionFilter) qs.set('action', actionFilter);
+      qs.set('limit', '100');
+
+      const [stRes, evRes] = await Promise.all([
+        apiFetch('/api/v1/waf/status'),
+        apiFetch(`/api/v1/waf/events?${qs.toString()}`),
+      ]);
+      if (stRes.ok) {
+        setStatus(await stRes.json());
+      }
+      if (evRes.ok) {
+        const data = await evRes.json();
+        setEvents(data.events || []);
+      }
+    } catch {
+      setError('Failed to load Web Firewall status');
+    }
+  };
+
+  useEffect(() => {
+    loadData();
+  }, [actionFilter]);
+
+  const triggerInstall = async () => {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiFetch('/api/v1/waf/install', { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        setNotice('ModSecurity v3 & OWASP CRS v4 installation started in background.');
+        onJobStarted?.();
+      } else {
+        setError(data.error || 'Failed to start ModSecurity install');
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const triggerUpdateCRS = async () => {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiFetch('/api/v1/waf/rules/update', { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        setNotice('OWASP CRS ruleset update started in background.');
+        onJobStarted?.();
+      } else {
+        setError(data.error || 'Failed to start OWASP CRS update');
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const submitExclusion = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!excludeTarget) return;
+    setError(null);
+    const res = await apiFetch(`/api/v1/sites/${encodeURIComponent(excludeTarget.domain)}/waf/exclusions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        rule_id: excludeTarget.rule_id,
+        path_prefix: excludePath.trim(),
+        reason: excludeReason.trim(),
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) {
+      setNotice(`Added exclusion for rule ${excludeTarget.rule_id} on ${excludeTarget.domain}.`);
+      setExcludeTarget(null);
+      setExcludePath('');
+      setExcludeReason('');
+      loadData();
+    } else {
+      setError(data.error || 'Failed to add exclusion');
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-semibold text-white flex items-center gap-2">
+            <Shield className="w-5 h-5 text-emerald-400" />
+            <span>Web Firewall (ModSecurity v3 + OWASP CRS)</span>
+          </h1>
+          <p className="text-xs text-slate-400 mt-1">
+            Inspects HTTP/HTTPS traffic for Nginx-backed websites against OWASP Core Rule Set v4 (and optional Atomic Basic free rules).
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            onClick={loadData}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>Refresh</span>
+          </button>
+          {status && !status.modsec_available ? (
+            <button
+              onClick={triggerInstall}
+              disabled={busy}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-medium"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Install ModSecurity + OWASP CRS</span>
+            </button>
+          ) : (
+            <button
+              onClick={triggerUpdateCRS}
+              disabled={busy}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-medium"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Update OWASP CRS</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {notice && (
+        <div className="p-3 rounded-lg bg-emerald-950/60 border border-emerald-700/50 text-emerald-200 text-xs flex justify-between items-center">
+          <span>{notice}</span>
+          <button onClick={() => setNotice(null)}><X className="w-3.5 h-3.5" /></button>
+        </div>
+      )}
+      {error && (
+        <div className="p-3 rounded-lg bg-red-950/60 border border-red-700/50 text-red-200 text-xs flex justify-between items-center">
+          <span>{error}</span>
+          <button onClick={() => setError(null)}><X className="w-3.5 h-3.5" /></button>
+        </div>
+      )}
+
+      {status && !status.modsec_available && (
+        <div className="p-4 rounded-xl bg-amber-950/40 border border-amber-700/40 text-amber-200 text-xs flex items-start gap-2.5">
+          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-400" />
+          <div>
+            <p className="font-medium">ModSecurity v3 module is not yet installed on Nginx.</p>
+            <p className="text-amber-300/80 mt-0.5">
+              Nginx sites are currently protected by the built-in VXPanel fallback rules. Click <strong>Install ModSecurity + OWASP CRS</strong> above to enable full OWASP CRS v4 inspection.
+            </p>
+          </div>
+        </div>
+      )}
+
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
+          <div className="text-xs text-slate-400">Engine Status</div>
+          <div className="text-sm font-semibold mt-1 flex items-center gap-1.5">
+            {status?.modsec_available ? (
+              <><ShieldCheck className="w-4 h-4 text-emerald-400" /><span className="text-emerald-300">ModSecurity v3</span></>
+            ) : (
+              <><ShieldAlert className="w-4 h-4 text-amber-400" /><span className="text-amber-300">Fallback Rules</span></>
+            )}
+          </div>
+          <div className="text-[11px] text-slate-500 mt-1">
+            CRS: {status?.crs_installed ? `v${status.crs_version}` : 'Not installed'}
+          </div>
+        </div>
+        <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
+          <div className="text-xs text-slate-400">Blocked (24h)</div>
+          <div className="text-xl font-bold text-red-400 mt-1">{status?.blocked_24h ?? 0}</div>
+          <div className="text-[11px] text-slate-500 mt-1">HTTP 403 by ModSecurity</div>
+        </div>
+        <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
+          <div className="text-xs text-slate-400">Detected (24h)</div>
+          <div className="text-xl font-bold text-amber-400 mt-1">{status?.detected_24h ?? 0}</div>
+          <div className="text-[11px] text-slate-500 mt-1">DetectionOnly mode hits</div>
+        </div>
+        <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
+          <div className="text-xs text-slate-400">Sites Coverage</div>
+          <div className="text-sm font-semibold text-white mt-1">
+            {status?.sites_blocking ?? 0} block · {status?.sites_detecting ?? 0} detect
+          </div>
+          <div className="text-[11px] text-slate-500 mt-1">
+            {status?.sites_off ?? 0} off · {status?.sites_caddy_only ?? 0} Caddy-only
+          </div>
+        </div>
+      </div>
+
+      <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden">
+        <div className="p-4 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-sm font-medium text-white">Recent WAF Events</h2>
+          <div className="flex items-center gap-2 text-xs">
+            <input
+              value={domainFilter}
+              onChange={(e) => setDomainFilter(e.target.value)}
+              onKeyDown={(e) => e.key === 'Enter' && loadData()}
+              placeholder="Filter domain..."
+              className="px-2.5 py-1 rounded bg-slate-950 border border-slate-800 text-white w-44"
+            />
+            <select
+              value={actionFilter}
+              onChange={(e) => setActionFilter(e.target.value)}
+              className="px-2.5 py-1 rounded bg-slate-950 border border-slate-800 text-white"
+            >
+              <option value="">All actions</option>
+              <option value="blocked">Blocked</option>
+              <option value="detected">Detected</option>
+            </select>
+            <button onClick={loadData} className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200">
+              Filter
+            </button>
+          </div>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead className="bg-slate-950/60 text-slate-400">
+              <tr>
+                <th className="py-2.5 px-3">Action</th>
+                <th className="py-2.5 px-3">Domain</th>
+                <th className="py-2.5 px-3">Client IP</th>
+                <th className="py-2.5 px-3">Request</th>
+                <th className="py-2.5 px-3">Rule ID</th>
+                <th className="py-2.5 px-3">Message</th>
+                <th className="py-2.5 px-3 text-right">Action</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/70">
+              {events.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="py-8 text-center text-slate-500">
+                    No ModSecurity events recorded yet. Audit log: <code className="text-slate-400">{status?.audit_log_path || '/var/log/nginx/modsec_audit.log'}</code>
+                  </td>
+                </tr>
+              ) : (
+                events.map((ev) => (
+                  <tr key={ev.id} className="hover:bg-slate-800/40">
+                    <td className="py-2.5 px-3">
+                      <span className={`px-2 py-0.5 rounded text-[11px] font-medium ${ev.action === 'blocked' ? 'bg-red-950 text-red-300 border border-red-800/60' : 'bg-amber-950 text-amber-300 border border-amber-800/60'}`}>
+                        {ev.action}
+                      </span>
+                    </td>
+                    <td className="py-2.5 px-3 font-mono text-white">{ev.domain || '-'}</td>
+                    <td className="py-2.5 px-3 font-mono text-slate-300">{ev.client_ip}</td>
+                    <td className="py-2.5 px-3 font-mono text-slate-400 max-w-xs truncate" title={`${ev.method} ${ev.uri}`}>
+                      {ev.method} {ev.uri}
+                    </td>
+                    <td className="py-2.5 px-3 font-mono text-indigo-300">{ev.rule_id || '-'}</td>
+                    <td className="py-2.5 px-3 text-slate-300 max-w-sm truncate" title={ev.message}>{ev.message}</td>
+                    <td className="py-2.5 px-3 text-right">
+                      {ev.domain && ev.rule_id > 0 && (
+                        <button
+                          onClick={() => {
+                            setExcludeTarget({ domain: ev.domain, rule_id: ev.rule_id, uri: ev.uri });
+                            setExcludePath('');
+                            setExcludeReason('False positive reviewed from WAF events');
+                          }}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200"
+                        >
+                          <Plus className="w-3 h-3" />
+                          <span>Exclude</span>
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {excludeTarget && (
+        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
+          <form onSubmit={submitExclusion} className="bg-slate-900 border border-slate-800 rounded-xl w-full max-w-md p-5 space-y-4 text-xs">
+            <div className="flex items-center justify-between text-white font-semibold">
+              <span>Exclude Rule {excludeTarget.rule_id} — {excludeTarget.domain}</span>
+              <button type="button" onClick={() => setExcludeTarget(null)} className="text-slate-400 hover:text-white"><X className="w-4 h-4" /></button>
+            </div>
+            <div>
+              <label className="block text-slate-400 mb-1">Path Prefix (optional, e.g. /wp-admin/)</label>
+              <input
+                value={excludePath}
+                onChange={(e) => setExcludePath(e.target.value)}
+                placeholder="Leave blank for entire site"
+                className="w-full p-2 rounded bg-slate-950 border border-slate-800 font-mono text-white"
+              />
+            </div>
+            <div>
+              <label className="block text-slate-400 mb-1">Reason</label>
+              <input
+                value={excludeReason}
+                onChange={(e) => setExcludeReason(e.target.value)}
+                className="w-full p-2 rounded bg-slate-950 border border-slate-800 text-white"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setExcludeTarget(null)} className="px-3 py-1.5 rounded bg-slate-800 text-slate-200">Cancel</button>
+              <button type="submit" className="px-4 py-1.5 rounded bg-indigo-600 hover:bg-indigo-500 text-white font-medium">Add Exclusion</button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+}

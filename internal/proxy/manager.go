@@ -28,6 +28,11 @@ type SiteConfig struct {
 	UpstreamTarget   string     `json:"upstream_target"` // e.g. "127.0.0.1:5678" or "http://127.0.0.1:3000"
 	SSLEnabled       bool       `json:"ssl_enabled"`
 	WAFEnabled       bool       `json:"waf_enabled"`
+	WAFMode          string     `json:"waf_mode,omitempty"`     // "off" | "detect" | "block"
+	WAFParanoia      int        `json:"waf_paranoia,omitempty"` // 1..4
+	WAFRuleset       string     `json:"waf_ruleset,omitempty"`  // "owasp-crs" | "atomic-basic"
+	WAFProfile       string     `json:"waf_profile,omitempty"`  // "generic" | "wordpress" | "spa-api"
+	ModSecAvailable  bool       `json:"-"`
 	ClientMaxBody    string     `json:"client_max_body"` // e.g. "100M" for n8n/AI
 	ProxyReadTimeout string     `json:"proxy_read_timeout,omitempty"`
 	GzipEnabled      bool       `json:"gzip_enabled,omitempty"`

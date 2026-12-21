@@ -297,6 +297,9 @@ setup_vxpanel() {
   # Shared HTTP-01 ACME webroot sits outside ${DATA_DIR} (0700) so unprivileged caddy can serve challenges (N-17).
   mkdir -p /var/lib/vxpanel-acme/.well-known/acme-challenge
   chmod 755 /var/lib/vxpanel-acme /var/lib/vxpanel-acme/.well-known /var/lib/vxpanel-acme/.well-known/acme-challenge
+  # ModSecurity v3 ruleset directory for Nginx Web Firewall (optional, populated from panel UI or installer)
+  mkdir -p /etc/nginx/modsec/profiles /etc/nginx/modsec/sites
+  chmod 750 /etc/nginx/modsec /etc/nginx/modsec/profiles /etc/nginx/modsec/sites || true
 
   local jwt_secret api_token admin_pass
   jwt_secret="$(openssl rand -hex 32)"

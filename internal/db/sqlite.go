@@ -163,6 +163,43 @@ func migrate(db *sql.DB) error {
 		enabled BOOLEAN NOT NULL DEFAULT 1,
 		created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 	);
+
+	CREATE TABLE IF NOT EXISTS waf_exclusions (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		domain TEXT NOT NULL,
+		rule_id INTEGER NOT NULL,
+		path_prefix TEXT NOT NULL DEFAULT '',
+		reason TEXT NOT NULL DEFAULT '',
+		enabled BOOLEAN NOT NULL DEFAULT 1,
+		created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+	);
+
+	CREATE TABLE IF NOT EXISTS waf_events (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		domain TEXT NOT NULL DEFAULT '',
+		client_ip TEXT NOT NULL DEFAULT '',
+		method TEXT NOT NULL DEFAULT '',
+		uri TEXT NOT NULL DEFAULT '',
+		rule_id INTEGER NOT NULL DEFAULT 0,
+		message TEXT NOT NULL DEFAULT '',
+		severity TEXT NOT NULL DEFAULT 'WARNING',
+		action TEXT NOT NULL DEFAULT 'detected',
+		created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+	);
+
+	CREATE INDEX IF NOT EXISTS idx_waf_events_created ON waf_events(created_at DESC);
+	CREATE INDEX IF NOT EXISTS idx_waf_events_domain ON waf_events(domain, created_at DESC);
+
+	CREATE TABLE IF NOT EXISTS mail_accounts (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		email TEXT UNIQUE NOT NULL,
+		domain TEXT NOT NULL,
+		local_part TEXT NOT NULL,
+		password_hash TEXT NOT NULL,
+		quota_mb INTEGER NOT NULL DEFAULT 1024,
+		status TEXT NOT NULL DEFAULT 'active',
+		created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+	);
 	`
 	_, err := db.Exec(schema)
 	if err != nil {
@@ -177,6 +214,10 @@ func migrate(db *sql.DB) error {
 	_, _ = db.Exec(`ALTER TABLE stacks ADD COLUMN db_user TEXT NOT NULL DEFAULT ''`)
 	_, _ = db.Exec(`ALTER TABLE stacks ADD COLUMN domain TEXT NOT NULL DEFAULT ''`)
 	_, _ = db.Exec(`ALTER TABLE sites ADD COLUMN site_settings TEXT NOT NULL DEFAULT '{}'`)
+	_, _ = db.Exec(`ALTER TABLE sites ADD COLUMN waf_mode TEXT NOT NULL DEFAULT 'detect'`)
+	_, _ = db.Exec(`ALTER TABLE sites ADD COLUMN waf_paranoia INTEGER NOT NULL DEFAULT 1`)
+	_, _ = db.Exec(`ALTER TABLE sites ADD COLUMN waf_ruleset TEXT NOT NULL DEFAULT 'owasp-crs'`)
+	_, _ = db.Exec(`ALTER TABLE sites ADD COLUMN waf_profile TEXT NOT NULL DEFAULT 'generic'`)
 	_, _ = db.Exec(`ALTER TABLE native_apps ADD COLUMN runtime_version TEXT NOT NULL DEFAULT ''`)
 	return nil
 }

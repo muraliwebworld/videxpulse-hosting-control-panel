@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowRightLeft, Globe, Plus, CheckCircle2, SlidersHorizontal, Trash2, FileText, X } from 'lucide-react';
+import { ArrowRightLeft, Globe, Plus, CheckCircle2, Shield, SlidersHorizontal, Trash2, FileText, X } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 
 interface SiteRecord {
@@ -78,6 +78,83 @@ export function SitesView() {
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const [settingsLoading, setSettingsLoading] = useState(false);
   const [siteSettings, setSiteSettings] = useState(DEFAULT_SITE_SETTINGS);
+
+  // Per-site ModSecurity WAF modal state
+  const [wafDomain, setWafDomain] = useState<string | null>(null);
+  const [wafEngine, setWafEngine] = useState<string>('nginx');
+  const [wafModSecAvail, setWafModSecAvail] = useState(false);
+  const [wafConfig, setWafConfig] = useState({ waf_mode: 'detect', waf_paranoia: 1, waf_ruleset: 'owasp-crs', waf_profile: 'generic' });
+  const [wafExclusions, setWafExclusions] = useState<Array<{ id: number; rule_id: number; path_prefix: string; reason: string }>>([]);
+  const [wafError, setWafError] = useState<string | null>(null);
+  const [newExRuleId, setNewExRuleId] = useState('');
+  const [newExPath, setNewExPath] = useState('');
+  const [newExReason, setNewExReason] = useState('');
+
+  const openWAFModal = async (targetDomain: string) => {
+    setWafDomain(targetDomain);
+    setWafError(null);
+    const res = await apiFetch(`/api/v1/sites/${encodeURIComponent(targetDomain)}/waf`);
+    if (res.ok) {
+      const data = await res.json();
+      setWafEngine(data.proxy_engine || 'nginx');
+      setWafModSecAvail(Boolean(data.modsec_available));
+      if (data.config) setWafConfig(data.config);
+      setWafExclusions(data.exclusions || []);
+    } else {
+      setWafError('Failed to load site WAF configuration');
+    }
+  };
+
+  const saveSiteWAF = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!wafDomain) return;
+    setWafError(null);
+    const res = await apiFetch(`/api/v1/sites/${encodeURIComponent(wafDomain)}/waf`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(wafConfig),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) {
+      setStatus(`Saved WAF settings for ${wafDomain}`);
+      setWafDomain(null);
+      loadSites();
+    } else {
+      setWafError(data.error || 'Failed to save WAF settings');
+    }
+  };
+
+  const addSiteWAFExclusion = async () => {
+    if (!wafDomain) return;
+    const ruleId = parseInt(newExRuleId, 10);
+    if (!ruleId || ruleId < 1) {
+      setWafError('Enter a valid numeric ModSecurity Rule ID');
+      return;
+    }
+    setWafError(null);
+    const res = await apiFetch(`/api/v1/sites/${encodeURIComponent(wafDomain)}/waf/exclusions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rule_id: ruleId, path_prefix: newExPath.trim(), reason: newExReason.trim() }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) {
+      setNewExRuleId('');
+      setNewExPath('');
+      setNewExReason('');
+      openWAFModal(wafDomain);
+    } else {
+      setWafError(data.error || 'Failed to add exclusion');
+    }
+  };
+
+  const deleteSiteWAFExclusion = async (id: number) => {
+    if (!wafDomain) return;
+    const res = await apiFetch(`/api/v1/sites/${encodeURIComponent(wafDomain)}/waf/exclusions/${id}`, { method: 'DELETE' });
+    if (res.ok) {
+      openWAFModal(wafDomain);
+    }
+  };
 
   const loadSites = async () => {
     try {
@@ -472,6 +549,14 @@ location ^~ /management/wp-json/ {
                         <span>Redirects</span>
                       </button>
                       <button
+                        onClick={() => openWAFModal(s.domain)}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-emerald-300"
+                        title="Web Firewall (ModSecurity / OWASP CRS)"
+                      >
+                        <Shield className="w-3 h-3" />
+                        <span>WAF</span>
+                      </button>
+                      <button
                         onClick={() => openSettingsModal(s.domain)}
                         className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200"
                         title="Site Server Settings"
@@ -760,6 +845,129 @@ location ^~ /management/wp-json/ {
               >
                 {settingsLoading ? 'Loading...' : 'Save & Apply'}
               </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {wafDomain && (
+        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
+          <form onSubmit={saveSiteWAF} className="bg-slate-900 border border-slate-800 rounded-xl w-full max-w-2xl p-5 space-y-4 text-xs max-h-[90vh] overflow-y-auto">
+            <div className="flex items-center justify-between text-white font-semibold">
+              <span className="flex items-center gap-2">
+                <Shield className="w-4 h-4 text-emerald-400" />
+                Web Firewall — {wafDomain}
+                <span className="px-1.5 py-0.5 rounded bg-slate-800 text-[10px] uppercase text-slate-300">
+                  {wafEngine === 'nginx' ? (wafModSecAvail ? 'ModSecurity v3' : 'Nginx Fallback WAF') : 'Caddy Built-in WAF'}
+                </span>
+              </span>
+              <button type="button" onClick={() => setWafDomain(null)} className="text-slate-400 hover:text-white"><X className="w-4 h-4" /></button>
+            </div>
+
+            {wafError && <div className="p-2.5 rounded bg-red-950/60 border border-red-800/60 text-red-200">{wafError}</div>}
+
+            {wafEngine === 'caddy' && (
+              <div className="p-2.5 rounded bg-amber-950/40 border border-amber-800/40 text-amber-200">
+                This site uses the Caddy engine directly. Full ModSecurity v3 + OWASP CRS v4 inspection applies to Nginx-backed sites.
+              </div>
+            )}
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-slate-400 mb-1">Mode</label>
+                <select
+                  value={wafConfig.waf_mode}
+                  onChange={(e) => setWafConfig({ ...wafConfig, waf_mode: e.target.value })}
+                  className="w-full p-2 rounded bg-slate-950 border border-slate-800 text-white"
+                >
+                  <option value="detect">Detection Only (recommended first)</option>
+                  <option value="block">Blocking (HTTP 403)</option>
+                  <option value="off">Off</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-slate-400 mb-1">Paranoia Level (1–4)</label>
+                <select
+                  value={wafConfig.waf_paranoia}
+                  onChange={(e) => setWafConfig({ ...wafConfig, waf_paranoia: parseInt(e.target.value, 10) })}
+                  className="w-full p-2 rounded bg-slate-950 border border-slate-800 text-white"
+                >
+                  <option value={1}>Level 1 — Standard (lowest false positives)</option>
+                  <option value={2}>Level 2 — Elevated</option>
+                  <option value={3}>Level 3 — Strict</option>
+                  <option value={4}>Level 4 — Paranoid</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-slate-400 mb-1">Ruleset</label>
+                <select
+                  value={wafConfig.waf_ruleset}
+                  onChange={(e) => setWafConfig({ ...wafConfig, waf_ruleset: e.target.value })}
+                  className="w-full p-2 rounded bg-slate-950 border border-slate-800 text-white"
+                >
+                  <option value="owasp-crs">OWASP CRS v4 (Free)</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-slate-400 mb-1">Application Profile</label>
+                <select
+                  value={wafConfig.waf_profile}
+                  onChange={(e) => setWafConfig({ ...wafConfig, waf_profile: e.target.value })}
+                  className="w-full p-2 rounded bg-slate-950 border border-slate-800 text-white"
+                >
+                  <option value="generic">Generic</option>
+                  <option value="wordpress">WordPress (tunes /wp-admin & /wp-json)</option>
+                  <option value="spa-api">SPA + JSON API</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="border-t border-slate-800 pt-3 space-y-2">
+              <div className="text-slate-300 font-medium">Rule Exclusions (structured)</div>
+              <div className="flex flex-wrap gap-2">
+                <input
+                  value={newExRuleId}
+                  onChange={(e) => setNewExRuleId(e.target.value)}
+                  placeholder="Rule ID (e.g. 942100)"
+                  className="p-1.5 rounded bg-slate-950 border border-slate-800 font-mono text-white w-36"
+                />
+                <input
+                  value={newExPath}
+                  onChange={(e) => setNewExPath(e.target.value)}
+                  placeholder="Path prefix (optional, /wp-admin/)"
+                  className="p-1.5 rounded bg-slate-950 border border-slate-800 font-mono text-white flex-1 min-w-[160px]"
+                />
+                <input
+                  value={newExReason}
+                  onChange={(e) => setNewExReason(e.target.value)}
+                  placeholder="Reason"
+                  className="p-1.5 rounded bg-slate-950 border border-slate-800 text-white w-36"
+                />
+                <button type="button" onClick={addSiteWAFExclusion} className="px-3 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-emerald-300">
+                  Add
+                </button>
+              </div>
+              {wafExclusions.length > 0 && (
+                <div className="space-y-1 max-h-36 overflow-y-auto">
+                  {wafExclusions.map((ex) => (
+                    <div key={ex.id} className="flex items-center justify-between px-2.5 py-1.5 rounded bg-slate-950 border border-slate-800">
+                      <span className="font-mono text-slate-300">
+                        Rule <strong className="text-indigo-300">{ex.rule_id}</strong>
+                        {ex.path_prefix ? ` on ${ex.path_prefix}` : ' (entire site)'}
+                        {ex.reason ? <span className="text-slate-500"> — {ex.reason}</span> : null}
+                      </span>
+                      <button type="button" onClick={() => deleteSiteWAFExclusion(ex.id)} className="text-red-400 hover:text-red-300">
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setWafDomain(null)} className="px-3 py-1.5 rounded bg-slate-800 text-slate-200">Cancel</button>
+              <button type="submit" className="px-4 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-medium">Save & Apply</button>
             </div>
           </form>
         </div>

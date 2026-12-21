@@ -22,6 +22,7 @@ import {
   LifeBuoy,
   Lock,
   LogOut,
+  Mail,
   MessageSquare,
   Palette,
   Power,
@@ -63,6 +64,8 @@ import { ServerPowerView } from './components/ServerPowerView';
 import { SelfUpgradeView } from './components/SelfUpgradeView';
 import { UtilitiesSettingsView } from './components/UtilitiesSettingsView';
 import { CustomBrandView, type BrandConfig } from './components/CustomBrandView';
+import { WAFView } from './components/WAFView';
+import { MailView } from './components/MailView';
 import { AICopilotDrawer } from './components/AICopilotDrawer';
 
 interface SystemInfo {
@@ -94,6 +97,7 @@ type TabKey =
   | 'databases'
   | 'files'
   | 'ftp'
+  | 'mail'
   | 'ssl'
   | 'visitors'
   | 'scanner'
@@ -113,6 +117,7 @@ type TabKey =
   | 'settings:firewall'
   | 'settings:banned'
   | 'settings:shield'
+  | 'settings:waf'
   | 'terminal'
   | 'help';
 
@@ -128,6 +133,7 @@ const TAB_TO_PATH: Record<TabKey, string> = {
   databases: '/databases',
   files: '/files',
   ftp: '/ftp',
+  mail: '/mail',
   ssl: '/ssl',
   visitors: '/visitors',
   scanner: '/scanner',
@@ -147,6 +153,7 @@ const TAB_TO_PATH: Record<TabKey, string> = {
   'settings:firewall': '/settings/firewall',
   'settings:banned': '/settings/banned',
   'settings:shield': '/settings/shield',
+  'settings:waf': '/settings/waf',
   terminal: '/terminal',
   help: '/help',
 };
@@ -606,6 +613,7 @@ export function App() {
           <NavBtn active={tab === 'databases'} href={TAB_TO_PATH['databases']} onClick={() => navigate('databases')} icon={<Database className="w-4 h-4" />} label="Databases" />
           <NavBtn active={tab === 'files'} href={TAB_TO_PATH['files']} onClick={() => navigate('files')} icon={<FolderOpen className="w-4 h-4" />} label="File Manager" />
           <NavBtn active={tab === 'ftp'} href={TAB_TO_PATH['ftp']} onClick={() => navigate('ftp')} icon={<UserPlus className="w-4 h-4" />} label="FTP Users" />
+          <NavBtn active={tab === 'mail'} href={TAB_TO_PATH['mail']} onClick={() => navigate('mail')} icon={<Mail className="w-4 h-4" />} label="Email & Webmail" />
 
           {/* Expand/Collapse Utilities & Settings */}
           <div>
@@ -651,6 +659,7 @@ export function App() {
                   <SubNavBtn active={tab === 'settings:firewall'} href={TAB_TO_PATH['settings:firewall']} onClick={() => navigate('settings:firewall')} icon={<Flame className="w-3.5 h-3.5 text-orange-400" />} label="Firewall Rules" />
                   <SubNavBtn active={tab === 'settings:banned'} href={TAB_TO_PATH['settings:banned']} onClick={() => navigate('settings:banned')} icon={<Ban className="w-3.5 h-3.5 text-rose-400" />} label="Banned IPs" />
                   <SubNavBtn active={tab === 'settings:shield'} href={TAB_TO_PATH['settings:shield']} onClick={() => navigate('settings:shield')} icon={<ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />} label="Security Shield" />
+                  <SubNavBtn active={tab === 'settings:waf'} href={TAB_TO_PATH['settings:waf']} onClick={() => navigate('settings:waf')} icon={<ShieldCheck className="w-3.5 h-3.5 text-indigo-400" />} label="Web Firewall (WAF)" />
                   <SubNavBtn active={tab === 'scanner'} href={TAB_TO_PATH['scanner']} onClick={() => navigate('scanner')} icon={<ScanSearch className="w-3.5 h-3.5 text-indigo-400" />} label="Vuln Scanner" />
                 </div>
 
@@ -723,6 +732,7 @@ export function App() {
           )}
           {tab === 'files' && <FileManagerView />}
           {tab === 'ftp' && <FTPView onOpenFiles={(p) => navigate('files', `?path=${encodeURIComponent(p)}`)} onDeployStarted={fetchJobs} />}
+          {tab === 'mail' && <MailView onJobStarted={fetchJobs} />}
           {tab === 'ssl' && <SSLStatusView />}
           {tab === 'visitors' && <VisitorsView />}
           {tab === 'scanner' && <ScannerView onJobStarted={fetchJobs} />}
@@ -738,6 +748,7 @@ export function App() {
             />
           )}
           {tab === 'settings:brand' && <CustomBrandView onBrandUpdated={fetchBrand} />}
+          {tab === 'settings:waf' && <WAFView onJobStarted={fetchJobs} />}
           {tab === 'settings:webserver' && <WebServerSettingsView />}
           {tab === 'settings:resources' && <ResourcesView onJobStarted={fetchJobs} />}
           {tab === 'settings:restart' && <ServerPowerView mode="restart" />}
@@ -751,7 +762,7 @@ export function App() {
             />
           )}
           {tab.startsWith('settings:') &&
-            !['settings:webserver', 'settings:resources', 'settings:restart', 'settings:stop', 'settings:upgrade', 'settings:brand'].includes(tab) && (
+            !['settings:webserver', 'settings:resources', 'settings:restart', 'settings:stop', 'settings:upgrade', 'settings:brand', 'settings:waf'].includes(tab) && (
               <SettingsView subPage={tab.replace('settings:', '') as SettingsSubPage} />
             )}
           {tab === 'terminal' && <TerminalView />}

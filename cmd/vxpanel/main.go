@@ -42,6 +42,7 @@ import (
 	"github.com/muraliwebworld/vxpanel-web-panel/internal/events"
 	"github.com/muraliwebworld/vxpanel-web-panel/internal/files"
 	"github.com/muraliwebworld/vxpanel-web-panel/internal/ftp"
+	vxmail "github.com/muraliwebworld/vxpanel-web-panel/internal/mail"
 	"github.com/muraliwebworld/vxpanel-web-panel/internal/monitor"
 	"github.com/muraliwebworld/vxpanel-web-panel/internal/osdriver"
 	"github.com/muraliwebworld/vxpanel-web-panel/internal/proxy"
@@ -51,7 +52,7 @@ import (
 )
 
 var (
-	Version   = "v1.0.10"
+	Version   = "v1.0.11"
 	Commit    = "dev"
 	BuildDate = "unknown"
 )
@@ -305,11 +306,31 @@ func (a *App) StartServer(jwtSecret string) {
 				// Sites & Dual Proxy mutations
 				r.Post("/sites", a.handleCreateSite)
 				r.Delete("/sites/{domain}", a.handleDeleteSite)
+				r.Get("/sites/{domain}/waf", a.handleGetSiteWAF)
 				r.Post("/sites/{domain}/waf", a.handleToggleSiteWAF)
+				r.Post("/sites/{domain}/waf/exclusions", a.handleAddWAFExclusion)
+				r.Delete("/sites/{domain}/waf/exclusions/{id}", a.handleDeleteWAFExclusion)
 				r.Delete("/sites/{domain}/logs", a.handleClearSiteLogs)
 				r.Post("/sites/{domain}/rules", a.handleCreateSiteRule)
 				r.Delete("/sites/{domain}/rules/{id}", a.handleDeleteSiteRule)
 				r.Put("/sites/{domain}/settings", a.handleSaveSiteSettings)
+
+				// ModSecurity v3 & OWASP CRS Web Firewall
+				r.Get("/waf/status", a.handleGetWAFStatus)
+				r.Get("/waf/events", a.handleListWAFEvents)
+				r.Post("/waf/install", a.handleInstallModSecurity)
+				r.Post("/waf/rules/update", a.handleUpdateOWASPCRS)
+
+				// Email Hosting (Postfix + Dovecot + Roundcube Webmail)
+				r.Get("/mail/status", a.handleMailStatus)
+				r.Get("/mail/accounts", a.handleListMailAccounts)
+				r.Post("/mail/accounts", a.handleCreateMailAccount)
+				r.Post("/mail/accounts/{id}/password", a.handleUpdateMailPassword)
+				r.Delete("/mail/accounts/{id}", a.handleDeleteMailAccount)
+				r.Post("/mail/install", a.handleInstallMailStack)
+				r.Post("/mail/sync", a.handleMailSync)
+				r.Post("/mail/roundcube/deploy", a.handleDeployRoundcube)
+				r.Get("/mail/dns", a.handleMailDNSRecords)
 
 				// Web Server & PHP Tuning
 				r.Put("/webserver/settings", a.handleSaveWebServerSettings)
@@ -930,8 +951,10 @@ func (a *App) importCaddyfileSites() {
 		}
 		if strings.HasSuffix(t, "{") {
 			candidate := strings.TrimSpace(strings.TrimSuffix(t, "{"))
-			if strings.Contains(candidate, ".") && !strings.HasPrefix(candidate, ":") {
-				currentDomain = candidate
+			if isValidDomain(strings.ToLower(candidate)) {
+				currentDomain = strings.ToLower(candidate)
+			} else if strings.Contains(candidate, ".") && !strings.HasPrefix(candidate, ":") {
+				log.Printf("[Proxy] skipping Caddyfile site with invalid domain %q", candidate)
 			}
 		} else if currentDomain != "" && strings.HasPrefix(t, "reverse_proxy") {
 			fields := strings.Fields(t)
@@ -1048,29 +1071,388 @@ func (a *App) handleDeleteSite(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if err := security.RemoveSiteModSecFiles(domain); err != nil {
+		log.Printf("[WAF] warning: failed to remove ModSecurity files for %s: %v", domain, err)
+	}
+	if n, err := vxmail.DeleteDomainAccounts(a.DB, domain); err != nil {
+		log.Printf("[Mail] warning: failed to purge mailboxes for deleted domain %s: %v", domain, err)
+	} else if n > 0 {
+		db.RecordAudit(a.DB, auth.ActorFromContext(r), "mail.domain.purge", domain, fmt.Sprintf("%d mailbox(es)", n))
+	}
 	db.RecordAudit(a.DB, auth.ActorFromContext(r), "site.delete", domain, engine)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted", "domain": domain})
 }
 
-func (a *App) handleToggleSiteWAF(w http.ResponseWriter, r *http.Request) {
-	domain := chi.URLParam(r, "domain")
+func (a *App) handleMailStatus(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, vxmail.GetStatus(a.DB))
+}
+
+func (a *App) handleListMailAccounts(w http.ResponseWriter, r *http.Request) {
+	accounts, err := vxmail.ListAccounts(a.DB)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"accounts": accounts})
+}
+
+func (a *App) handleCreateMailAccount(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
 	var req struct {
-		Enabled bool `json:"enabled"`
+		Email    string `json:"email"`
+		Password string `json:"password"`
+		QuotaMB  int    `json:"quota_mb"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
 		return
 	}
-	if err := security.SetSiteWAF(a.DB, domain, req.Enabled); err != nil {
+	_, domain, err := vxmail.ValidateEmail(req.Email)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	var siteExists int
+	if err := a.DB.QueryRow(`SELECT COUNT(*) FROM sites WHERE domain = ?`, domain).Scan(&siteExists); err != nil || siteExists == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error": fmt.Sprintf("add %s as a website first, then create mailboxes for it", domain),
+		})
+		return
+	}
+	acc, err := vxmail.CreateAccount(a.DB, req.Email, req.Password, req.QuotaMB)
+	if err != nil {
+		status := http.StatusBadRequest
+		if strings.Contains(err.Error(), "sync failed") {
+			status = http.StatusInternalServerError
+		}
+		writeJSON(w, status, map[string]any{"error": err.Error(), "account": acc})
+		return
+	}
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "mail.account.create", acc.Email, fmt.Sprintf("quota=%dMB", acc.QuotaMB))
+	writeJSON(w, http.StatusCreated, map[string]any{"account": acc})
+}
+
+func (a *App) handleUpdateMailPassword(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	id, err := strconv.Atoi(chi.URLParam(r, "id"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid account id"})
+		return
+	}
+	var req struct {
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
+		return
+	}
+	email, err := vxmail.UpdatePassword(a.DB, id, req.Password)
+	if err != nil {
+		status := http.StatusBadRequest
+		if strings.Contains(err.Error(), "not found") {
+			status = http.StatusNotFound
+		}
+		writeJSON(w, status, map[string]string{"error": err.Error()})
+		return
+	}
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "mail.account.password", email, "password updated")
+	writeJSON(w, http.StatusOK, map[string]string{"status": "updated", "email": email})
+}
+
+func (a *App) handleDeleteMailAccount(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.Atoi(chi.URLParam(r, "id"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid account id"})
+		return
+	}
+	email, err := vxmail.DeleteAccount(a.DB, id)
+	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "mail.account.delete", email, "deleted mailbox")
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted", "email": email})
+}
+
+func (a *App) handleMailSync(w http.ResponseWriter, r *http.Request) {
+	if err := vxmail.SyncConfigs(a.DB); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "mail.sync", "postfix+dovecot", "manual resync")
+	writeJSON(w, http.StatusOK, map[string]string{"status": "synced"})
+}
+
+func (a *App) handleInstallMailStack(w http.ResponseWriter, r *http.Request) {
+	if !vxmail.TryAcquireOp() {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "another mail server job is already running"})
+		return
+	}
+	const jobKey = "mail-stack-install"
+	actor := auth.ActorFromContext(r)
+	a.startBgJob(jobKey, "mail", "Installing Postfix (SMTP) + Dovecot (IMAP/POP3)...")
+	go func() {
+		defer vxmail.ReleaseOp()
+		if err := vxmail.InstallMailStack(a.DB); err != nil {
+			a.finishBgJob(jobKey, "failed", "Mail server install failed: "+err.Error())
+			return
+		}
+		db.RecordAudit(a.DB, actor, "mail.install", "postfix+dovecot", "installed")
+		a.finishBgJob(jobKey, "running", "Postfix & Dovecot installed and running.")
+	}()
+	writeJSON(w, http.StatusAccepted, map[string]string{"status": "installing", "job": jobKey})
+}
+
+func (a *App) handleDeployRoundcube(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	var req struct {
+		MailHost string `json:"mail_host"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	if !vxmail.TryAcquireOp() {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "another mail server job is already running"})
+		return
+	}
+	const jobKey = "mail-roundcube-deploy"
+	actor := auth.ActorFromContext(r)
+	a.startBgJob(jobKey, "mail", "Deploying Roundcube Webmail container...")
+	go func() {
+		defer vxmail.ReleaseOp()
+		if err := vxmail.DeployRoundcube(req.MailHost); err != nil {
+			a.finishBgJob(jobKey, "failed", "Roundcube deploy failed: "+err.Error())
+			return
+		}
+		db.RecordAudit(a.DB, actor, "mail.roundcube.deploy", vxmail.RoundcubeContainer, "port "+vxmail.RoundcubeLocalPort)
+		a.finishBgJob(jobKey, "running", "Roundcube Webmail running on 127.0.0.1:"+vxmail.RoundcubeLocalPort+". Map a domain (e.g. webmail.yourdomain.com) in Websites & Proxy.")
+	}()
+	writeJSON(w, http.StatusAccepted, map[string]string{"status": "deploying", "job": jobKey})
+}
+
+func (a *App) handleMailDNSRecords(w http.ResponseWriter, r *http.Request) {
+	domain := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("domain")))
+	mailHost := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("mail_host")))
+	serverIP := strings.TrimSpace(r.URL.Query().Get("server_ip"))
+	if domain != "" && !isValidDomain(domain) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid domain"})
+		return
+	}
+	if mailHost != "" && !isValidDomain(mailHost) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid mail host"})
+		return
+	}
+	if serverIP != "" && net.ParseIP(serverIP) == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid server IP"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"records": vxmail.GenerateDNSRecords(domain, mailHost, serverIP),
+		"ports": map[string]any{
+			"smtp_starttls": 587,
+			"smtp_ssl":      465,
+			"imap_ssl":      993,
+			"pop3_ssl":      995,
+		},
+	})
+}
+
+func (a *App) handleGetWAFStatus(w http.ResponseWriter, r *http.Request) {
+	_ = security.SyncModSecEvents(a.DB)
+	st, err := security.GetWAFStatus(a.DB)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (a *App) handleListWAFEvents(w http.ResponseWriter, r *http.Request) {
+	// SyncModSecEvents is performed by handleGetWAFStatus, which the UI always calls in parallel
+	// alongside this endpoint; syncing here too would serialize both requests on wafSyncMu (W-19).
+	domain := r.URL.Query().Get("domain")
+	action := r.URL.Query().Get("action")
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	events, err := security.ListWAFEvents(a.DB, domain, action, limit)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"events": events})
+}
+
+func (a *App) handleInstallModSecurity(w http.ResponseWriter, r *http.Request) {
+	if !security.TryAcquireWAFOp() {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "another WAF install or rule update job is already running"})
+		return
+	}
+	const jobKey = "waf-modsec-install"
+	actor := auth.ActorFromContext(r)
+	a.startBgJob(jobKey, "waf", "Installing ModSecurity v3 & OWASP CRS v4 for Nginx...")
+	go func() {
+		defer security.ReleaseWAFOp()
+		if err := security.InstallModSecurity(); err != nil {
+			a.finishBgJob(jobKey, "failed", "ModSecurity install failed: "+err.Error())
+			return
+		}
+		db.RecordAudit(a.DB, actor, "waf.install", "nginx", "ModSecurity v3 + OWASP CRS v"+security.OWASPCRSVersion)
+		a.finishBgJob(jobKey, "running", "ModSecurity v3 & OWASP CRS v"+security.OWASPCRSVersion+" installed and active.")
+	}()
+	writeJSON(w, http.StatusAccepted, map[string]string{"status": "installing", "job": jobKey})
+}
+
+func (a *App) handleUpdateOWASPCRS(w http.ResponseWriter, r *http.Request) {
+	if !security.TryAcquireWAFOp() {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "another WAF install or rule update job is already running"})
+		return
+	}
+	const jobKey = "waf-crs-update"
+	actor := auth.ActorFromContext(r)
+	a.startBgJob(jobKey, "waf", "Updating OWASP CRS v"+security.OWASPCRSVersion+" ruleset...")
+	go func() {
+		defer security.ReleaseWAFOp()
+		if err := security.UpdateOWASPCRSLocked(); err != nil {
+			a.finishBgJob(jobKey, "failed", "OWASP CRS update failed: "+err.Error())
+			return
+		}
+		db.RecordAudit(a.DB, actor, "waf.rules.update", "owasp-crs", "v"+security.OWASPCRSVersion)
+		a.finishBgJob(jobKey, "running", "OWASP CRS v"+security.OWASPCRSVersion+" updated and verified.")
+	}()
+	writeJSON(w, http.StatusAccepted, map[string]string{"status": "updating", "job": jobKey})
+}
+
+func (a *App) handleGetSiteWAF(w http.ResponseWriter, r *http.Request) {
+	domain := chi.URLParam(r, "domain")
+	var engine string
+	if err := a.DB.QueryRow(`SELECT proxy_engine FROM sites WHERE domain = ?`, domain).Scan(&engine); err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "site not found"})
+		return
+	}
+	cfg, err := security.GetSiteWAFConfig(a.DB, domain)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	exclusions, _ := security.ListWAFExclusions(a.DB, domain)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"domain":           domain,
+		"proxy_engine":     engine,
+		"modsec_available": security.IsModSecAvailable(),
+		"config":           cfg,
+		"exclusions":       exclusions,
+	})
+}
+
+func (a *App) handleAddWAFExclusion(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	domain := chi.URLParam(r, "domain")
+	var exists int
+	if err := a.DB.QueryRow(`SELECT COUNT(*) FROM sites WHERE domain = ?`, domain).Scan(&exists); err != nil || exists == 0 {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "site not found"})
+		return
+	}
+	var req struct {
+		RuleID     int    `json:"rule_id"`
+		PathPrefix string `json:"path_prefix"`
+		Reason     string `json:"reason"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
+		return
+	}
+	id, err := security.AddWAFExclusion(a.DB, domain, req.RuleID, req.PathPrefix, req.Reason)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 	if err := a.applySiteWithRules(domain); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	db.RecordAudit(a.DB, auth.ActorFromContext(r), "site.waf", domain, fmt.Sprintf("enabled=%v", req.Enabled))
-	writeJSON(w, http.StatusOK, map[string]any{"domain": domain, "waf_enabled": req.Enabled})
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "waf.exclusion.add", domain, fmt.Sprintf("rule=%d path=%s", req.RuleID, req.PathPrefix))
+	writeJSON(w, http.StatusCreated, map[string]any{"status": "created", "id": id})
+}
+
+func (a *App) handleDeleteWAFExclusion(w http.ResponseWriter, r *http.Request) {
+	domain := chi.URLParam(r, "domain")
+	var exists int
+	if err := a.DB.QueryRow(`SELECT COUNT(*) FROM sites WHERE domain = ?`, domain).Scan(&exists); err != nil || exists == 0 {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "site not found"})
+		return
+	}
+	id, err := strconv.Atoi(chi.URLParam(r, "id"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid id"})
+		return
+	}
+	if err := security.DeleteWAFExclusion(a.DB, domain, id); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := a.applySiteWithRules(domain); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "waf.exclusion.delete", domain, strconv.Itoa(id))
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+func (a *App) handleToggleSiteWAF(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	domain := chi.URLParam(r, "domain")
+	var req struct {
+		Enabled  *bool  `json:"enabled"`
+		Mode     string `json:"waf_mode"`
+		Paranoia int    `json:"waf_paranoia"`
+		Ruleset  string `json:"waf_ruleset"`
+		Profile  string `json:"waf_profile"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
+		return
+	}
+	if req.Mode == "" && req.Enabled == nil {
+		// Fail closed: empty/ambiguous payload preserves existing WAF state instead of disabling it (W-01).
+		current, err := security.GetSiteWAFConfig(a.DB, domain)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "site not found"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"domain": domain, "config": current, "unchanged": true})
+		return
+	}
+	if req.Mode == "" && req.Enabled != nil {
+		if err := security.SetSiteWAF(a.DB, domain, *req.Enabled); err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
+		if err := a.applySiteWithRules(domain); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		db.RecordAudit(a.DB, auth.ActorFromContext(r), "site.waf", domain, fmt.Sprintf("enabled=%v", *req.Enabled))
+		writeJSON(w, http.StatusOK, map[string]any{"domain": domain, "waf_enabled": *req.Enabled})
+		return
+	}
+	cfg := security.WAFConfig{
+		Mode:     req.Mode,
+		Paranoia: req.Paranoia,
+		Ruleset:  req.Ruleset,
+		Profile:  req.Profile,
+	}
+	if err := security.SetSiteWAFConfig(a.DB, domain, cfg); err != nil {
+		status := http.StatusBadRequest
+		if strings.Contains(err.Error(), "not found") {
+			status = http.StatusNotFound
+		}
+		writeJSON(w, status, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := a.applySiteWithRules(domain); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	saved, _ := security.GetSiteWAFConfig(a.DB, domain)
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "waf.config", domain, fmt.Sprintf("mode=%s paranoia=%d profile=%s ruleset=%s", saved.Mode, saved.Paranoia, saved.Profile, saved.Ruleset))
+	writeJSON(w, http.StatusOK, map[string]any{"domain": domain, "config": saved})
 }
 
 func (a *App) handleListStacks(w http.ResponseWriter, r *http.Request) {
@@ -1865,6 +2247,25 @@ func (a *App) applySiteWithRules(domain string) error {
 	cfg.UpstreamTarget = upstream
 	cfg.SSLEnabled = sslEnabled
 	cfg.WAFEnabled = wafEnabled
+
+	wafCfg, wafErr := security.GetSiteWAFConfig(a.DB, domain)
+	if wafErr == nil {
+		cfg.WAFEnabled = wafCfg.Enabled
+		cfg.WAFMode = wafCfg.Mode
+		cfg.WAFParanoia = wafCfg.Paranoia
+		cfg.WAFRuleset = wafCfg.Ruleset
+		cfg.WAFProfile = wafCfg.Profile
+	}
+	if cfg.Engine == proxy.EngineNginx && security.IsModSecAvailable() {
+		cfg.ModSecAvailable = true
+		if cfg.WAFEnabled && cfg.WAFMode != "off" {
+			exclusions, _ := security.ListWAFExclusions(a.DB, domain)
+			if err := security.WriteSiteModSecFiles(domain, wafCfg, exclusions); err != nil {
+				log.Printf("[WAF] failed to write ModSecurity files for %s: %v", domain, err)
+				cfg.ModSecAvailable = false
+			}
+		}
+	}
 
 	_ = a.DB.QueryRow(`SELECT cert_path, key_path FROM custom_certs WHERE domain = ?`, domain).Scan(&cfg.CustomCertPath, &cfg.CustomKeyPath)
 
