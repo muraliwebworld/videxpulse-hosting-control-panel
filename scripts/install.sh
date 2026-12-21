@@ -190,7 +190,7 @@ install_proxies() {
     else
       dnf install -y -q nginx
       if [[ -f /etc/nginx/nginx.conf ]]; then
-        sed -i 's/listen       80;/listen       127.0.0.1:18080;/g; s/listen       \[::\]:80;/listen       [::1]:18080;/g' /etc/nginx/nginx.conf || true
+        sed -i -E 's/^([[:space:]]*)listen[[:space:]]+80;/\1listen       127.0.0.1:18080;/g; s/^([[:space:]]*)listen[[:space:]]+\[::\]:80;/\1# listen       [::]:80; (disabled: Caddy terminates IPv6 edge TLS)/g; s/^([[:space:]]*)listen[[:space:]]+\[::1\]:18080;/\1# listen       [::1]:18080; (disabled: IPv4 loopback only)/g' /etc/nginx/nginx.conf || true
       fi
     fi
     mkdir -p "${CONFIG_DIR}/nginx/sites-enabled"
