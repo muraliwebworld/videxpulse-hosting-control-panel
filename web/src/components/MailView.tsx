@@ -9,6 +9,8 @@ interface MailStatus {
   dovecot_active: boolean;
   roundcube_running: boolean;
   roundcube_port: string;
+  webmail_url?: string;
+  mail_ssl_host?: string;
   account_count: number;
   domain_count: number;
   pending_delete_count?: number;
@@ -53,6 +55,12 @@ export function MailView({ onJobStarted }: { onJobStarted?: () => void }) {
   const [pwTarget, setPwTarget] = useState<MailAccount | null>(null);
   const [resetPw, setResetPw] = useState('');
   const [deleteTarget, setDeleteTarget] = useState<MailAccount | null>(null);
+  const [showSSLModal, setShowSSLModal] = useState(false);
+  const [sslMailHost, setSslMailHost] = useState('');
+  const [sslEmail, setSslEmail] = useState('');
+  const [showWebmailModal, setShowWebmailModal] = useState(false);
+  const [webmailDomainInput, setWebmailDomainInput] = useState('');
+  const [webmailMailHost, setWebmailMailHost] = useState('host.docker.internal');
 
   // Setup guide
   const [guideDomain, setGuideDomain] = useState('yourdomain.com');
@@ -142,7 +150,39 @@ export function MailView({ onJobStarted }: { onJobStarted?: () => void }) {
     }
   };
 
-  const deployRoundcube = async () => {
+  const submitMailSSL = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiFetch('/api/v1/mail/ssl', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mail_host: sslMailHost.trim(), email: sslEmail.trim() }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        setNotice(`Issuing Let's Encrypt SSL for ${sslMailHost.trim()} and binding it to Postfix & Dovecot...`);
+        setShowSSLModal(false);
+        onJobStarted?.();
+      } else {
+        setError(data.error || 'Failed to start Mail SSL issuance');
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const openWebmailModal = () => {
+    const d = guideDomain !== 'yourdomain.com' ? guideDomain : (accounts[0]?.domain || '');
+    setWebmailDomainInput(d ? `webmail.${d}` : '');
+    setWebmailMailHost(status?.mail_ssl_host || (d ? `mail.${d}` : 'host.docker.internal'));
+    setShowWebmailModal(true);
+  };
+
+  const deployRoundcube = async (e: React.FormEvent) => {
+    e.preventDefault();
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -150,11 +190,15 @@ export function MailView({ onJobStarted }: { onJobStarted?: () => void }) {
       const res = await apiFetch('/api/v1/mail/roundcube/deploy', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mail_host: 'host.docker.internal' }),
+        body: JSON.stringify({
+          mail_host: webmailMailHost.trim() || 'host.docker.internal',
+          webmail_domain: webmailDomainInput.trim(),
+        }),
       });
       const data = await res.json().catch(() => ({}));
       if (res.ok) {
-        setNotice('Roundcube Webmail deployment started in background (port 127.0.0.1:8090).');
+        setNotice(`Deploying Roundcube Webmail${webmailDomainInput.trim() ? ` at https://${webmailDomainInput.trim()}` : ''}...`);
+        setShowWebmailModal(false);
         onJobStarted?.();
       } else {
         setError(data.error || 'Failed to deploy Roundcube');
@@ -276,9 +320,33 @@ with smtplib.SMTP('${mailHost}', 587) as server:
               <span>Install Postfix + Dovecot</span>
             </button>
           )}
-          <button onClick={deployRoundcube} disabled={busy} className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-medium">
+          <button
+            onClick={() => {
+              const d = guideDomain !== 'yourdomain.com' ? guideDomain : (accounts[0]?.domain || '');
+              setSslMailHost(status?.mail_ssl_host || (d ? `mail.${d}` : ''));
+              setSslEmail(d ? `admin@${d}` : '');
+              setShowSSLModal(true);
+            }}
+            disabled={busy}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-emerald-300 text-xs font-medium"
+          >
+            <CheckCircle2 className="w-3.5 h-3.5" />
+            <span>Mail SSL</span>
+          </button>
+          {status?.roundcube_running && status?.webmail_url && (
+            <a
+              href={status.webmail_url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium"
+            >
+              <ExternalLink className="w-3.5 h-3.5" />
+              <span>Open Webmail</span>
+            </a>
+          )}
+          <button onClick={openWebmailModal} disabled={busy} className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-medium">
             <ExternalLink className="w-3.5 h-3.5" />
-            <span>{status?.roundcube_running ? 'Redeploy Roundcube' : 'Deploy Roundcube Webmail'}</span>
+            <span>{status?.roundcube_running ? 'Configure Webmail' : 'Deploy Roundcube Webmail'}</span>
           </button>
         </div>
       </div>
@@ -316,7 +384,15 @@ with smtplib.SMTP('${mailHost}', 587) as server:
           <div className="text-sm font-semibold mt-1 flex items-center gap-1.5">
             {status?.roundcube_running ? <><CheckCircle2 className="w-4 h-4 text-emerald-400" /><span className="text-emerald-300">Running</span></> : <span className="text-slate-400">Not deployed</span>}
           </div>
-          <div className="text-[11px] text-slate-500 mt-1">Local upstream: 127.0.0.1:{status?.roundcube_port || '8090'}</div>
+          <div className="text-[11px] text-slate-500 mt-1 truncate">
+            {status?.webmail_url ? (
+              <a href={status.webmail_url} target="_blank" rel="noopener noreferrer" className="text-indigo-400 hover:underline">
+                {status.webmail_url}
+              </a>
+            ) : (
+              `Local upstream: 127.0.0.1:${status?.roundcube_port || '8090'}`
+            )}
+          </div>
         </div>
         <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
           <div className="text-xs text-slate-400">Email Accounts</div>
@@ -587,6 +663,82 @@ with smtplib.SMTP('${mailHost}', 587) as server:
               <button onClick={confirmDelete} className="px-4 py-1.5 rounded bg-red-600 hover:bg-red-500 text-white font-medium">Delete Mailbox</button>
             </div>
           </div>
+        </div>
+      )}
+
+      {showSSLModal && (
+        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
+          <form onSubmit={submitMailSSL} className="bg-slate-900 border border-slate-800 rounded-xl w-full max-w-md p-5 space-y-4 text-xs">
+            <div className="flex items-center justify-between text-white font-semibold">
+              <span>Issue &amp; Bind Mail SSL (Let&apos;s Encrypt)</span>
+              <button type="button" onClick={() => setShowSSLModal(false)} className="text-slate-400 hover:text-white"><X className="w-4 h-4" /></button>
+            </div>
+            <p className="text-slate-400">
+              Automatically issues a trusted Let&apos;s Encrypt certificate for your mail hostname and binds it to both Postfix (SMTP 587/465) and Dovecot (IMAP 993 / POP3 995).
+            </p>
+            <div>
+              <label className="block text-slate-400 mb-1">Mail Hostname</label>
+              <input
+                required
+                value={sslMailHost}
+                onChange={(e) => setSslMailHost(e.target.value)}
+                placeholder="mail.yourdomain.com"
+                className="w-full p-2.5 rounded bg-slate-950 border border-slate-800 font-mono text-white"
+              />
+            </div>
+            <div>
+              <label className="block text-slate-400 mb-1">Admin Email (for Let&apos;s Encrypt notices)</label>
+              <input
+                type="email"
+                required
+                value={sslEmail}
+                onChange={(e) => setSslEmail(e.target.value)}
+                placeholder="admin@yourdomain.com"
+                className="w-full p-2.5 rounded bg-slate-950 border border-slate-800 font-mono text-white"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setShowSSLModal(false)} className="px-3 py-1.5 rounded bg-slate-800 text-slate-200">Cancel</button>
+              <button type="submit" disabled={busy} className="px-4 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-medium">Issue &amp; Apply SSL</button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {showWebmailModal && (
+        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
+          <form onSubmit={deployRoundcube} className="bg-slate-900 border border-slate-800 rounded-xl w-full max-w-md p-5 space-y-4 text-xs">
+            <div className="flex items-center justify-between text-white font-semibold">
+              <span>Deploy &amp; Map Roundcube Webmail</span>
+              <button type="button" onClick={() => setShowWebmailModal(false)} className="text-slate-400 hover:text-white"><X className="w-4 h-4" /></button>
+            </div>
+            <p className="text-slate-400">
+              Deploys Roundcube Webmail and automatically maps an HTTPS Caddy Auto-SSL domain so you can click <strong>Open Webmail</strong> directly from this panel.
+            </p>
+            <div>
+              <label className="block text-slate-400 mb-1">Webmail Domain (Auto-SSL)</label>
+              <input
+                required
+                value={webmailDomainInput}
+                onChange={(e) => setWebmailDomainInput(e.target.value)}
+                placeholder="webmail.yourdomain.com"
+                className="w-full p-2.5 rounded bg-slate-950 border border-slate-800 font-mono text-white"
+              />
+            </div>
+            <div>
+              <label className="block text-slate-400 mb-1">Mail Server Hostname (IMAP/SMTP)</label>
+              <input
+                value={webmailMailHost}
+                onChange={(e) => setWebmailMailHost(e.target.value)}
+                placeholder="mail.yourdomain.com"
+                className="w-full p-2.5 rounded bg-slate-950 border border-slate-800 font-mono text-white"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setShowWebmailModal(false)} className="px-3 py-1.5 rounded bg-slate-800 text-slate-200">Cancel</button>
+              <button type="submit" disabled={busy} className="px-4 py-1.5 rounded bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-medium">Deploy &amp; Enable HTTPS</button>
+            </div>
+          </form>
         </div>
       )}
     </div>

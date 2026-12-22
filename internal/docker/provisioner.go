@@ -46,6 +46,7 @@ type DeployRequest struct {
 	DBName        string            `json:"db_name"`        // Optional custom DB name
 	DBUser        string            `json:"db_user"`        // Optional custom DB user
 	DBPassword    string            `json:"db_password"`    // Optional custom DB password
+	SharedDB      bool              `json:"shared_db"`      // Use shared vxpanel_mariadb + vxpanel_redis for WordPress (Low RAM)
 	WorkerCount   int               `json:"worker_count"`   // For n8n-queue
 	WorkerConc    int               `json:"worker_conc"`    // N8N_WORKER_CONCURRENCY
 	OllamaThreads int               `json:"ollama_threads"` // OLLAMA_NUM_THREADS
@@ -253,6 +254,12 @@ networks:
 		tmplStr, err := getComposeTemplate(req.Template)
 		if err != nil {
 			return "", "", err
+		}
+		if req.Template == TemplateWordPress && req.SharedDB {
+			tmplStr = wordPressSharedComposeTemplate
+			if err := ensureSharedWPInfra(p.BaseDir, dbName, dbUser, dbPassword); err != nil {
+				return "", "", fmt.Errorf("shared MariaDB/Redis setup failed: %w", err)
+			}
 		}
 
 		data := map[string]any{
@@ -886,13 +893,13 @@ services:
       - "127.0.0.1:{{ .HostPort }}:5678"
     environment: &n8n_env
       DB_TYPE: postgresdb
-      DB_POSTGRESDB_HOST: postgres
+      DB_POSTGRESDB_HOST: {{ .Name }}-postgres-1
       DB_POSTGRESDB_PORT: 5432
       DB_POSTGRESDB_DATABASE: n8n
       DB_POSTGRESDB_USER: n8n
       DB_POSTGRESDB_PASSWORD: {{ .DBPassword }}
       EXECUTIONS_MODE: queue
-      QUEUE_BULL_REDIS_HOST: redis
+      QUEUE_BULL_REDIS_HOST: {{ .Name }}-redis-1
       QUEUE_BULL_REDIS_PORT: 6379
       N8N_ENCRYPTION_KEY: {{ .EncryptionKey }}
       {{- if .Domain }}
@@ -986,7 +993,8 @@ services:
   db:
     image: mariadb:lts
     restart: unless-stopped
-    command: --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci
+    # Low-memory tuning (~35-60 MB per site instead of 150-240 MB default)
+    command: --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci --performance-schema=OFF --innodb-buffer-pool-size=32M --innodb-log-buffer-size=4M --max-connections=40 --table-open-cache=200
     environment:
       MARIADB_ROOT_PASSWORD: {{ .DBPassword }}_root
       MARIADB_DATABASE: {{ .DBName }}
@@ -1005,8 +1013,8 @@ services:
   redis:
     image: redis:alpine
     restart: unless-stopped
-    # Ephemeral object cache configuration: 256MB cap + LRU eviction (no disk persistence)
-    command: redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru --save ""
+    # Ephemeral object cache configuration: 64MB cap + LRU eviction (no disk persistence)
+    command: redis-server --maxmemory 64mb --maxmemory-policy allkeys-lru --save ""
     networks:
       - videxpulse_net
     healthcheck:
@@ -1021,7 +1029,9 @@ services:
     ports:
       - "127.0.0.1:{{ .HostPort }}:80"
     environment:
-      WORDPRESS_DB_HOST: db:3306
+      # Use the unique stack container name so multiple WordPress stacks sharing
+      # videxpulse_net never collide on the generic "db" DNS alias.
+      WORDPRESS_DB_HOST: {{ .Name }}-db-1:3306
       WORDPRESS_DB_NAME: {{ .DBName }}
       WORDPRESS_DB_USER: {{ .DBUser }}
       WORDPRESS_DB_PASSWORD: {{ .DBPassword }}
@@ -1048,6 +1058,101 @@ networks:
   videxpulse_net:
     external: true
 `
+
+// wordPressSharedComposeTemplate runs only the WordPress container, reusing the shared
+// vxpanel_mariadb and vxpanel_redis containers on videxpulse_net to minimize RAM usage.
+const wordPressSharedComposeTemplate = `# Managed by VXPanel - WordPress (Shared MariaDB + Redis, Low RAM Mode)
+services:
+  wordpress:
+    image: wordpress:latest
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:{{ .HostPort }}:80"
+    environment:
+      WORDPRESS_DB_HOST: vxpanel_mariadb:3306
+      WORDPRESS_DB_NAME: {{ .DBName }}
+      WORDPRESS_DB_USER: {{ .DBUser }}
+      WORDPRESS_DB_PASSWORD: {{ .DBPassword }}
+      WORDPRESS_CONFIG_EXTRA: |
+        if (isset($$_SERVER['HTTP_X_FORWARDED_PROTO']) && $$_SERVER['HTTP_X_FORWARDED_PROTO'] === 'https') {
+            $$_SERVER['HTTPS'] = 'on';
+        }
+        define('WP_REDIS_HOST', 'vxpanel_redis');
+        define('WP_REDIS_PORT', 6379);
+        define('WP_CACHE_KEY_SALT', '{{ .Domain }}:');
+        define('WP_REDIS_MAXTTL', 86400);
+        define('DISALLOW_FILE_EDIT', true);
+    volumes:
+      - ./wp_content:/var/www/html/wp-content
+    networks:
+      - videxpulse_net
+
+networks:
+  videxpulse_net:
+    external: true
+`
+
+func ensureSharedWPInfra(stacksRoot, dbName, dbUser, dbPass string) error {
+	// 1. Ensure shared vxpanel_redis container is running
+	if out, err := exec.Command("docker", "inspect", "-f", "{{.State.Running}}", "vxpanel_redis").Output(); err != nil || strings.TrimSpace(string(out)) != "true" {
+		_ = exec.Command("docker", "rm", "-f", "vxpanel_redis").Run()
+		if out, err := exec.Command(
+			"docker", "run", "-d",
+			"--name", "vxpanel_redis",
+			"--restart", "unless-stopped",
+			"--network", "videxpulse_net",
+			"redis:alpine",
+			"redis-server", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru", "--save", "",
+		).CombinedOutput(); err != nil {
+			return fmt.Errorf("start shared vxpanel_redis: %w (%s)", err, strings.TrimSpace(string(out)))
+		}
+	}
+
+	// 2. Ensure shared vxpanel_mariadb container is running
+	if out, err := exec.Command("docker", "inspect", "-f", "{{.State.Running}}", "vxpanel_mariadb").Output(); err != nil || strings.TrimSpace(string(out)) != "true" {
+		dbDir := filepath.Join(stacksRoot, "mariadb")
+		if err := os.MkdirAll(filepath.Join(dbDir, "db_data"), 0755); err != nil {
+			return err
+		}
+		cp := filepath.Join(dbDir, "docker-compose.yml")
+		if _, statErr := os.Stat(cp); os.IsNotExist(statErr) {
+			tmpl, err := template.New("shared_mariadb").Parse(mariaDBComposeTemplate)
+			if err != nil {
+				return err
+			}
+			var buf bytes.Buffer
+			if err := tmpl.Execute(&buf, map[string]any{"DBPassword": randomHex(16)}); err != nil {
+				return err
+			}
+			if err := os.WriteFile(cp, buf.Bytes(), 0600); err != nil {
+				return err
+			}
+		}
+		if out, err := exec.Command("docker", "compose", "-f", cp, "up", "-d").CombinedOutput(); err != nil {
+			return fmt.Errorf("start shared vxpanel_mariadb: %w (%s)", err, strings.TrimSpace(string(out)))
+		}
+		// Wait briefly for MariaDB readiness
+		for i := 0; i < 15; i++ {
+			if exec.Command("docker", "exec", "vxpanel_mariadb", "healthcheck.sh", "--connect", "--innodb_initialized").Run() == nil {
+				break
+			}
+			time.Sleep(1 * time.Second)
+		}
+	}
+
+	// 3. Provision isolated database and user inside vxpanel_mariadb
+	escapedPass := strings.ReplaceAll(dbPass, "'", "''")
+	sqlStmt := fmt.Sprintf(
+		"SET sql_mode='NO_BACKSLASH_ESCAPES'; CREATE DATABASE IF NOT EXISTS `%s` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci; CREATE USER IF NOT EXISTS '%s'@'%%' IDENTIFIED BY '%s'; ALTER USER '%s'@'%%' IDENTIFIED BY '%s'; GRANT ALL PRIVILEGES ON `%s`.* TO '%s'@'%%'; FLUSH PRIVILEGES;",
+		dbName, dbUser, escapedPass, dbUser, escapedPass, dbName, dbUser,
+	)
+	cmd := exec.Command("docker", "exec", "-e", "VX_SQL="+sqlStmt, "vxpanel_mariadb", "sh", "-c",
+		`if command -v mariadb >/dev/null 2>&1; then mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" -e "$VX_SQL"; else mysql -uroot -p"$MYSQL_ROOT_PASSWORD" -e "$VX_SQL"; fi`)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("create shared DB/user failed: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
 
 const phpMyAdminComposeTemplate = `# Managed by VXPanel - phpMyAdmin Utility
 services:
@@ -1137,7 +1242,7 @@ services:
     image: mariadb:lts
     container_name: vxpanel_mariadb
     restart: unless-stopped
-    command: --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci
+    command: --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci --performance-schema=OFF --innodb-buffer-pool-size=64M --innodb-log-buffer-size=8M --max-connections=100
     ports:
       - "127.0.0.1:3306:3306"
     environment:

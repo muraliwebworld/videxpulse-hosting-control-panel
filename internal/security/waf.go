@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
@@ -445,25 +446,45 @@ SecRule REQUEST_HEADERS:Content-Type "@contains application/json" "id:1000601,ph
 }
 
 // InstallModSecurity installs libmodsecurity3, the Nginx connector (where packaged), base configs, and OWASP CRS v4.
+// Supports Debian/Ubuntu (apt-get) and AlmaLinux/Rocky/RHEL (dnf).
 // Callers must hold the WAF op lock via TryAcquireWAFOp().
 func InstallModSecurity() error {
-	if _, err := exec.LookPath("apt-get"); err != nil {
-		return fmt.Errorf("automated ModSecurity install currently supports Debian/Ubuntu (apt-get); please install libmodsecurity3 and ngx_http_modsecurity_module.so manually")
-	}
-	cmd := exec.Command("apt-get", "update")
-	cmd.Env = append(os.Environ(), "DEBIAN_FRONTEND=noninteractive")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("apt-get update failed: %w (%s)", err, strings.TrimSpace(string(out)))
-	}
-	pkgCmd := exec.Command("apt-get", "install", "-y", "libmodsecurity3", "libnginx-mod-http-modsecurity")
-	pkgCmd.Env = append(os.Environ(), "DEBIAN_FRONTEND=noninteractive")
-	if out, err := pkgCmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("install libmodsecurity3 / libnginx-mod-http-modsecurity failed: %w (%s)", err, strings.TrimSpace(string(out)))
-	}
-	if _, err := os.Stat(ModSecEnableCfg); os.IsNotExist(err) {
-		if err := os.MkdirAll(filepath.Dir(ModSecEnableCfg), 0755); err == nil {
-			_ = os.WriteFile(ModSecEnableCfg, []byte("load_module modules/ngx_http_modsecurity_module.so;\n"), 0644)
+	if _, err := exec.LookPath("apt-get"); err == nil {
+		cmd := exec.Command("apt-get", "update")
+		cmd.Env = append(os.Environ(), "DEBIAN_FRONTEND=noninteractive")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("apt-get update failed: %w (%s)", err, strings.TrimSpace(string(out)))
 		}
+		pkgCmd := exec.Command("apt-get", "install", "-y", "libmodsecurity3", "libnginx-mod-http-modsecurity")
+		pkgCmd.Env = append(os.Environ(), "DEBIAN_FRONTEND=noninteractive")
+		if out, err := pkgCmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("install libmodsecurity3 / libnginx-mod-http-modsecurity failed: %w (%s)", err, strings.TrimSpace(string(out)))
+		}
+		if _, err := os.Stat(ModSecEnableCfg); os.IsNotExist(err) {
+			if err := os.MkdirAll(filepath.Dir(ModSecEnableCfg), 0755); err == nil {
+				_ = os.WriteFile(ModSecEnableCfg, []byte("load_module modules/ngx_http_modsecurity_module.so;\n"), 0644)
+			}
+		}
+	} else if _, err := exec.LookPath("dnf"); err == nil {
+		// AlmaLinux / Rocky / RHEL: enable EPEL and try packaged connector first,
+		// falling back to building only ngx_http_modsecurity_module.so against the installed nginx version.
+		if out, err := exec.Command("dnf", "install", "-y", "epel-release").CombinedOutput(); err != nil {
+			return fmt.Errorf("dnf install epel-release failed: %w (%s)", err, strings.TrimSpace(string(out)))
+		}
+		if _, err := exec.Command("dnf", "install", "-y", "libmodsecurity", "nginx-mod-http-modsecurity").CombinedOutput(); err != nil {
+			log.Printf("[WAF] nginx-mod-http-modsecurity not packaged; compiling dynamic module for AlmaLinux/RHEL...")
+			if bErr := buildModSecNginxModuleRHEL(); bErr != nil {
+				return fmt.Errorf("ModSecurity dynamic module build failed: %w", bErr)
+			}
+		}
+		rhelModCfg := "/usr/share/nginx/modules/50-mod-http-modsecurity.conf"
+		if _, err := os.Stat(rhelModCfg); os.IsNotExist(err) {
+			if err := os.MkdirAll(filepath.Dir(rhelModCfg), 0755); err == nil {
+				_ = os.WriteFile(rhelModCfg, []byte("load_module /usr/lib64/nginx/modules/ngx_http_modsecurity_module.so;\n"), 0644)
+			}
+		}
+	} else {
+		return fmt.Errorf("no supported package manager (apt-get or dnf) found; please install libmodsecurity and ngx_http_modsecurity_module.so manually")
 	}
 	if err := EnsureModSecBaseFiles(); err != nil {
 		return err
@@ -480,6 +501,104 @@ func InstallModSecurity() error {
 	}
 	_ = exec.Command("systemctl", "reload", "nginx").Run()
 	return nil
+}
+
+// buildModSecNginxModuleRHEL compiles only the dynamic ngx_http_modsecurity_module.so
+// connector against the installed Nginx version on AlmaLinux/Rocky/RHEL when EPEL does not
+// ship nginx-mod-http-modsecurity.
+func buildModSecNginxModuleRHEL() error {
+	_ = exec.Command("dnf", "config-manager", "--set-enabled", "crb").Run()
+	deps := []string{
+		"install", "-y",
+		"libmodsecurity", "libmodsecurity-devel",
+		"gcc", "gcc-c++", "make", "git",
+		"pcre-devel", "pcre2-devel", "zlib-devel", "openssl-devel",
+	}
+	if out, err := exec.Command("dnf", deps...).CombinedOutput(); err != nil {
+		return fmt.Errorf("install build dependencies failed: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+
+	verOut, err := exec.Command("nginx", "-v").CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("detect nginx version: %w", err)
+	}
+	verMatch := regexp.MustCompile(`nginx/(\d+\.\d+\.\d+)`).FindStringSubmatch(string(verOut))
+	if len(verMatch) < 2 {
+		return fmt.Errorf("could not parse nginx version from %q", strings.TrimSpace(string(verOut)))
+	}
+	ngxVer := verMatch[1]
+
+	workDir, err := os.MkdirTemp("", "vxpanel-modsec-build-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(workDir)
+
+	modSrc := filepath.Join(workDir, "ModSecurity-nginx")
+	if out, err := exec.Command("git", "clone", "--depth", "1", "https://github.com/owasp-modsecurity/ModSecurity-nginx.git", modSrc).CombinedOutput(); err != nil {
+		return fmt.Errorf("clone ModSecurity-nginx failed: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+
+	ngxURL := "https://nginx.org/download/nginx-" + ngxVer + ".tar.gz"
+	client := &http.Client{
+		Timeout: 60 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if req.URL.Scheme != "https" {
+				return fmt.Errorf("refused non-HTTPS redirect to %s", req.URL.Scheme)
+			}
+			return nil
+		},
+	}
+	resp, err := client.Get(ngxURL)
+	if err != nil {
+		return fmt.Errorf("download nginx %s source: %w", ngxVer, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("download nginx %s source returned HTTP %d", ngxVer, resp.StatusCode)
+	}
+	tarPath := filepath.Join(workDir, "nginx.tar.gz")
+	tf, err := os.Create(tarPath)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(tf, io.LimitReader(resp.Body, 25*1024*1024)); err != nil {
+		_ = tf.Close()
+		return err
+	}
+	_ = tf.Close()
+
+	ngxDir := filepath.Join(workDir, "nginx-src")
+	if err := os.MkdirAll(ngxDir, 0750); err != nil {
+		return err
+	}
+	if err := safeExtractTarGzStripTop(tarPath, ngxDir, 100*1024*1024); err != nil {
+		return fmt.Errorf("extract nginx source: %w", err)
+	}
+
+	// Ensure ./configure is executable after extraction
+	_ = os.Chmod(filepath.Join(ngxDir, "configure"), 0755)
+	cfgCmd := exec.Command("./configure", "--with-compat", "--add-dynamic-module="+modSrc)
+	cfgCmd.Dir = ngxDir
+	if out, err := cfgCmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("nginx configure failed: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	makeCmd := exec.Command("make", "modules")
+	makeCmd.Dir = ngxDir
+	if out, err := makeCmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("nginx make modules failed: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+
+	srcSo := filepath.Join(ngxDir, "objs", "ngx_http_modsecurity_module.so")
+	dstDir := "/usr/lib64/nginx/modules"
+	if err := os.MkdirAll(dstDir, 0755); err != nil {
+		return err
+	}
+	soBytes, err := os.ReadFile(srcSo)
+	if err != nil {
+		return fmt.Errorf("read built module: %w", err)
+	}
+	return writeFileAtomic(filepath.Join(dstDir, "ngx_http_modsecurity_module.so"), soBytes, 0755)
 }
 
 // UpdateOWASPCRSLocked downloads pinned OWASP CRS v4, extracts safely, swaps atomically, and validates nginx -t.

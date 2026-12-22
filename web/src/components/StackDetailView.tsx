@@ -130,6 +130,7 @@ export function StackDetailView({
   const [wpDbName, setWpDbName] = useState('');
   const [wpDbUser, setWpDbUser] = useState('');
   const [wpDbPass, setWpDbPass] = useState('');
+  const [wpSharedDb, setWpSharedDb] = useState(true);
   const [wpDomain, setWpDomain] = useState('');
 
   // Custom Docker state
@@ -216,6 +217,7 @@ export function StackDetailView({
           db_name: wpDbName.trim(),
           db_user: wpDbUser.trim(),
           db_password: wpDbPass,
+          shared_db: wpSharedDb,
           domain: wpDomain.trim(),
         }),
       });
@@ -496,6 +498,21 @@ export function StackDetailView({
               />
             </div>
           </div>
+
+          <label className="flex items-start gap-2.5 p-3 rounded-lg bg-slate-950/70 border border-slate-800 cursor-pointer text-xs">
+            <input
+              type="checkbox"
+              checked={wpSharedDb}
+              onChange={(e) => setWpSharedDb(e.target.checked)}
+              className="mt-0.5 rounded border-slate-700 bg-slate-900 text-indigo-500"
+            />
+            <span>
+              <span className="font-medium text-white">Use shared MariaDB &amp; Redis (Low RAM)</span>
+              <span className="block text-slate-400 text-[11px] mt-0.5">
+                Reuses <code className="text-indigo-300">vxpanel_mariadb</code> (isolated database &amp; user per site) and <code className="text-indigo-300">vxpanel_redis</code> (unique cache salt), saving ~100–200 MB RAM per WordPress site. Uncheck for dedicated containers.
+              </span>
+            </span>
+          </label>
 
           <button
             type="submit"

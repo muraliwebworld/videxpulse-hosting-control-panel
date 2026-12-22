@@ -280,6 +280,37 @@ function BannedIPsPanel() {
   const [decisions, setDecisions] = useState<Decision[]>([]);
   const [loading, setLoading] = useState(true);
   const [msg, setMsg] = useState('');
+  const [f2b, setF2b] = useState<{ installed: boolean; active: boolean; status: string } | null>(null);
+  const [f2bBusy, setF2bBusy] = useState(false);
+
+  const loadFail2Ban = async () => {
+    try {
+      const res = await apiFetch('/api/v1/security/fail2ban');
+      if (res.ok) setF2b(await res.json());
+    } catch {
+      // ignore
+    }
+  };
+
+  const toggleFail2Ban = async (action: 'disable' | 'enable') => {
+    setF2bBusy(true);
+    setMsg('');
+    try {
+      const res = await apiFetch('/api/v1/security/fail2ban', {
+        method: 'POST',
+        body: JSON.stringify({ action }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        setMsg(action === 'disable' ? 'fail2ban-server stopped and disabled (saves ~170 MB RAM).' : 'fail2ban-server enabled and started.');
+        await loadFail2Ban();
+      } else {
+        setMsg(data.error || `Failed to ${action} fail2ban-server.`);
+      }
+    } finally {
+      setF2bBusy(false);
+    }
+  };
 
   const loadDecisions = async () => {
     setLoading(true);
@@ -296,6 +327,7 @@ function BannedIPsPanel() {
 
   useEffect(() => {
     loadDecisions();
+    loadFail2Ban();
   }, []);
 
   const unban = async (ip: string) => {
@@ -329,6 +361,39 @@ function BannedIPsPanel() {
       </div>
 
       {msg && <p className="text-xs text-emerald-400">{msg}</p>}
+
+      {f2b?.installed && (
+        <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div>
+            <div className="text-white font-medium">
+              Legacy Fail2Ban Service:{' '}
+              <span className={f2b.active ? 'text-amber-300' : 'text-slate-400'}>
+                {f2b.active ? 'Running alongside CrowdSec' : 'Disabled'}
+              </span>
+            </div>
+            <p className="text-slate-400 mt-0.5">
+              CrowdSec IPS already handles brute-force protection. Disabling <code className="text-indigo-300">fail2ban-server</code> frees ~170 MB RAM and avoids duplicate firewall rules or accidental internal Docker IP bans.
+            </p>
+          </div>
+          {f2b.active ? (
+            <button
+              onClick={() => toggleFail2Ban('disable')}
+              disabled={f2bBusy}
+              className="px-3.5 py-1.5 rounded-lg bg-rose-600/80 hover:bg-rose-500 disabled:opacity-50 text-white font-medium"
+            >
+              {f2bBusy ? 'Disabling...' : 'Disable fail2ban'}
+            </button>
+          ) : (
+            <button
+              onClick={() => toggleFail2Ban('enable')}
+              disabled={f2bBusy}
+              className="px-3.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 font-medium"
+            >
+              {f2bBusy ? 'Enabling...' : 'Enable fail2ban'}
+            </button>
+          )}
+        </div>
+      )}
 
       <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden">
         <table className="w-full text-left border-collapse text-xs">

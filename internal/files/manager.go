@@ -292,8 +292,8 @@ func unzipArchive(zipPath, destDir string) (int, error) {
 	cleanDest := filepath.Clean(destDir)
 	count := 0
 	var totalBytes int64
-	const maxExtractedFiles = 10000
-	const maxExtractedTotalBytes = 1 << 30 // 1 GiB
+	const maxExtractedFiles = 100000
+	const maxExtractedTotalBytes = 4 << 30 // 4 GiB
 	for _, f := range zr.File {
 		if f.Mode()&os.ModeSymlink != 0 {
 			continue

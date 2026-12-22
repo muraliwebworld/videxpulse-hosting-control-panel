@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -56,6 +57,8 @@ type Status struct {
 	DovecotActive      bool   `json:"dovecot_active"`
 	RoundcubeRunning   bool   `json:"roundcube_running"`
 	RoundcubePort      string `json:"roundcube_port"`
+	WebmailURL         string `json:"webmail_url"`
+	MailSSLHost        string `json:"mail_ssl_host"`
 	AccountCount       int    `json:"account_count"`
 	DomainCount        int    `json:"domain_count"`
 	PendingDeleteCount int    `json:"pending_delete_count"`
@@ -199,6 +202,8 @@ func GetStatus(db *sql.DB) Status {
 		_ = db.QueryRow(`SELECT COUNT(*) FROM mail_accounts WHERE status = 'active'`).Scan(&st.AccountCount)
 		_ = db.QueryRow(`SELECT COUNT(DISTINCT domain) FROM mail_accounts WHERE status = 'active'`).Scan(&st.DomainCount)
 		_ = db.QueryRow(`SELECT COUNT(*) FROM mail_accounts WHERE status = 'deleting'`).Scan(&st.PendingDeleteCount)
+		_ = db.QueryRow(`SELECT value FROM settings WHERE key = 'mail_webmail_url'`).Scan(&st.WebmailURL)
+		_ = db.QueryRow(`SELECT value FROM settings WHERE key = 'mail_ssl_host'`).Scan(&st.MailSSLHost)
 	}
 	return st
 }
@@ -247,7 +252,14 @@ func CreateAccount(db *sql.DB, email, password string, quotaMB int) (Account, er
 	}
 	id, _ := res.LastInsertId()
 	maildir := filepath.Join(VmailRoot, domain, local)
-	_ = os.MkdirAll(maildir, 0770)
+	if err := os.MkdirAll(maildir, 0770); err == nil {
+		// Ensure Dovecot/Postfix virtual user (vmail, uid/gid 5000) owns the mailbox tree.
+		domainDir := filepath.Join(VmailRoot, domain)
+		if err := exec.Command("chown", "-R", "5000:5000", domainDir).Run(); err != nil {
+			log.Printf("[Mail] warning: chown 5000:5000 %s failed: %v", domainDir, err)
+		}
+		_ = exec.Command("chmod", "-R", "770", domainDir).Run()
+	}
 	if err := SyncConfigs(db); err != nil {
 		return Account{ID: int(id), Email: fullEmail, Domain: domain, LocalPart: local, QuotaMB: quotaMB, Status: "active"},
 			fmt.Errorf("account created, but mail configuration sync failed: %w", err)
@@ -412,6 +424,11 @@ func SyncConfigs(db *sql.DB) error {
 		if err := writeAtomic(DovecotUsersFile, []byte(dovecotUsers), 0640); err != nil {
 			return err
 		}
+		// Keep root:dovecot ownership after atomic rename so Dovecot's auth worker (euid=dovecot)
+		// can always read /etc/dovecot/users.
+		if err := exec.Command("chown", "root:dovecot", DovecotUsersFile).Run(); err != nil {
+			log.Printf("[Mail] warning: chown root:dovecot %s failed: %v", DovecotUsersFile, err)
+		}
 		if isServiceActive("dovecot") {
 			if out, err := exec.Command("systemctl", "reload", "dovecot").CombinedOutput(); err != nil {
 				return fmt.Errorf("dovecot reload failed: %w (%s)", err, strings.TrimSpace(string(out)))
@@ -423,18 +440,24 @@ func SyncConfigs(db *sql.DB) error {
 
 // InstallMailStack installs and configures Postfix (SMTP) + Dovecot (IMAP/POP3/SASL) with virtual Maildir accounts.
 func InstallMailStack(db *sql.DB) error {
-	if _, err := exec.LookPath("apt-get"); err != nil {
-		return fmt.Errorf("automated mail install currently supports Debian/Ubuntu (apt-get)")
-	}
-	upd := exec.Command("apt-get", "update")
-	upd.Env = append(os.Environ(), "DEBIAN_FRONTEND=noninteractive")
-	if out, err := upd.CombinedOutput(); err != nil {
-		return fmt.Errorf("apt-get update failed: %w (%s)", err, strings.TrimSpace(string(out)))
-	}
-	inst := exec.Command("apt-get", "install", "-y", "postfix", "dovecot-imapd", "dovecot-pop3d", "dovecot-lmtpd")
-	inst.Env = append(os.Environ(), "DEBIAN_FRONTEND=noninteractive")
-	if out, err := inst.CombinedOutput(); err != nil {
-		return fmt.Errorf("install postfix/dovecot failed: %w (%s)", err, strings.TrimSpace(string(out)))
+	if _, err := exec.LookPath("apt-get"); err == nil {
+		upd := exec.Command("apt-get", "update")
+		upd.Env = append(os.Environ(), "DEBIAN_FRONTEND=noninteractive")
+		if out, err := upd.CombinedOutput(); err != nil {
+			return fmt.Errorf("apt-get update failed: %w (%s)", err, strings.TrimSpace(string(out)))
+		}
+		inst := exec.Command("apt-get", "install", "-y", "postfix", "dovecot-imapd", "dovecot-pop3d", "dovecot-lmtpd")
+		inst.Env = append(os.Environ(), "DEBIAN_FRONTEND=noninteractive")
+		if out, err := inst.CombinedOutput(); err != nil {
+			return fmt.Errorf("install postfix/dovecot failed: %w (%s)", err, strings.TrimSpace(string(out)))
+		}
+	} else if _, err := exec.LookPath("dnf"); err == nil {
+		// AlmaLinux / Rocky / RHEL: dovecot bundles IMAP, POP3, and LMTP together
+		if out, err := exec.Command("dnf", "install", "-y", "postfix", "dovecot").CombinedOutput(); err != nil {
+			return fmt.Errorf("dnf install postfix/dovecot failed: %w (%s)", err, strings.TrimSpace(string(out)))
+		}
+	} else {
+		return fmt.Errorf("no supported package manager (apt-get or dnf) found for automated mail install")
 	}
 
 	// Create dedicated vmail user/group (uid/gid 5000)
@@ -500,10 +523,35 @@ ssl = yes
 		{"-e", "smtpd_tls_auth_only = yes"},
 		{"-e", "broken_sasl_auth_clients = no"},
 		{"-e", "smtpd_recipient_restrictions = permit_sasl_authenticated, permit_mynetworks, reject_unauth_destination"},
+		{"-e", "inet_interfaces = all"},
 		{"-e", "smtpd_tls_security_level = may"},
 		{"-e", "smtp_tls_security_level = may"},
 	}
+	// If IPv6 loopback (::1) is absent on the host, bind IPv4 only so
+	// postmap and Postfix do not fail with "no local interface found for ::1".
+	if !hasIPv6Loopback() {
+		postconfCmds = append(postconfCmds, []string{"-e", "inet_protocols = ipv4"})
+	}
 	for _, args := range postconfCmds {
+		if out, err := exec.Command("postconf", args...).CombinedOutput(); err != nil {
+			return fmt.Errorf("postconf %v failed: %w (%s)", args, err, strings.TrimSpace(string(out)))
+		}
+	}
+
+	// Enable submission (587 STARTTLS) and smtps (465 SSL/TLS) in master.cf (disabled by default on AlmaLinux/Ubuntu).
+	masterCmds := [][]string{
+		{"-M", "submission/inet=submission inet n - n - - smtpd"},
+		{"-P", "submission/inet/syslog_name=postfix/submission"},
+		{"-P", "submission/inet/smtpd_tls_security_level=encrypt"},
+		{"-P", "submission/inet/smtpd_sasl_auth_enable=yes"},
+		{"-P", "submission/inet/smtpd_recipient_restrictions=permit_sasl_authenticated,reject"},
+		{"-M", "smtps/inet=smtps inet n - n - - smtpd"},
+		{"-P", "smtps/inet/syslog_name=postfix/smtps"},
+		{"-P", "smtps/inet/smtpd_tls_wrappermode=yes"},
+		{"-P", "smtps/inet/smtpd_sasl_auth_enable=yes"},
+		{"-P", "smtps/inet/smtpd_recipient_restrictions=permit_sasl_authenticated,reject"},
+	}
+	for _, args := range masterCmds {
 		if out, err := exec.Command("postconf", args...).CombinedOutput(); err != nil {
 			return fmt.Errorf("postconf %v failed: %w (%s)", args, err, strings.TrimSpace(string(out)))
 		}
@@ -529,10 +577,13 @@ ssl = yes
 			}
 		}
 	}
-	// Wire /var/log/mail.log into CrowdSec so Dovecot/Postfix auth_verbose SASL failures
-	// are actively monitored and banned on brute-force attempts (W-02, W-20).
+	// Wire mail log (/var/log/mail.log on Debian/Ubuntu, /var/log/maillog on AlmaLinux/RHEL) into CrowdSec.
 	if _, err := os.Stat("/etc/crowdsec/acquis.d"); err == nil {
-		acquis := "filenames:\n  - /var/log/mail.log\nlabels:\n  type: syslog\n"
+		mailLog := "/var/log/mail.log"
+		if _, err := os.Stat("/var/log/maillog"); err == nil {
+			mailLog = "/var/log/maillog"
+		}
+		acquis := "filenames:\n  - " + mailLog + "\nlabels:\n  type: syslog\n"
 		if err := writeAtomic("/etc/crowdsec/acquis.d/vxpanel-mail.yaml", []byte(acquis), 0644); err != nil {
 			log.Printf("[Mail] warning: failed to write CrowdSec mail acquis file: %v", err)
 		} else if isServiceActive("crowdsec") {
@@ -568,6 +619,83 @@ ssl = yes
 	return nil
 }
 
+// IssueAndBindMailSSL issues a Let's Encrypt certificate for mailHost (e.g. mail.sarwa.in)
+// and configures both Postfix and Dovecot to serve it for STARTTLS/SMTPS/IMAPS/POP3S.
+// Callers must hold the mail op lock via TryAcquireOp().
+func IssueAndBindMailSSL(mailHost, email string) error {
+	mailHost = strings.ToLower(strings.TrimSpace(mailHost))
+	email = strings.TrimSpace(email)
+	if !domainRe.MatchString(mailHost) {
+		return fmt.Errorf("invalid mail hostname %q (expected e.g. mail.yourdomain.com)", mailHost)
+	}
+	if _, _, err := ValidateEmail(email); err != nil {
+		return fmt.Errorf("valid admin email is required for Let's Encrypt")
+	}
+	if _, err := exec.LookPath("certbot"); err != nil {
+		return fmt.Errorf("certbot is not installed on this server")
+	}
+
+	const webroot = "/var/lib/vxpanel-acme"
+	_ = os.MkdirAll(filepath.Join(webroot, ".well-known", "acme-challenge"), 0755)
+	webrootArgs := []string{
+		"certonly", "--webroot", "-w", webroot,
+		"--non-interactive", "--agree-tos", "--keep-until-expiring",
+		"--email", email, "-d", mailHost,
+	}
+	if out, err := exec.Command("certbot", webrootArgs...).CombinedOutput(); err != nil {
+		log.Printf("[Mail] certbot --webroot failed for %s: %v (%s) — falling back to --standalone", mailHost, err, strings.TrimSpace(string(out)))
+		caddyActive := isServiceActive("caddy")
+		if caddyActive {
+			_ = exec.Command("systemctl", "stop", "caddy").Run()
+		}
+		defer func() {
+			if caddyActive {
+				_ = exec.Command("systemctl", "start", "caddy").Run()
+			}
+		}()
+		standaloneArgs := []string{
+			"certonly", "--standalone",
+			"--non-interactive", "--agree-tos", "--keep-until-expiring",
+			"--email", email, "-d", mailHost,
+		}
+		if sOut, sErr := exec.Command("certbot", standaloneArgs...).CombinedOutput(); sErr != nil {
+			return fmt.Errorf("certbot failed for %s: %w (%s)", mailHost, sErr, strings.TrimSpace(string(sOut)))
+		}
+	}
+
+	fullchain := filepath.Join("/etc/letsencrypt/live", mailHost, "fullchain.pem")
+	privkey := filepath.Join("/etc/letsencrypt/live", mailHost, "privkey.pem")
+	if _, err := os.Stat(fullchain); err != nil {
+		return fmt.Errorf("issued certificate missing at %s", fullchain)
+	}
+
+	for _, args := range [][]string{
+		{"-e", "myhostname = " + mailHost},
+		{"-e", "smtpd_tls_cert_file = " + fullchain},
+		{"-e", "smtpd_tls_key_file = " + privkey},
+	} {
+		if out, err := exec.Command("postconf", args...).CombinedOutput(); err != nil {
+			return fmt.Errorf("postconf %v failed: %w (%s)", args, err, strings.TrimSpace(string(out)))
+		}
+	}
+
+	dovecotSSL := fmt.Sprintf("# Managed by VidexPulse - Mail TLS cert\nssl_cert = <%s\nssl_key = <%s\n", fullchain, privkey)
+	if err := writeAtomic("/etc/dovecot/conf.d/99-vxpanel-ssl.conf", []byte(dovecotSSL), 0644); err != nil {
+		return err
+	}
+	if isServiceActive("postfix") {
+		if out, err := exec.Command("systemctl", "reload", "postfix").CombinedOutput(); err != nil {
+			return fmt.Errorf("postfix reload failed: %w (%s)", err, strings.TrimSpace(string(out)))
+		}
+	}
+	if isServiceActive("dovecot") {
+		if out, err := exec.Command("systemctl", "reload", "dovecot").CombinedOutput(); err != nil {
+			return fmt.Errorf("dovecot reload failed: %w (%s)", err, strings.TrimSpace(string(out)))
+		}
+	}
+	return nil
+}
+
 // DeployRoundcube deploys Roundcube Webmail as a local Docker container bound to 127.0.0.1:8090.
 func DeployRoundcube(mailHost string) error {
 	mailHost = strings.TrimSpace(mailHost)
@@ -595,6 +723,8 @@ func DeployRoundcube(mailHost string) error {
 		"-e", "ROUNDCUBEMAIL_DEFAULT_PORT=143",
 		"-e", "ROUNDCUBEMAIL_SMTP_SERVER=tls://" + mailHost,
 		"-e", "ROUNDCUBEMAIL_SMTP_PORT=587",
+		"-e", "ROUNDCUBEMAIL_DB_TYPE=sqlite",
+		"-v", "vxpanel_roundcube_db:/var/roundcube/db",
 		"-v", "vxpanel_roundcube_data:/var/www/html/temp",
 		"roundcube/roundcubemail:1.6.11-apache",
 	}
@@ -623,6 +753,28 @@ func GenerateDNSRecords(domain, mailHost, serverIP string) []DNSRecord {
 		{Type: "TXT", Host: "_dmarc." + d, Value: "v=DMARC1; p=quarantine; rua=mailto:postmaster@" + d, Purpose: "DMARC policy for spam protection & reporting"},
 		{Type: "TXT", Host: "default._domainkey." + d, Value: "v=DKIM1; k=rsa; p=<YOUR_OPENDKIM_PUBLIC_KEY>", Purpose: "DKIM signing key (recommended for Gmail/Outlook delivery)"},
 	}
+}
+
+func hasIPv6Loopback() bool {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return false
+	}
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagLoopback == 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			if ipNet, ok := a.(*net.IPNet); ok && ipNet.IP.Equal(net.IPv6loopback) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func writeAtomic(path string, data []byte, perm os.FileMode) error {

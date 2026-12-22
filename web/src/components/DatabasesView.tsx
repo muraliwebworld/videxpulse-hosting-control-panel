@@ -1,5 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import {
+  ChevronDown,
+  ChevronRight,
+  Copy,
   Database,
   ExternalLink,
   FileText,
@@ -10,6 +13,7 @@ import {
   RefreshCw,
   RotateCw,
   Square,
+  Terminal,
   Trash2,
   X,
 } from 'lucide-react';
@@ -43,6 +47,28 @@ export function DatabasesView({
   const [pwModal, setPwModal] = useState<{ container: string; user: string } | null>(null);
   const [pwInput, setPwInput] = useState('');
   const [pwError, setPwError] = useState('');
+  const [cliTipOpen, setCliTipOpen] = useState(false);
+  const [copiedCmd, setCopiedCmd] = useState<string | null>(null);
+
+  const copyCmd = (key: string, text: string) => {
+    navigator.clipboard?.writeText(text);
+    setCopiedCmd(key);
+    setTimeout(() => setCopiedCmd(null), 1500);
+  };
+
+  const pmaLimitCmd = `STACK_DIR="/var/lib/vxpanel/stacks/phpmyadmin"
+sudo sed -i 's/UPLOAD_LIMIT: "[^"]*"/UPLOAD_LIMIT: "32M"/' "\${STACK_DIR}/docker-compose.yml"
+if [ -f "\${STACK_DIR}/uploads.ini" ]; then
+  sudo sed -i -E 's/^upload_max_filesize.*/upload_max_filesize = 32M/; s/^post_max_size.*/post_max_size = 48M/' "\${STACK_DIR}/uploads.ini"
+fi
+cd "\${STACK_DIR}" && sudo docker compose up -d --force-recreate
+sudo docker exec vxpanel_phpmyadmin php -r 'echo "upload_max_filesize=".ini_get("upload_max_filesize")." post_max_size=".ini_get("post_max_size")."\\n";'`;
+
+  const cliImportCmd = `# Plain .sql backup
+sudo docker exec -i <DB_CONTAINER> mariadb -u<DB_USER> -p'<DB_PASS>' <DB_NAME> < /path/to/backup.sql
+
+# Gzipped .sql.gz backup
+gunzip -c /path/to/backup.sql.gz | sudo docker exec -i <DB_CONTAINER> mariadb -u<DB_USER> -p'<DB_PASS>' <DB_NAME>`;
   const [pwBusy, setPwBusy] = useState(false);
 
   const loadDatabases = async () => {
@@ -539,6 +565,71 @@ export function DatabasesView({
           })
         )}
       </div>
+
+      {/* Collapsible CLI tip box for large SQL imports (> 6 MB) */}
+      <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden text-xs">
+        <button
+          type="button"
+          onClick={() => setCliTipOpen((v) => !v)}
+          className="w-full px-4 py-3 flex items-center justify-between text-left hover:bg-slate-800/40 transition"
+        >
+          <span className="flex items-center gap-2 text-slate-200 font-medium">
+            <Terminal className="w-4 h-4 text-indigo-400" />
+            <span>Large SQL Import / Increase 6 MB Limit (CLI)</span>
+          </span>
+          {cliTipOpen ? (
+            <ChevronDown className="w-4 h-4 text-slate-400" />
+          ) : (
+            <ChevronRight className="w-4 h-4 text-slate-400" />
+          )}
+        </button>
+
+        {cliTipOpen && (
+          <div className="px-4 pb-4 pt-2 border-t border-slate-800 space-y-4 text-slate-300">
+            <p className="text-slate-400">
+              phpMyAdmin defaults to a <code className="text-indigo-300">6M</code> upload cap. For backups larger than 6 MB, either raise phpMyAdmin&apos;s limit below (adjust <code className="text-indigo-300">32M</code> / <code className="text-indigo-300">48M</code> as needed) or import directly via the MariaDB CLI.
+            </p>
+
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="text-white font-medium">1. Increase phpMyAdmin Upload Limit (to 32M)</span>
+                <button
+                  type="button"
+                  onClick={() => copyCmd('limit', pmaLimitCmd)}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-indigo-300 text-[11px]"
+                >
+                  <Copy className="w-3 h-3" />
+                  <span>{copiedCmd === 'limit' ? 'Copied!' : 'Copy'}</span>
+                </button>
+              </div>
+              <pre className="p-3 rounded-lg bg-slate-950 border border-slate-800 font-mono text-[11px] text-slate-300 overflow-x-auto">
+                {pmaLimitCmd}
+              </pre>
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="text-white font-medium">2. Direct MariaDB CLI Import (fastest for large backups)</span>
+                <button
+                  type="button"
+                  onClick={() => copyCmd('import', cliImportCmd)}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-indigo-300 text-[11px]"
+                >
+                  <Copy className="w-3 h-3" />
+                  <span>{copiedCmd === 'import' ? 'Copied!' : 'Copy'}</span>
+                </button>
+              </div>
+              <pre className="p-3 rounded-lg bg-slate-950 border border-slate-800 font-mono text-[11px] text-slate-300 overflow-x-auto">
+                {cliImportCmd}
+              </pre>
+              <p className="text-[11px] text-slate-500">
+                Use the container name, username, and database shown under <strong>Connection Info</strong> above.
+              </p>
+            </div>
+          </div>
+        )}
+      </div>
+
       {pmaLogsOpen && (
         <div className="fixed inset-0 bg-black/70 flex items-center justify-center p-4 z-50">
           <div className="bg-slate-900 border border-slate-800 rounded-xl w-full max-w-4xl flex flex-col max-h-[80vh]">

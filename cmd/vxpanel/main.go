@@ -278,6 +278,7 @@ func (a *App) StartServer(jwtSecret string) {
 			r.Get("/stacks/{name}/logs", a.handleStackLogs)
 			r.Get("/firewall/rules", a.handleFirewallRules)
 			r.Get("/security/decisions", a.handleListDecisions)
+			r.Get("/security/fail2ban", a.handleGetFail2BanStatus)
 			r.Get("/security/ssh", a.handleGetSSHStatus)
 			r.Get("/security/status", a.handleSecurityStatus)
 			r.Get("/native-apps", a.handleListNativeApps)
@@ -329,6 +330,7 @@ func (a *App) StartServer(jwtSecret string) {
 				r.Delete("/mail/accounts/{id}", a.handleDeleteMailAccount)
 				r.Post("/mail/install", a.handleInstallMailStack)
 				r.Post("/mail/sync", a.handleMailSync)
+				r.Post("/mail/ssl", a.handleIssueMailSSL)
 				r.Post("/mail/roundcube/deploy", a.handleDeployRoundcube)
 				r.Get("/mail/dns", a.handleMailDNSRecords)
 
@@ -360,6 +362,8 @@ func (a *App) StartServer(jwtSecret string) {
 				r.Post("/firewall/deny", a.handleFirewallDeny)
 				r.Post("/firewall/block-ip", a.handleFirewallBlockIP)
 				r.Post("/services/{name}/{action}", a.handleServiceAction)
+				// Security mutations
+				r.Post("/security/fail2ban", a.handleToggleFail2Ban)
 				r.Post("/security/unban", a.handleUnbanIP)
 				r.Post("/security/ssh", a.handleUpdateSSH)
 				r.Post("/security/scan", a.handleSecurityScan)
@@ -642,13 +646,34 @@ func (a *App) handleHealth(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+var (
+	sysInfoCacheMu   sync.Mutex
+	sysInfoCacheAt   time.Time
+	sysInfoCacheBody []byte
+
+	updateCacheMu   sync.Mutex
+	updateCacheAt   time.Time
+	updateCacheMeta latestBuildMeta
+	updateCacheErr  error
+)
+
 func (a *App) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
+	sysInfoCacheMu.Lock()
+	if len(sysInfoCacheBody) > 0 && time.Since(sysInfoCacheAt) < 10*time.Second {
+		cached := sysInfoCacheBody
+		sysInfoCacheMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(cached)
+		return
+	}
+	sysInfoCacheMu.Unlock()
+
 	caddyStatus, _ := a.OSDriver.ServiceStatus("caddy")
 	nginxStatus, _ := a.OSDriver.ServiceStatus("nginx")
 	dockerStatus, _ := a.OSDriver.ServiceStatus("docker")
 	crowdsecStatus, _ := a.OSDriver.ServiceStatus("crowdsec")
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	payload := map[string]any{
 		"version":  Version,
 		"os":       a.OSDriver.Info(),
 		"cpu_arch": runtime.GOARCH,
@@ -659,7 +684,17 @@ func (a *App) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 			"docker":   dockerStatus,
 			"crowdsec": crowdsecStatus,
 		},
-	})
+	}
+	if b, err := json.Marshal(payload); err == nil {
+		sysInfoCacheMu.Lock()
+		sysInfoCacheBody = b
+		sysInfoCacheAt = time.Now()
+		sysInfoCacheMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(b)
+		return
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 type latestBuildMeta struct {
@@ -715,7 +750,20 @@ func isNewerVersion(current, latest string) bool {
 }
 
 func (a *App) handleCheckUpdate(w http.ResponseWriter, r *http.Request) {
-	meta, err := fetchLatestBuildMeta()
+	force := r.URL.Query().Get("force") == "1"
+	updateCacheMu.Lock()
+	useCache := !force && !updateCacheAt.IsZero() && time.Since(updateCacheAt) < 10*time.Minute
+	meta, err := updateCacheMeta, updateCacheErr
+	updateCacheMu.Unlock()
+
+	if !useCache {
+		meta, err = fetchLatestBuildMeta()
+		updateCacheMu.Lock()
+		updateCacheMeta = meta
+		updateCacheErr = err
+		updateCacheAt = time.Now()
+		updateCacheMu.Unlock()
+	}
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"current_version":  Version,
@@ -1203,12 +1251,61 @@ func (a *App) handleInstallMailStack(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, map[string]string{"status": "installing", "job": jobKey})
 }
 
-func (a *App) handleDeployRoundcube(w http.ResponseWriter, r *http.Request) {
+func (a *App) handleIssueMailSSL(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 4096)
 	var req struct {
 		MailHost string `json:"mail_host"`
+		Email    string `json:"email"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
+		return
+	}
+	mailHost := strings.ToLower(strings.TrimSpace(req.MailHost))
+	email := strings.TrimSpace(req.Email)
+	if !isValidDomain(mailHost) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid mail hostname is required (e.g. mail.yourdomain.com)"})
+		return
+	}
+	if _, _, err := vxmail.ValidateEmail(email); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid admin email is required for Let's Encrypt"})
+		return
+	}
+	if !vxmail.TryAcquireOp() {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "another mail server job is already running"})
+		return
+	}
+	const jobKey = "mail-ssl-issue"
+	actor := auth.ActorFromContext(r)
+	a.startBgJob(jobKey, "mail", fmt.Sprintf("Issuing Let's Encrypt SSL for %s & binding to Postfix/Dovecot...", mailHost))
+	go func() {
+		defer vxmail.ReleaseOp()
+		if err := vxmail.IssueAndBindMailSSL(mailHost, email); err != nil {
+			a.finishBgJob(jobKey, "failed", "Mail SSL failed: "+err.Error())
+			return
+		}
+		_, _ = a.DB.Exec(
+			`INSERT INTO settings (key, value) VALUES ('mail_ssl_host', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+			mailHost,
+		)
+		db.RecordAudit(a.DB, actor, "mail.ssl.issue", mailHost, email)
+		a.finishBgJob(jobKey, "running", fmt.Sprintf("SSL certificate issued for %s and enabled on Postfix/Dovecot.", mailHost))
+	}()
+	writeJSON(w, http.StatusAccepted, map[string]string{"status": "issuing", "job": jobKey, "mail_host": mailHost})
+}
+
+func (a *App) handleDeployRoundcube(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	var req struct {
+		MailHost      string `json:"mail_host"`
+		WebmailDomain string `json:"webmail_domain"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
+	webmailDomain := strings.ToLower(strings.TrimSpace(req.WebmailDomain))
+	if webmailDomain != "" && !isValidDomain(webmailDomain) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid webmail domain (e.g. webmail.yourdomain.com)"})
+		return
+	}
 	if !vxmail.TryAcquireOp() {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "another mail server job is already running"})
 		return
@@ -1222,8 +1319,28 @@ func (a *App) handleDeployRoundcube(w http.ResponseWriter, r *http.Request) {
 			a.finishBgJob(jobKey, "failed", "Roundcube deploy failed: "+err.Error())
 			return
 		}
-		db.RecordAudit(a.DB, actor, "mail.roundcube.deploy", vxmail.RoundcubeContainer, "port "+vxmail.RoundcubeLocalPort)
-		a.finishBgJob(jobKey, "running", "Roundcube Webmail running on 127.0.0.1:"+vxmail.RoundcubeLocalPort+". Map a domain (e.g. webmail.yourdomain.com) in Websites & Proxy.")
+		msg := "Roundcube Webmail running on 127.0.0.1:" + vxmail.RoundcubeLocalPort + "."
+		if webmailDomain != "" {
+			upstream := "127.0.0.1:" + vxmail.RoundcubeLocalPort
+			if err := a.Proxy.UpsertSite(proxy.SiteConfig{
+				Domain:         webmailDomain,
+				Engine:         proxy.EngineCaddy,
+				UpstreamTarget: upstream,
+				SSLEnabled:     true,
+				WAFEnabled:     false,
+				ForceHTTPS:     true,
+			}); err != nil {
+				log.Printf("[Mail] warning: failed to auto-map Caddy route for %s: %v", webmailDomain, err)
+				msg += fmt.Sprintf(" (Warning: failed to map %s automatically: %v)", webmailDomain, err)
+			} else {
+				_, _ = a.DB.Exec(`INSERT INTO sites (domain, proxy_engine, upstream_target, ssl_enabled, waf_enabled) VALUES (?, 'caddy', ?, 1, 0) ON CONFLICT(domain) DO UPDATE SET upstream_target = excluded.upstream_target`, webmailDomain, upstream)
+				webmailURL := "https://" + webmailDomain
+				_, _ = a.DB.Exec(`INSERT INTO settings (key, value) VALUES ('mail_webmail_url', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, webmailURL)
+				msg = fmt.Sprintf("Roundcube Webmail deployed and live at %s (Auto-SSL).", webmailURL)
+			}
+		}
+		db.RecordAudit(a.DB, actor, "mail.roundcube.deploy", vxmail.RoundcubeContainer, webmailDomain)
+		a.finishBgJob(jobKey, "running", msg)
 	}()
 	writeJSON(w, http.StatusAccepted, map[string]string{"status": "deploying", "job": jobKey})
 }
@@ -1670,7 +1787,46 @@ func (a *App) handleFirewallBlockIP(w http.ResponseWriter, r *http.Request) {
 
 var allowedServiceUnits = map[string]bool{
 	"caddy": true, "nginx": true, "docker": true, "crowdsec": true,
-	"vxpanel": true, "mariadb": true, "redis": true, "vsftpd": true,
+	"vxpanel": true, "mariadb": true, "redis": true, "vsftpd": true, "fail2ban": true,
+}
+
+func (a *App) handleGetFail2BanStatus(w http.ResponseWriter, r *http.Request) {
+	status, _ := a.OSDriver.ServiceStatus("fail2ban")
+	_, binErr := exec.LookPath("fail2ban-server")
+	installed := binErr == nil || (status != "" && status != "unknown" && status != "not-found")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"installed": installed,
+		"active":    status == "active",
+		"status":    status,
+	})
+}
+
+func (a *App) handleToggleFail2Ban(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	var req struct {
+		Action string `json:"action"` // "disable" | "enable"
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
+		return
+	}
+	var sysArgs []string
+	switch strings.ToLower(strings.TrimSpace(req.Action)) {
+	case "disable", "stop":
+		sysArgs = []string{"disable", "--now", "fail2ban"}
+	case "enable", "start":
+		sysArgs = []string{"enable", "--now", "fail2ban"}
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "action must be 'disable' or 'enable'"})
+		return
+	}
+	if out, err := exec.Command("systemctl", sysArgs...).CombinedOutput(); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": fmt.Sprintf("systemctl %s failed: %s", strings.Join(sysArgs, " "), strings.TrimSpace(string(out)))})
+		return
+	}
+	status, _ := a.OSDriver.ServiceStatus("fail2ban")
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "security.fail2ban", "fail2ban", req.Action)
+	writeJSON(w, http.StatusOK, map[string]any{"status": status, "active": status == "active"})
 }
 
 func (a *App) handleServiceAction(w http.ResponseWriter, r *http.Request) {
@@ -3432,11 +3588,17 @@ func (a *App) handleUpdateDatabasePassword(w http.ResponseWriter, r *http.Reques
 	if cleanUser == "" {
 		cleanUser = "root"
 	}
-	escapedPass := strings.ReplaceAll(strings.ReplaceAll(req.Password, `\`, `\\`), "'", "''")
+	// With NO_BACKSLASH_ESCAPES enabled, only single quotes need doubling (doubling '\' corrupts passwords containing '\').
+	escapedPass := strings.ReplaceAll(req.Password, "'", "''")
 	sqlStmt := fmt.Sprintf("SET sql_mode='NO_BACKSLASH_ESCAPES'; ALTER USER IF EXISTS '%s'@'%%' IDENTIFIED BY '%s'; ALTER USER IF EXISTS '%s'@'localhost' IDENTIFIED BY '%s'; FLUSH PRIVILEGES;", cleanUser, escapedPass, cleanUser, escapedPass)
-	cmd := exec.Command("docker", "exec", "-e", "VX_SQL="+sqlStmt, req.Container, "sh", "-c", `mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" -e "$VX_SQL" 2>/dev/null || mysql -uroot -p"$MYSQL_ROOT_PASSWORD" -e "$VX_SQL"`)
+	cmd := exec.Command("docker", "exec", "-e", "VX_SQL="+sqlStmt, req.Container, "sh", "-c", `if command -v mariadb >/dev/null 2>&1; then mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" -e "$VX_SQL"; else mysql -uroot -p"$MYSQL_ROOT_PASSWORD" -e "$VX_SQL"; fi`)
 	if out, err := cmd.CombinedOutput(); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": strings.TrimSpace(string(out))})
+		msg := strings.TrimSpace(string(out))
+		log.Printf("[DB] ALTER USER failed for %s/%s: %v (%s)", req.Container, cleanUser, err, msg)
+		if msg == "" {
+			msg = err.Error()
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": msg})
 		return
 	}
 	// Automatically sync changed DB credentials (root or app user) into the matching
@@ -3467,7 +3629,11 @@ func (a *App) handleUpdateDatabasePassword(w http.ResponseWriter, r *http.Reques
 		rows.Close()
 		for _, m := range matches {
 			changed, err := updateComposeDBPassword(m.composePath, cleanUser, req.Password)
-			if err == nil && changed {
+			if err != nil {
+				log.Printf("[DB] failed to sync compose file %s for stack %s: %v", m.composePath, m.name, err)
+				continue
+			}
+			if changed {
 				syncedStack = m.name
 				jobKey := "stack-pw-" + m.name
 				a.startBgJob(jobKey, m.template, fmt.Sprintf("Syncing new DB password & restarting stack '%s'...", m.name))
@@ -3501,7 +3667,9 @@ func updateComposeDBPassword(composePath, dbUser, newPass string) (bool, error) 
 	if err != nil {
 		return false, err
 	}
-	yamlQuoted := "'" + strings.ReplaceAll(newPass, "'", "''") + "'"
+	// Escape '$' as '$$' so Docker Compose does not interpolate password substrings as env vars.
+	composeSafe := strings.ReplaceAll(newPass, "$", "$$")
+	yamlQuoted := "'" + strings.ReplaceAll(composeSafe, "'", "''") + "'"
 	lines := strings.Split(string(raw), "\n")
 	keys := []string{"WORDPRESS_DB_PASSWORD:", "MARIADB_PASSWORD:", "MYSQL_PASSWORD:", "DB_PASSWORD:", "DB_POSTGRESDB_PASSWORD:"}
 	if dbUser == "root" {
