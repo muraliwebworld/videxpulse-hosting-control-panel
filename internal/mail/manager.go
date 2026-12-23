@@ -169,7 +169,7 @@ func crowdsecMailCollectionsActive() bool {
 		"crowdsecurity/dovecot": false,
 	}
 	for _, c := range parsed.Collections {
-		if _, ok := needed[c.Name]; ok && (c.Status == "enabled" || c.Status == "") {
+		if _, ok := needed[c.Name]; ok && (c.Status == "" || c.Status == "enabled" || strings.HasPrefix(c.Status, "enabled,")) {
 			needed[c.Name] = true
 		}
 	}

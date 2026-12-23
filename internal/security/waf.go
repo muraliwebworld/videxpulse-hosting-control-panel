@@ -83,17 +83,22 @@ type WAFEvent struct {
 }
 
 type WAFStatus struct {
-	ModSecAvailable bool   `json:"modsec_available"`
-	ModulePath      string `json:"module_path"`
-	CRSInstalled    bool   `json:"crs_installed"`
-	CRSVersion      string `json:"crs_version"`
-	AuditLogPath    string `json:"audit_log_path"`
-	Blocked24h      int    `json:"blocked_24h"`
-	Detected24h     int    `json:"detected_24h"`
-	SitesBlocking   int    `json:"sites_blocking"`
-	SitesDetecting  int    `json:"sites_detecting"`
-	SitesOff        int    `json:"sites_off"`
-	SitesCaddyOnly  int    `json:"sites_caddy_only"`
+	ModSecAvailable     bool   `json:"modsec_available"`
+	ModulePath          string `json:"module_path"`
+	CRSInstalled        bool   `json:"crs_installed"`
+	CRSVersion          string `json:"crs_version"`
+	AuditLogPath        string `json:"audit_log_path"`
+	CorazaAvailable     bool   `json:"coraza_available"`
+	CorazaAuditLogPath  string `json:"coraza_audit_log_path"`
+	Blocked24h          int    `json:"blocked_24h"`
+	Detected24h         int    `json:"detected_24h"`
+	SitesBlocking       int    `json:"sites_blocking"`
+	SitesDetecting      int    `json:"sites_detecting"`
+	SitesOff            int    `json:"sites_off"`
+	SitesCaddyOnly      int    `json:"sites_caddy_only"`
+	CaddySitesBlocking  int    `json:"caddy_sites_blocking"`
+	CaddySitesDetecting int    `json:"caddy_sites_detecting"`
+	CaddySitesOff       int    `json:"caddy_sites_off"`
 }
 
 // TryAcquireWAFOp serializes ModSecurity install and OWASP CRS update jobs.
@@ -696,10 +701,14 @@ func UpdateOWASPCRSLocked() error {
 // Serialized with wafSyncMu and wrapped in a SQLite transaction so parallel UI polls cannot
 // duplicate rows or skip lines (W-08).
 func SyncModSecEvents(db *sql.DB) error {
+	return syncAuditLogFile(db, ModSecAuditLog, "waf_audit_offset")
+}
+
+func syncAuditLogFile(db *sql.DB, logPath, offsetKey string) error {
 	wafSyncMu.Lock()
 	defer wafSyncMu.Unlock()
 
-	f, err := os.Open(ModSecAuditLog)
+	f, err := os.Open(logPath)
 	if err != nil {
 		return nil // Log doesn't exist yet on fresh installs
 	}
@@ -711,7 +720,7 @@ func SyncModSecEvents(db *sql.DB) error {
 	}
 	var offset int64
 	var rawOff string
-	if db.QueryRow(`SELECT value FROM settings WHERE key = 'waf_audit_offset'`).Scan(&rawOff) == nil {
+	if db.QueryRow(`SELECT value FROM settings WHERE key = ?`, offsetKey).Scan(&rawOff) == nil {
 		offset, _ = strconv.ParseInt(strings.TrimSpace(rawOff), 10, 64)
 	}
 	// Reset offset if log was rotated/truncated or jump to last 512 KB on very large initial files
@@ -790,8 +799,8 @@ func SyncModSecEvents(db *sql.DB) error {
 	// Save current offset atomically with inserts so each audit entry is ingested exactly once
 	if cur, sErr := f.Seek(0, io.SeekCurrent); sErr == nil {
 		if _, err := tx.Exec(
-			`INSERT INTO settings (key, value) VALUES ('waf_audit_offset', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-			strconv.FormatInt(cur, 10),
+			`INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+			offsetKey, strconv.FormatInt(cur, 10),
 		); err != nil {
 			return err
 		}
@@ -835,9 +844,11 @@ func ListWAFEvents(db *sql.DB, domain, action string, limit int) ([]WAFEvent, er
 
 func GetWAFStatus(db *sql.DB) (WAFStatus, error) {
 	st := WAFStatus{
-		ModSecAvailable: IsModSecAvailable(),
-		ModulePath:      ModSecModuleSo,
-		AuditLogPath:    ModSecAuditLog,
+		ModSecAvailable:    IsModSecAvailable(),
+		ModulePath:         ModSecModuleSo,
+		AuditLogPath:       ModSecAuditLog,
+		CorazaAvailable:    IsCorazaAvailable(),
+		CorazaAuditLogPath: CorazaAuditLog,
 	}
 	if raw, err := os.ReadFile(filepath.Join(ModSecDir, "crs", ".vxpanel_version")); err == nil {
 		lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
@@ -852,6 +863,9 @@ func GetWAFStatus(db *sql.DB) (WAFStatus, error) {
 	_ = db.QueryRow(`SELECT COUNT(*) FROM sites WHERE proxy_engine = 'nginx' AND waf_enabled = 1 AND COALESCE(NULLIF(waf_mode, ''), 'detect') = 'detect'`).Scan(&st.SitesDetecting)
 	_ = db.QueryRow(`SELECT COUNT(*) FROM sites WHERE proxy_engine = 'nginx' AND (waf_enabled = 0 OR waf_mode = 'off')`).Scan(&st.SitesOff)
 	_ = db.QueryRow(`SELECT COUNT(*) FROM sites WHERE proxy_engine = 'caddy'`).Scan(&st.SitesCaddyOnly)
+	_ = db.QueryRow(`SELECT COUNT(*) FROM sites WHERE proxy_engine = 'caddy' AND waf_enabled = 1 AND waf_mode = 'block'`).Scan(&st.CaddySitesBlocking)
+	_ = db.QueryRow(`SELECT COUNT(*) FROM sites WHERE proxy_engine = 'caddy' AND waf_enabled = 1 AND COALESCE(NULLIF(waf_mode, ''), 'detect') = 'detect'`).Scan(&st.CaddySitesDetecting)
+	_ = db.QueryRow(`SELECT COUNT(*) FROM sites WHERE proxy_engine = 'caddy' AND (waf_enabled = 0 OR waf_mode = 'off')`).Scan(&st.CaddySitesOff)
 	return st, nil
 }
 

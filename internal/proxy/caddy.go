@@ -288,33 +288,47 @@ func buildCaddySubroutes(cfg SiteConfig) []map[string]any {
 			}},
 		})
 	}
-	if cfg.WAFEnabled {
-		// Built-in Caddy WAF rules: block sensitive dotfiles, xmlrpc, and common traversal/SQLi/XSS patterns
-		subroutes = append(subroutes,
-			map[string]any{
+	if cfg.WAFEnabled && cfg.WAFMode != "off" {
+		if cfg.CorazaAvailable && cfg.WAFDirectives != "" {
+			// Native Coraza-Caddy v2 (OWASP CRS v4) handler; exempt HTTP-01 ACME challenges.
+			subroutes = append(subroutes, map[string]any{
 				"match": []map[string]any{{
-					"path": []string{"/.env*", "/.git*", "/.htaccess*", "/.htpasswd*", "/wp-config.php*", "/xmlrpc.php", "*/.env*", "*/.git*", "*/.htaccess*", "*/.htpasswd*"},
+					"not": []map[string]any{{"path": []string{"/.well-known/acme-challenge/*"}}},
 				}},
 				"handle": []map[string]any{{
-					"handler":     "static_response",
-					"status_code": 403,
-					"body":        "Forbidden by VidexPulse WAF",
+					"handler":        "waf",
+					"load_owasp_crs": true,
+					"directives":     cfg.WAFDirectives,
 				}},
-			},
-			map[string]any{
-				"match": []map[string]any{{
-					"path_regexp": map[string]any{
-						"name":    "vx_waf_path",
-						"pattern": `(\.\./|\.\.\\|<script|%3cscript)`,
-					},
-				}},
-				"handle": []map[string]any{{
-					"handler":     "static_response",
-					"status_code": 403,
-					"body":        "Forbidden by VidexPulse WAF",
-				}},
-			},
-		)
+			})
+		} else {
+			// Fallback built-in Caddy WAF rules when coraza-caddy module is not installed.
+			subroutes = append(subroutes,
+				map[string]any{
+					"match": []map[string]any{{
+						"path": []string{"/.env*", "/.git*", "/.htaccess*", "/.htpasswd*", "/wp-config.php*", "/xmlrpc.php", "*/.env*", "*/.git*", "*/.htaccess*", "*/.htpasswd*"},
+					}},
+					"handle": []map[string]any{{
+						"handler":     "static_response",
+						"status_code": 403,
+						"body":        "Forbidden by VidexPulse WAF",
+					}},
+				},
+				map[string]any{
+					"match": []map[string]any{{
+						"path_regexp": map[string]any{
+							"name":    "vx_waf_path",
+							"pattern": `(\.\./|\.\.\\|<script|%3cscript)`,
+						},
+					}},
+					"handle": []map[string]any{{
+						"handler":     "static_response",
+						"status_code": 403,
+						"body":        "Forbidden by VidexPulse WAF",
+					}},
+				},
+			)
+		}
 	}
 	for _, r := range cfg.Rules {
 		if !r.Enabled || r.SourcePath == "" || r.TargetURL == "" {

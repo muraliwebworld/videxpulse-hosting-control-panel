@@ -83,6 +83,7 @@ export function SitesView() {
   const [wafDomain, setWafDomain] = useState<string | null>(null);
   const [wafEngine, setWafEngine] = useState<string>('nginx');
   const [wafModSecAvail, setWafModSecAvail] = useState(false);
+  const [wafCorazaAvail, setWafCorazaAvail] = useState(false);
   const [wafConfig, setWafConfig] = useState({ waf_mode: 'detect', waf_paranoia: 1, waf_ruleset: 'owasp-crs', waf_profile: 'generic' });
   const [wafExclusions, setWafExclusions] = useState<Array<{ id: number; rule_id: number; path_prefix: string; reason: string }>>([]);
   const [wafError, setWafError] = useState<string | null>(null);
@@ -98,6 +99,7 @@ export function SitesView() {
       const data = await res.json();
       setWafEngine(data.proxy_engine || 'nginx');
       setWafModSecAvail(Boolean(data.modsec_available));
+      setWafCorazaAvail(Boolean(data.coraza_available));
       if (data.config) setWafConfig(data.config);
       setWafExclusions(data.exclusions || []);
     } else {
@@ -858,7 +860,7 @@ location ^~ /management/wp-json/ {
                 <Shield className="w-4 h-4 text-emerald-400" />
                 Web Firewall — {wafDomain}
                 <span className="px-1.5 py-0.5 rounded bg-slate-800 text-[10px] uppercase text-slate-300">
-                  {wafEngine === 'nginx' ? (wafModSecAvail ? 'ModSecurity v3' : 'Nginx Fallback WAF') : 'Caddy Built-in WAF'}
+                  {wafEngine === 'nginx' ? (wafModSecAvail ? 'ModSecurity v3' : 'Nginx Fallback WAF') : (wafCorazaAvail ? 'Coraza + OWASP CRS' : 'Caddy Fallback WAF')}
                 </span>
               </span>
               <button type="button" onClick={() => setWafDomain(null)} className="text-slate-400 hover:text-white"><X className="w-4 h-4" /></button>
@@ -866,9 +868,9 @@ location ^~ /management/wp-json/ {
 
             {wafError && <div className="p-2.5 rounded bg-red-950/60 border border-red-800/60 text-red-200">{wafError}</div>}
 
-            {wafEngine === 'caddy' && (
+            {wafEngine === 'caddy' && !wafCorazaAvail && (
               <div className="p-2.5 rounded bg-amber-950/40 border border-amber-800/40 text-amber-200">
-                This site uses the Caddy engine directly. Full ModSecurity v3 + OWASP CRS v4 inspection applies to Nginx-backed sites.
+                Coraza-Caddy (<code>http.handlers.waf</code>) is not installed yet. Go to <strong>Web Firewall (WAF) → Install Coraza (Caddy)</strong> to enable full OWASP CRS v4 inspection for this site.
               </div>
             )}
 

@@ -52,7 +52,7 @@ import (
 )
 
 var (
-	Version   = "v1.0.11"
+	Version   = "v1.0.12"
 	Commit    = "dev"
 	BuildDate = "unknown"
 )
@@ -320,6 +320,7 @@ func (a *App) StartServer(jwtSecret string) {
 				r.Get("/waf/status", a.handleGetWAFStatus)
 				r.Get("/waf/events", a.handleListWAFEvents)
 				r.Post("/waf/install", a.handleInstallModSecurity)
+				r.Post("/waf/coraza/install", a.handleInstallCorazaCaddy)
 				r.Post("/waf/rules/update", a.handleUpdateOWASPCRS)
 
 				// Email Hosting (Postfix + Dovecot + Roundcube Webmail)
@@ -948,8 +949,8 @@ func (a *App) watchCaddyRoutes(ctx context.Context) {
 			raw, _ := io.ReadAll(resp.Body)
 			resp.Body.Close()
 			trimmed := strings.TrimSpace(string(raw))
-			if resp.StatusCode != http.StatusOK || !strings.HasPrefix(trimmed, "[") || trimmed == "[]" {
-				log.Printf("[Proxy] Caddy routes missing after Caddy restart/upgrade; re-syncing %d site(s) from SQLite...", activeCount)
+			if resp.StatusCode != http.StatusOK || !strings.HasPrefix(trimmed, "[") || trimmed == "[]" || !strings.Contains(trimmed, `"vxpanel_site_`) {
+				log.Printf("[Proxy] Caddy site routes missing after Caddy restart/upgrade; re-syncing %d site(s) from SQLite...", activeCount)
 				a.syncCaddyRoutes()
 				continue
 			}
@@ -1374,6 +1375,7 @@ func (a *App) handleMailDNSRecords(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) handleGetWAFStatus(w http.ResponseWriter, r *http.Request) {
 	_ = security.SyncModSecEvents(a.DB)
+	_ = security.SyncCorazaEvents(a.DB)
 	st, err := security.GetWAFStatus(a.DB)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -1416,6 +1418,42 @@ func (a *App) handleInstallModSecurity(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, map[string]string{"status": "installing", "job": jobKey})
 }
 
+func (a *App) handleInstallCorazaCaddy(w http.ResponseWriter, r *http.Request) {
+	if !security.TryAcquireWAFOp() {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "another WAF install or rule update job is already running"})
+		return
+	}
+	const jobKey = "waf-coraza-install"
+	actor := auth.ActorFromContext(r)
+	a.startBgJob(jobKey, "waf", "Installing Coraza WAF (coraza-caddy/v2) + OWASP CRS v4 for Caddy...")
+	go func() {
+		defer security.ReleaseWAFOp()
+		if err := security.InstallCorazaCaddy(); err != nil {
+			a.finishBgJob(jobKey, "failed", "Coraza-Caddy install failed: "+err.Error())
+			return
+		}
+		// Re-sync all Caddy sites so Coraza handlers activate immediately.
+		if rows, err := a.DB.Query(`SELECT domain FROM sites WHERE proxy_engine = 'caddy'`); err == nil {
+			var domains []string
+			for rows.Next() {
+				var d string
+				if rows.Scan(&d) == nil && d != "" {
+					domains = append(domains, d)
+				}
+			}
+			rows.Close()
+			for _, d := range domains {
+				if err := a.applySiteWithRules(d); err != nil {
+					log.Printf("[WAF] warning: failed to re-sync Caddy site %s after Coraza install: %v", d, err)
+				}
+			}
+		}
+		db.RecordAudit(a.DB, actor, "waf.coraza.install", "caddy", security.CorazaCaddyModule)
+		a.finishBgJob(jobKey, "running", "Coraza WAF (coraza-caddy/v2) & OWASP CRS v4 installed and active on Caddy.")
+	}()
+	writeJSON(w, http.StatusAccepted, map[string]string{"status": "installing", "job": jobKey})
+}
+
 func (a *App) handleUpdateOWASPCRS(w http.ResponseWriter, r *http.Request) {
 	if !security.TryAcquireWAFOp() {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "another WAF install or rule update job is already running"})
@@ -1453,6 +1491,7 @@ func (a *App) handleGetSiteWAF(w http.ResponseWriter, r *http.Request) {
 		"domain":           domain,
 		"proxy_engine":     engine,
 		"modsec_available": security.IsModSecAvailable(),
+		"coraza_available": security.IsCorazaAvailable(),
 		"config":           cfg,
 		"exclusions":       exclusions,
 	})
@@ -2419,6 +2458,18 @@ func (a *App) applySiteWithRules(domain string) error {
 			if err := security.WriteSiteModSecFiles(domain, wafCfg, exclusions); err != nil {
 				log.Printf("[WAF] failed to write ModSecurity files for %s: %v", domain, err)
 				cfg.ModSecAvailable = false
+			}
+		}
+	} else if (cfg.Engine == proxy.EngineCaddy || cfg.Engine == "") && security.IsCorazaAvailable() {
+		cfg.CorazaAvailable = true
+		if cfg.WAFEnabled && cfg.WAFMode != "off" {
+			exclusions, _ := security.ListWAFExclusions(a.DB, domain)
+			directives, err := security.BuildCorazaDirectives(wafCfg, exclusions)
+			if err != nil {
+				log.Printf("[WAF] failed to build Coraza directives for %s: %v", domain, err)
+				cfg.CorazaAvailable = false
+			} else {
+				cfg.WAFDirectives = directives
 			}
 		}
 	}

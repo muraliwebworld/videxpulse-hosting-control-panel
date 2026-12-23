@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Shield, ShieldAlert, ShieldCheck, Download, RefreshCw, Plus, X, AlertTriangle } from 'lucide-react';
+import { Shield, ShieldAlert, ShieldCheck, Download, RefreshCw, Plus, X, AlertTriangle, Copy, Check } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 
 interface WAFStatus {
@@ -8,12 +8,17 @@ interface WAFStatus {
   crs_installed: boolean;
   crs_version: string;
   audit_log_path: string;
+  coraza_available: boolean;
+  coraza_audit_log_path: string;
   blocked_24h: number;
   detected_24h: number;
   sites_blocking: number;
   sites_detecting: number;
   sites_off: number;
   sites_caddy_only: number;
+  caddy_sites_blocking: number;
+  caddy_sites_detecting: number;
+  caddy_sites_off: number;
 }
 
 interface WAFEvent {
@@ -37,6 +42,17 @@ export function WAFView({ onJobStarted }: { onJobStarted?: () => void }) {
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [copiedCmd, setCopiedCmd] = useState<string | null>(null);
+
+  const copyCommand = async (key: string, cmd: string) => {
+    try {
+      await navigator.clipboard.writeText(cmd);
+      setCopiedCmd(key);
+      setTimeout(() => setCopiedCmd(null), 2000);
+    } catch {
+      // clipboard API unavailable
+    }
+  };
 
   const [excludeTarget, setExcludeTarget] = useState<{ domain: string; rule_id: number; uri: string } | null>(null);
   const [excludePath, setExcludePath] = useState('');
@@ -81,6 +97,24 @@ export function WAFView({ onJobStarted }: { onJobStarted?: () => void }) {
         onJobStarted?.();
       } else {
         setError(data.error || 'Failed to start ModSecurity install');
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const triggerInstallCoraza = async () => {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiFetch('/api/v1/waf/coraza/install', { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        setNotice('Coraza WAF (coraza-caddy/v2) installation started in background. Existing Caddy sites will be re-synced automatically.');
+        onJobStarted?.();
+      } else {
+        setError(data.error || 'Failed to start Coraza-Caddy install');
       }
     } finally {
       setBusy(false);
@@ -136,19 +170,27 @@ export function WAFView({ onJobStarted }: { onJobStarted?: () => void }) {
         <div>
           <h1 className="text-xl font-semibold text-white flex items-center gap-2">
             <Shield className="w-5 h-5 text-emerald-400" />
-            <span>Web Firewall (ModSecurity v3 + OWASP CRS)</span>
+            <span>Web Firewall (Coraza-Caddy + ModSecurity v3)</span>
           </h1>
           <p className="text-xs text-slate-400 mt-1">
-            Inspects HTTP/HTTPS traffic for Nginx-backed websites against OWASP Core Rule Set v4 (and optional Atomic Basic free rules).
+            Inspects HTTP/HTTPS traffic against OWASP Core Rule Set v4 on both Caddy (Coraza) and Nginx (ModSecurity v3) websites.
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             onClick={loadData}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs"
           >
             <RefreshCw className="w-3.5 h-3.5" />
             <span>Refresh</span>
+          </button>
+          <button
+            onClick={triggerInstallCoraza}
+            disabled={busy}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg disabled:opacity-50 text-white text-xs font-medium ${status?.coraza_available ? 'bg-slate-700 hover:bg-slate-600' : 'bg-emerald-600 hover:bg-emerald-500'}`}
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>{status?.coraza_available ? 'Re-install Coraza (Caddy)' : 'Install Coraza (Caddy)'}</span>
           </button>
           {status && !status.modsec_available ? (
             <button
@@ -197,9 +239,22 @@ export function WAFView({ onJobStarted }: { onJobStarted?: () => void }) {
         </div>
       )}
 
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-3">
         <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
-          <div className="text-xs text-slate-400">Engine Status</div>
+          <div className="text-xs text-slate-400">Caddy Engine</div>
+          <div className="text-sm font-semibold mt-1 flex items-center gap-1.5">
+            {status?.coraza_available ? (
+              <><ShieldCheck className="w-4 h-4 text-emerald-400" /><span className="text-emerald-300">Coraza + CRS</span></>
+            ) : (
+              <><ShieldAlert className="w-4 h-4 text-amber-400" /><span className="text-amber-300">Fallback Rules</span></>
+            )}
+          </div>
+          <div className="text-[11px] text-slate-500 mt-1">
+            coraza-caddy/v2 (embedded CRS)
+          </div>
+        </div>
+        <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
+          <div className="text-xs text-slate-400">Nginx Engine</div>
           <div className="text-sm font-semibold mt-1 flex items-center gap-1.5">
             {status?.modsec_available ? (
               <><ShieldCheck className="w-4 h-4 text-emerald-400" /><span className="text-emerald-300">ModSecurity v3</span></>
@@ -214,7 +269,7 @@ export function WAFView({ onJobStarted }: { onJobStarted?: () => void }) {
         <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
           <div className="text-xs text-slate-400">Blocked (24h)</div>
           <div className="text-xl font-bold text-red-400 mt-1">{status?.blocked_24h ?? 0}</div>
-          <div className="text-[11px] text-slate-500 mt-1">HTTP 403 by ModSecurity</div>
+          <div className="text-[11px] text-slate-500 mt-1">HTTP 403 by WAF</div>
         </div>
         <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
           <div className="text-xs text-slate-400">Detected (24h)</div>
@@ -224,10 +279,45 @@ export function WAFView({ onJobStarted }: { onJobStarted?: () => void }) {
         <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
           <div className="text-xs text-slate-400">Sites Coverage</div>
           <div className="text-sm font-semibold text-white mt-1">
-            {status?.sites_blocking ?? 0} block · {status?.sites_detecting ?? 0} detect
+            {(status?.sites_blocking ?? 0) + (status?.caddy_sites_blocking ?? 0)} block · {(status?.sites_detecting ?? 0) + (status?.caddy_sites_detecting ?? 0)} detect
           </div>
           <div className="text-[11px] text-slate-500 mt-1">
-            {status?.sites_off ?? 0} off · {status?.sites_caddy_only ?? 0} Caddy-only
+            Caddy: {status?.sites_caddy_only ?? 0} · Nginx off: {status?.sites_off ?? 0}
+          </div>
+        </div>
+      </div>
+
+      <div className="p-3.5 rounded-xl bg-slate-900/70 border border-slate-800 text-xs text-slate-300 space-y-2">
+        <div className="flex items-start justify-between gap-2">
+          <div>
+            <p className="font-medium text-slate-200">Optional: Prevent OS upgrades from overwriting Coraza-enabled Caddy</p>
+            <p className="text-[11px] text-slate-400 mt-0.5">
+              Future <code className="text-slate-300">dnf upgrade</code> / <code className="text-slate-300">apt upgrade</code> may replace <code className="text-slate-300">/usr/bin/caddy</code> with the stock binary. You can re-run <strong>Re-install Coraza (Caddy)</strong> anytime, or pin the package manually:
+            </p>
+          </div>
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pt-0.5">
+          <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded bg-slate-950 border border-slate-800 font-mono text-[11px]">
+            <span className="text-slate-300 truncate">sudo dnf install -y python3-dnf-plugin-versionlock &amp;&amp; sudo dnf versionlock add caddy</span>
+            <button
+              type="button"
+              onClick={() => copyCommand('dnf', 'sudo dnf install -y python3-dnf-plugin-versionlock && sudo dnf versionlock add caddy')}
+              className="shrink-0 text-slate-400 hover:text-white"
+              title="Copy AlmaLinux/RHEL command"
+            >
+              {copiedCmd === 'dnf' ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+            </button>
+          </div>
+          <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded bg-slate-950 border border-slate-800 font-mono text-[11px]">
+            <span className="text-slate-300 truncate">sudo apt-mark hold caddy</span>
+            <button
+              type="button"
+              onClick={() => copyCommand('apt', 'sudo apt-mark hold caddy')}
+              className="shrink-0 text-slate-400 hover:text-white"
+              title="Copy Debian/Ubuntu command"
+            >
+              {copiedCmd === 'apt' ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+            </button>
           </div>
         </div>
       </div>

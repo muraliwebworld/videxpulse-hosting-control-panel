@@ -33,6 +33,8 @@ type SiteConfig struct {
 	WAFRuleset       string     `json:"waf_ruleset,omitempty"`  // "owasp-crs" | "atomic-basic"
 	WAFProfile       string     `json:"waf_profile,omitempty"`  // "generic" | "wordpress" | "spa-api"
 	ModSecAvailable  bool       `json:"-"`
+	CorazaAvailable  bool       `json:"-"`
+	WAFDirectives    string     `json:"-"`
 	ClientMaxBody    string     `json:"client_max_body"` // e.g. "100M" for n8n/AI
 	ProxyReadTimeout string     `json:"proxy_read_timeout,omitempty"`
 	GzipEnabled      bool       `json:"gzip_enabled,omitempty"`
