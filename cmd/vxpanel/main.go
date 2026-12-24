@@ -213,6 +213,7 @@ func (a *App) StartServer(jwtSecret string) {
 	go a.ensureDockerNetwork()
 	go a.syncCaddyRoutes()
 	go a.watchCaddyRoutes(ctx)
+	go a.watchWAFLogs(ctx)
 	go a.SSL.StartBackgroundLoop(ctx)
 	go monitor.NewWatcher(a.Events).Start(ctx)
 	if cfg, err := a.Backup.LoadConfig(); err == nil && cfg.Enabled {
@@ -319,6 +320,7 @@ func (a *App) StartServer(jwtSecret string) {
 				// ModSecurity v3 & OWASP CRS Web Firewall
 				r.Get("/waf/status", a.handleGetWAFStatus)
 				r.Get("/waf/events", a.handleListWAFEvents)
+				r.Delete("/waf/events", a.handleClearWAFEvents)
 				r.Post("/waf/install", a.handleInstallModSecurity)
 				r.Post("/waf/coraza/install", a.handleInstallCorazaCaddy)
 				r.Post("/waf/rules/update", a.handleUpdateOWASPCRS)
@@ -958,6 +960,33 @@ func (a *App) watchCaddyRoutes(ctx context.Context) {
 	}
 }
 
+func (a *App) watchWAFLogs(ctx context.Context) {
+	// Ensure logrotate rules exist on already-installed servers upon upgrade (no manual intervention).
+	if security.IsModSecAvailable() {
+		security.EnsureModSecLogrotate()
+	}
+	if security.IsCorazaAvailable() {
+		if err := security.EnsureCorazaAuditLog(); err != nil {
+			log.Printf("[WAF] warning: could not ensure Coraza audit log: %v", err)
+		}
+	}
+	// Initial sync shortly after startup so events are fresh before the UI is opened.
+	_ = security.SyncModSecEvents(a.DB)
+	_ = security.SyncCorazaEvents(a.DB)
+
+	ticker := time.NewTicker(60 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			_ = security.SyncModSecEvents(a.DB)
+			_ = security.SyncCorazaEvents(a.DB)
+		}
+	}
+}
+
 func (a *App) syncCaddyRoutes() {
 	// Wait briefly for caddy.service if both are booting together
 	time.Sleep(2 * time.Second)
@@ -1385,17 +1414,53 @@ func (a *App) handleGetWAFStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleListWAFEvents(w http.ResponseWriter, r *http.Request) {
-	// SyncModSecEvents is performed by handleGetWAFStatus, which the UI always calls in parallel
-	// alongside this endpoint; syncing here too would serialize both requests on wafSyncMu (W-19).
+	// SyncModSecEvents/SyncCorazaEvents are performed by handleGetWAFStatus, which the UI always calls
+	// in parallel alongside this endpoint; syncing here too would serialize both requests on wafSyncMu (W-19).
 	domain := r.URL.Query().Get("domain")
 	action := r.URL.Query().Get("action")
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	events, err := security.ListWAFEvents(a.DB, domain, action, limit)
+	if limit <= 0 || limit > 500 {
+		limit = 20
+	}
+	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+	if page < 1 {
+		page = 1
+	}
+	events, total, err := security.ListWAFEventsPaged(a.DB, domain, action, page, limit)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"events": events})
+	totalPages := (total + limit - 1) / limit
+	if totalPages < 1 {
+		totalPages = 1
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"events":      events,
+		"total":       total,
+		"page":        page,
+		"limit":       limit,
+		"total_pages": totalPages,
+	})
+}
+
+func (a *App) handleClearWAFEvents(w http.ResponseWriter, r *http.Request) {
+	days, _ := strconv.Atoi(r.URL.Query().Get("older_than_days"))
+	if days < 0 || days > 3650 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid older_than_days"})
+		return
+	}
+	deleted, err := security.ClearWAFEvents(a.DB, days)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	detail := fmt.Sprintf("deleted=%d all", deleted)
+	if days > 0 {
+		detail = fmt.Sprintf("deleted=%d older_than_days=%d", deleted, days)
+	}
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "waf.events.clear", "waf_events", detail)
+	writeJSON(w, http.StatusOK, map[string]any{"status": "cleared", "deleted": deleted})
 }
 
 func (a *App) handleInstallModSecurity(w http.ResponseWriter, r *http.Request) {

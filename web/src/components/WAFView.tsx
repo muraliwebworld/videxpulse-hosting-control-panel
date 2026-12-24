@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Shield, ShieldAlert, ShieldCheck, Download, RefreshCw, Plus, X, AlertTriangle, Copy, Check } from 'lucide-react';
+import { Shield, ShieldAlert, ShieldCheck, Download, RefreshCw, Plus, X, AlertTriangle, Copy, Check, Trash2, ChevronLeft, ChevronRight } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 
 interface WAFStatus {
@@ -39,6 +39,11 @@ export function WAFView({ onJobStarted }: { onJobStarted?: () => void }) {
   const [events, setEvents] = useState<WAFEvent[]>([]);
   const [domainFilter, setDomainFilter] = useState('');
   const [actionFilter, setActionFilter] = useState('');
+  const [page, setPage] = useState(1);
+  const [total, setTotal] = useState(0);
+  const [totalPages, setTotalPages] = useState(1);
+  const [clearDays, setClearDays] = useState<string>('7');
+  const pageSize = 20;
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -58,12 +63,13 @@ export function WAFView({ onJobStarted }: { onJobStarted?: () => void }) {
   const [excludePath, setExcludePath] = useState('');
   const [excludeReason, setExcludeReason] = useState('');
 
-  const loadData = async () => {
+  const loadData = async (targetPage = page) => {
     try {
       const qs = new URLSearchParams();
       if (domainFilter.trim()) qs.set('domain', domainFilter.trim());
       if (actionFilter) qs.set('action', actionFilter);
-      qs.set('limit', '100');
+      qs.set('page', String(targetPage));
+      qs.set('limit', String(pageSize));
 
       const [stRes, evRes] = await Promise.all([
         apiFetch('/api/v1/waf/status'),
@@ -75,6 +81,9 @@ export function WAFView({ onJobStarted }: { onJobStarted?: () => void }) {
       if (evRes.ok) {
         const data = await evRes.json();
         setEvents(data.events || []);
+        setTotal(data.total ?? (data.events?.length || 0));
+        setPage(data.page ?? targetPage);
+        setTotalPages(data.total_pages ?? 1);
       }
     } catch {
       setError('Failed to load Web Firewall status');
@@ -82,8 +91,29 @@ export function WAFView({ onJobStarted }: { onJobStarted?: () => void }) {
   };
 
   useEffect(() => {
-    loadData();
+    loadData(1);
   }, [actionFilter]);
+
+  const clearLogs = async () => {
+    const label = clearDays === '0' ? 'ALL WAF event logs' : `WAF event logs older than ${clearDays} day(s)`;
+    if (!window.confirm(`Clear ${label}?`)) return;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const qs = clearDays === '0' ? '' : `?older_than_days=${encodeURIComponent(clearDays)}`;
+      const res = await apiFetch(`/api/v1/waf/events${qs}`, { method: 'DELETE' });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        setNotice(`Cleared ${data.deleted ?? 0} WAF event(s).`);
+        loadData(1);
+      } else {
+        setError(data.error || 'Failed to clear WAF logs');
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const triggerInstall = async () => {
     setBusy(true);
@@ -178,7 +208,7 @@ export function WAFView({ onJobStarted }: { onJobStarted?: () => void }) {
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <button
-            onClick={loadData}
+            onClick={() => loadData(page)}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs"
           >
             <RefreshCw className="w-3.5 h-3.5" />
@@ -324,14 +354,17 @@ export function WAFView({ onJobStarted }: { onJobStarted?: () => void }) {
 
       <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden">
         <div className="p-4 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-sm font-medium text-white">Recent WAF Events</h2>
-          <div className="flex items-center gap-2 text-xs">
+          <div className="flex items-center gap-2">
+            <h2 className="text-sm font-medium text-white">Recent WAF Events</h2>
+            <span className="text-[11px] text-slate-400">({total} total · newest first)</span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 text-xs">
             <input
               value={domainFilter}
               onChange={(e) => setDomainFilter(e.target.value)}
-              onKeyDown={(e) => e.key === 'Enter' && loadData()}
+              onKeyDown={(e) => e.key === 'Enter' && loadData(1)}
               placeholder="Filter domain..."
-              className="px-2.5 py-1 rounded bg-slate-950 border border-slate-800 text-white w-44"
+              className="px-2.5 py-1 rounded bg-slate-950 border border-slate-800 text-white w-40"
             />
             <select
               value={actionFilter}
@@ -342,9 +375,29 @@ export function WAFView({ onJobStarted }: { onJobStarted?: () => void }) {
               <option value="blocked">Blocked</option>
               <option value="detected">Detected</option>
             </select>
-            <button onClick={loadData} className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200">
+            <button onClick={() => loadData(1)} className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200">
               Filter
             </button>
+            <div className="flex items-center gap-1 pl-2 border-l border-slate-800">
+              <select
+                value={clearDays}
+                onChange={(e) => setClearDays(e.target.value)}
+                className="px-2 py-1 rounded bg-slate-950 border border-slate-800 text-slate-200"
+              >
+                <option value="1">Older than 1d</option>
+                <option value="7">Older than 7d</option>
+                <option value="30">Older than 30d</option>
+                <option value="0">All logs</option>
+              </select>
+              <button
+                onClick={clearLogs}
+                disabled={busy}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-red-950/70 hover:bg-red-900/80 border border-red-800/50 text-red-200 disabled:opacity-50"
+              >
+                <Trash2 className="w-3 h-3" />
+                <span>Clear</span>
+              </button>
+            </div>
           </div>
         </div>
 
@@ -352,6 +405,7 @@ export function WAFView({ onJobStarted }: { onJobStarted?: () => void }) {
           <table className="w-full text-left text-xs">
             <thead className="bg-slate-950/60 text-slate-400">
               <tr>
+                <th className="py-2.5 px-3">Time (UTC)</th>
                 <th className="py-2.5 px-3">Action</th>
                 <th className="py-2.5 px-3">Domain</th>
                 <th className="py-2.5 px-3">Client IP</th>
@@ -364,13 +418,14 @@ export function WAFView({ onJobStarted }: { onJobStarted?: () => void }) {
             <tbody className="divide-y divide-slate-800/70">
               {events.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="py-8 text-center text-slate-500">
-                    No ModSecurity events recorded yet. Audit log: <code className="text-slate-400">{status?.audit_log_path || '/var/log/nginx/modsec_audit.log'}</code>
+                  <td colSpan={8} className="py-8 text-center text-slate-500">
+                    No WAF events recorded for this filter. Audit logs: <code className="text-slate-400">{status?.coraza_audit_log_path || '/var/log/caddy/coraza_audit.log'}</code> · <code className="text-slate-400">{status?.audit_log_path || '/var/log/nginx/modsec_audit.log'}</code>
                   </td>
                 </tr>
               ) : (
                 events.map((ev) => (
                   <tr key={ev.id} className="hover:bg-slate-800/40">
+                    <td className="py-2.5 px-3 font-mono text-[11px] text-slate-400 whitespace-nowrap">{ev.created_at || '-'}</td>
                     <td className="py-2.5 px-3">
                       <span className={`px-2 py-0.5 rounded text-[11px] font-medium ${ev.action === 'blocked' ? 'bg-red-950 text-red-300 border border-red-800/60' : 'bg-amber-950 text-amber-300 border border-amber-800/60'}`}>
                         {ev.action}
@@ -403,6 +458,30 @@ export function WAFView({ onJobStarted }: { onJobStarted?: () => void }) {
               )}
             </tbody>
           </table>
+        </div>
+
+        <div className="px-4 py-3 border-t border-slate-800 flex items-center justify-between text-xs text-slate-400">
+          <span>
+            Showing page <strong className="text-white">{page}</strong> of <strong className="text-white">{totalPages}</strong> ({pageSize} per page)
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => loadData(Math.max(1, page - 1))}
+              disabled={page <= 1}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 disabled:opacity-40"
+            >
+              <ChevronLeft className="w-3.5 h-3.5" />
+              <span>Prev</span>
+            </button>
+            <button
+              onClick={() => loadData(Math.min(totalPages, page + 1))}
+              disabled={page >= totalPages}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 disabled:opacity-40"
+            >
+              <span>Next</span>
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
         </div>
       </div>
 

@@ -387,6 +387,8 @@ func BuildCorazaDirectives(cfg WAFConfig, exclusions []WAFExclusion) (string, er
 }
 
 // SyncCorazaEvents incrementally parses new JSON lines from the Coraza Caddy audit log into SQLite.
+// Uses coraza_audit_v3_offset so hosts upgraded from earlier parsers automatically re-ingest
+// the latest 512 KB using the real Coraza v3 top-level messages[] / error_message format.
 func SyncCorazaEvents(db *sql.DB) error {
-	return syncAuditLogFile(db, CorazaAuditLog, "coraza_audit_offset")
+	return syncAuditLogFile(db, CorazaAuditLog, "coraza_audit_v3_offset")
 }

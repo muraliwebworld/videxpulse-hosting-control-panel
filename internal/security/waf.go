@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -28,7 +29,8 @@ const (
 	ModSecDir       = "/etc/nginx/modsec"
 	ModSecAuditLog  = "/var/log/nginx/modsec_audit.log"
 	ModSecModuleSo  = "/usr/lib/nginx/modules/ngx_http_modsecurity_module.so"
-	ModSecEnableCfg = "/etc/nginx/modules-enabled/50-mod-http-modsecurity.conf"
+	ModSecEnableCfg     = "/etc/nginx/modules-enabled/50-mod-http-modsecurity.conf"
+	modsecLogrotatePath = "/etc/logrotate.d/vxpanel-modsec"
 	OWASPCRSVersion = "4.14.0"
 	OWASPCRSURL     = "https://github.com/coreruleset/coreruleset/archive/refs/tags/v4.14.0.tar.gz"
 	maxCRSBytes     = 50 * 1024 * 1024 // 50 MB hard cap on extracted ruleset
@@ -39,6 +41,9 @@ var (
 	wafSyncMu        sync.Mutex
 	wafPathPrefixRe  = regexp.MustCompile(`^/[A-Za-z0-9._/\-]*$`)
 	wafSafeCommentRe = regexp.MustCompile(`[\r\n]`)
+	corazaRuleIDRe   = regexp.MustCompile(`\[id "(\d+)"\]`)
+	corazaMsgRe      = regexp.MustCompile(`\[msg "([^"]*)"\]`)
+	corazaSeverityRe = regexp.MustCompile(`\[severity "([^"]*)"\]`)
 	validWAFModes    = map[string]bool{"off": true, "detect": true, "block": true}
 	validWAFRulesets = map[string]bool{"owasp-crs": true}
 	validWAFProfiles = map[string]bool{"generic": true, "wordpress": true, "spa-api": true}
@@ -447,7 +452,37 @@ SecRule REQUEST_HEADERS:Content-Type "@contains application/json" "id:1000601,ph
 			}
 		}
 	}
+	EnsureModSecLogrotate()
 	return nil
+}
+
+// EnsureModSecLogrotate writes a copytruncate logrotate rule so OS log rotation does not
+// rename modsec_audit.log out from under libmodsecurity3 (which ignores USR1/reload).
+func EnsureModSecLogrotate() {
+	if _, err := os.Stat("/etc/logrotate.d"); err != nil {
+		return
+	}
+	if _, err := os.Stat(modsecLogrotatePath); err == nil {
+		return
+	}
+	logUser := "www-data"
+	if _, err := user.Lookup("nginx"); err == nil {
+		logUser = "nginx"
+	}
+	logrotate := `# Managed by VidexPulse - ModSecurity v3 audit log rotation
+# copytruncate is required because libmodsecurity3 does not reopen SecAuditLog on nginx reload/USR1.
+` + ModSecAuditLog + ` {
+    daily
+    rotate 14
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+    create 0640 ` + logUser + ` root
+}
+`
+	_ = writeFileAtomic(modsecLogrotatePath, []byte(logrotate), 0644)
 }
 
 // InstallModSecurity installs libmodsecurity3, the Nginx connector (where packaged), base configs, and OWASP CRS v4.
@@ -738,25 +773,32 @@ func syncAuditLogFile(db *sql.DB, logPath, offsetKey string) error {
 	}
 
 	type rawMsg struct {
-		Message string `json:"message"`
-		Details struct {
-			RuleID   string `json:"ruleId"`
-			Severity string `json:"severity"`
+		Message      string `json:"message"`
+		ErrorMessage string `json:"error_message"`
+		Details      struct {
+			RuleID   any `json:"ruleId"`
+			Severity any `json:"severity"`
 		} `json:"details"`
 	}
 	type rawEntry struct {
 		Transaction struct {
-			ClientIP string `json:"client_ip"`
-			Request  struct {
-				Method  string            `json:"method"`
-				URI     string            `json:"uri"`
-				Headers map[string]string `json:"headers"`
+			Timestamp string `json:"timestamp"`
+			ClientIP  string `json:"client_ip"`
+			ServerID  string `json:"server_id"`
+			Request   struct {
+				Method  string         `json:"method"`
+				URI     string         `json:"uri"`
+				Headers map[string]any `json:"headers"`
 			} `json:"request"`
 			Response struct {
 				HTTPCode int `json:"http_code"`
+				Status   int `json:"status"`
 			} `json:"response"`
-			Messages []rawMsg `json:"messages"`
+			IsInterrupted bool     `json:"is_interrupted"`
+			Messages      []rawMsg `json:"messages"`
 		} `json:"transaction"`
+		// Coraza v3 emits messages at the top level rather than inside transaction.
+		Messages []rawMsg `json:"messages"`
 	}
 
 	tx, err := db.Begin()
@@ -776,28 +818,76 @@ func syncAuditLogFile(db *sql.DB, logPath, offsetKey string) error {
 		if err := json.Unmarshal([]byte(line), &e); err != nil {
 			continue
 		}
-		if len(e.Transaction.Messages) == 0 {
+		msgs := e.Transaction.Messages
+		if len(msgs) == 0 {
+			msgs = e.Messages
+		}
+		if len(msgs) == 0 {
 			continue
 		}
-		msg := e.Transaction.Messages[0]
-		ruleID, _ := strconv.Atoi(msg.Details.RuleID)
+		msg := msgs[0]
+		ruleID := parseAnyInt(msg.Details.RuleID)
+		severity := parseAnyString(msg.Details.Severity)
+		messageText := strings.TrimSpace(msg.Message)
+		if msg.ErrorMessage != "" {
+			if ruleID == 0 {
+				if m := corazaRuleIDRe.FindStringSubmatch(msg.ErrorMessage); len(m) == 2 {
+					ruleID, _ = strconv.Atoi(m[1])
+				}
+			}
+			if messageText == "" {
+				if m := corazaMsgRe.FindStringSubmatch(msg.ErrorMessage); len(m) == 2 {
+					messageText = strings.TrimSpace(m[1])
+				} else {
+					messageText = strings.TrimSpace(msg.ErrorMessage)
+				}
+			}
+			if severity == "" {
+				if m := corazaSeverityRe.FindStringSubmatch(msg.ErrorMessage); len(m) == 2 {
+					severity = strings.TrimSpace(m[1])
+				}
+			}
+		}
+		httpStatus := e.Transaction.Response.HTTPCode
+		if httpStatus == 0 {
+			httpStatus = e.Transaction.Response.Status
+		}
 		action := "detected"
-		if e.Transaction.Response.HTTPCode == 403 {
+		if httpStatus == 403 || e.Transaction.IsInterrupted {
 			action = "blocked"
 		}
-		host := e.Transaction.Request.Headers["Host"]
+		host := headerFirstValue(e.Transaction.Request.Headers, "Host", "host")
 		if host == "" {
-			host = e.Transaction.Request.Headers["host"]
+			host = strings.TrimSpace(e.Transaction.ServerID)
 		}
+		createdAt := normalizeAuditTimestamp(e.Transaction.Timestamp)
+		if createdAt != "" {
+			if _, err := tx.Exec(
+				`INSERT INTO waf_events (domain, client_ip, method, uri, rule_id, message, severity, action, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				host, e.Transaction.ClientIP, e.Transaction.Request.Method, e.Transaction.Request.URI, ruleID, messageText, severity, action, createdAt,
+			); err != nil {
+				return err
+			}
+		} else {
+			if _, err := tx.Exec(
+				`INSERT INTO waf_events (domain, client_ip, method, uri, rule_id, message, severity, action) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+				host, e.Transaction.ClientIP, e.Transaction.Request.Method, e.Transaction.Request.URI, ruleID, messageText, severity, action,
+			); err != nil {
+				return err
+			}
+		}
+	}
+	// Save current offset atomically with inserts so each audit entry is ingested exactly once.
+	// If scanner stopped early (e.g. a single line exceeded 1 MB), jump to EOF so ingestion never stalls permanently.
+	if err := scanner.Err(); err != nil {
+		log.Printf("[WAF] warning: audit log scan stopped early on %s: %v (advancing offset to %d)", logPath, err, info.Size())
 		if _, err := tx.Exec(
-			`INSERT INTO waf_events (domain, client_ip, method, uri, rule_id, message, severity, action) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			host, e.Transaction.ClientIP, e.Transaction.Request.Method, e.Transaction.Request.URI, ruleID, msg.Message, msg.Details.Severity, action,
+			`INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+			offsetKey, strconv.FormatInt(info.Size(), 10),
 		); err != nil {
 			return err
 		}
-	}
-	// Save current offset atomically with inserts so each audit entry is ingested exactly once
-	if cur, sErr := f.Seek(0, io.SeekCurrent); sErr == nil {
+	} else if cur, sErr := f.Seek(0, io.SeekCurrent); sErr == nil {
 		if _, err := tx.Exec(
 			`INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
 			offsetKey, strconv.FormatInt(cur, 10),
@@ -810,26 +900,106 @@ func syncAuditLogFile(db *sql.DB, logPath, offsetKey string) error {
 	return tx.Commit()
 }
 
-func ListWAFEvents(db *sql.DB, domain, action string, limit int) ([]WAFEvent, error) {
-	if limit <= 0 || limit > 500 {
-		limit = 100
+func headerFirstValue(headers map[string]any, keys ...string) string {
+	for _, k := range keys {
+		raw, ok := headers[k]
+		if !ok || raw == nil {
+			continue
+		}
+		switch v := raw.(type) {
+		case string:
+			if s := strings.TrimSpace(v); s != "" {
+				return s
+			}
+		case []any:
+			for _, item := range v {
+				if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+					return strings.TrimSpace(s)
+				}
+			}
+		}
 	}
-	query := `SELECT id, domain, client_ip, method, uri, rule_id, message, severity, action, created_at FROM waf_events WHERE 1=1`
+	return ""
+}
+
+func parseAnyInt(v any) int {
+	switch x := v.(type) {
+	case float64:
+		return int(x)
+	case int:
+		return x
+	case string:
+		n, _ := strconv.Atoi(strings.TrimSpace(x))
+		return n
+	default:
+		return 0
+	}
+}
+
+func parseAnyString(v any) string {
+	switch x := v.(type) {
+	case string:
+		return strings.TrimSpace(x)
+	case float64:
+		return strconv.Itoa(int(x))
+	case int:
+		return strconv.Itoa(x)
+	default:
+		return ""
+	}
+}
+
+func normalizeAuditTimestamp(ts string) string {
+	s := strings.TrimSpace(ts)
+	if s == "" {
+		return ""
+	}
+	// Coraza uses "2026/12/24 11:59:26"
+	if t, err := time.Parse("2006/01/02 15:04:05", s); err == nil {
+		return t.UTC().Format("2006-01-02 15:04:05")
+	}
+	// Standard SQLite UTC format
+	if t, err := time.Parse("2006-01-02 15:04:05", s); err == nil {
+		return t.UTC().Format("2006-01-02 15:04:05")
+	}
+	return ""
+}
+
+func ListWAFEvents(db *sql.DB, domain, action string, limit int) ([]WAFEvent, error) {
+	events, _, err := ListWAFEventsPaged(db, domain, action, 1, limit)
+	return events, err
+}
+
+func ListWAFEventsPaged(db *sql.DB, domain, action string, page, limit int) ([]WAFEvent, int, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 20
+	}
+	if page < 1 {
+		page = 1
+	}
+	where := ` WHERE 1=1`
 	args := []any{}
 	if strings.TrimSpace(domain) != "" {
-		query += ` AND domain = ?`
+		where += ` AND domain = ?`
 		args = append(args, strings.TrimSpace(domain))
 	}
 	if action == "blocked" || action == "detected" {
-		query += ` AND action = ?`
+		where += ` AND action = ?`
 		args = append(args, action)
 	}
-	query += ` ORDER BY id DESC LIMIT ?`
-	args = append(args, limit)
 
-	rows, err := db.Query(query, args...)
+	var total int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM waf_events`+where, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+
+	offset := (page - 1) * limit
+	query := `SELECT id, domain, client_ip, method, uri, rule_id, message, severity, action, created_at FROM waf_events` + where + ` ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`
+	queryArgs := append(append([]any{}, args...), limit, offset)
+
+	rows, err := db.Query(query, queryArgs...)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer rows.Close()
 	out := make([]WAFEvent, 0)
@@ -839,7 +1009,23 @@ func ListWAFEvents(db *sql.DB, domain, action string, limit int) ([]WAFEvent, er
 			out = append(out, ev)
 		}
 	}
-	return out, nil
+	return out, total, nil
+}
+
+// ClearWAFEvents deletes all WAF events or only those older than olderThanDays (> 0).
+func ClearWAFEvents(db *sql.DB, olderThanDays int) (int64, error) {
+	var res sql.Result
+	var err error
+	if olderThanDays > 0 {
+		res, err = db.Exec(`DELETE FROM waf_events WHERE created_at < datetime('now', ?)`, fmt.Sprintf("-%d days", olderThanDays))
+	} else {
+		res, err = db.Exec(`DELETE FROM waf_events`)
+	}
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
 }
 
 func GetWAFStatus(db *sql.DB) (WAFStatus, error) {
