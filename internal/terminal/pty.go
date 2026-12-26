@@ -91,8 +91,6 @@ func (h *Handler) ServeWS(w http.ResponseWriter, r *http.Request) {
 		rawToken = strings.TrimSpace(c.Value)
 	} else if authHdr := r.Header.Get("Authorization"); strings.HasPrefix(authHdr, "Bearer ") {
 		rawToken = strings.TrimSpace(strings.TrimPrefix(authHdr, "Bearer "))
-	} else {
-		rawToken = strings.TrimSpace(r.URL.Query().Get("token"))
 	}
 	if rawToken == "" {
 		http.Error(w, "missing authentication token", http.StatusUnauthorized)
@@ -127,6 +125,7 @@ func (h *Handler) ServeWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.Close()
+	conn.SetReadLimit(64 * 1024)
 
 	shell := "/bin/bash"
 	if _, err := os.Stat(shell); err != nil {

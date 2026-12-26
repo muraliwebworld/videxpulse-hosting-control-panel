@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -81,34 +82,39 @@ func checkCaddyHasCoraza(binPath string) bool {
 	return false
 }
 
-// EnsureCorazaAuditLog creates /var/log/caddy, the Coraza JSON audit log file, and logrotate rules.
+// EnsureCorazaAuditLog creates /var/log/caddy (owned by root:caddy 0750), the Coraza JSON
+// audit log file (opened with O_NOFOLLOW + f.Chown to eliminate symlink TOCTOU), and logrotate rules.
 func EnsureCorazaAuditLog() error {
 	logDir := filepath.Dir(CorazaAuditLog)
 	if err := os.MkdirAll(logDir, 0750); err != nil {
 		return fmt.Errorf("create caddy log dir: %w", err)
 	}
-	// Check for symlink before opening to avoid following an attacker-planted symlink (C-04).
-	if lst, err := os.Lstat(CorazaAuditLog); err == nil && lst.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("refusing to open coraza audit log: %s is a symlink", CorazaAuditLog)
-	}
-	f, err := os.OpenFile(CorazaAuditLog, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0640)
+	f, err := os.OpenFile(CorazaAuditLog, os.O_CREATE|os.O_APPEND|os.O_WRONLY|syscall.O_NOFOLLOW, 0640)
 	if err != nil {
 		return fmt.Errorf("create coraza audit log: %w", err)
 	}
-	_ = f.Close()
+	fi, statErr := f.Stat()
+	if statErr != nil || !fi.Mode().IsRegular() {
+		_ = f.Close()
+		return fmt.Errorf("refusing to use non-regular coraza audit log %s", CorazaAuditLog)
+	}
 
-	// Best-effort ownership transfer to the unprivileged caddy user so Caddy can append JSON audit entries.
+	// Keep parent directory owned by root:caddy (0750) so unprivileged caddy cannot unlink/plant symlinks,
+	// while transferring ownership of the open log file descriptor to caddy:caddy via f.Chown.
 	if u, err := user.Lookup("caddy"); err == nil {
 		uid, uErr := strconv.Atoi(u.Uid)
 		gid, gErr := strconv.Atoi(u.Gid)
 		if uErr == nil && gErr == nil {
-			_ = os.Chown(logDir, uid, gid)
-			_ = os.Chown(CorazaAuditLog, uid, gid)
+			_ = os.Chown(logDir, 0, gid)
+			_ = os.Chmod(logDir, 0750)
+			_ = f.Chown(uid, gid)
 		}
 	}
+	_ = f.Close()
 
 	logrotate := `# Managed by VidexPulse - Coraza Caddy WAF audit log rotation
 ` + CorazaAuditLog + ` {
+    su root caddy
     daily
     rotate 14
     compress
@@ -337,7 +343,11 @@ func BuildCorazaDirectives(cfg WAFConfig, exclusions []WAFExclusion) (string, er
 	b.WriteString("SecRequestBodyAccess On\n")
 	b.WriteString("SecRequestBodyLimit 13107200\n")
 	b.WriteString("SecRequestBodyNoFilesLimit 131072\n")
-	b.WriteString("SecRequestBodyLimitAction ProcessPartial\n")
+	bodyLimitAction := "ProcessPartial"
+	if cfg.Mode == "block" {
+		bodyLimitAction = "Reject"
+	}
+	b.WriteString("SecRequestBodyLimitAction " + bodyLimitAction + "\n")
 	b.WriteString("SecResponseBodyAccess Off\n")
 	b.WriteString("SecAuditEngine RelevantOnly\n")
 	// Go RE2 (used by Coraza) does not support PCRE negative lookahead (?!04).

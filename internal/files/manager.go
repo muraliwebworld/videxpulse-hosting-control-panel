@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -90,6 +91,10 @@ func (m *Manager) resolveSafePath(rawPath string, mustExist bool) (string, error
 			return "", fmt.Errorf("parent directory invalid: %w", err)
 		}
 		resolved = filepath.Join(parentResolved, filepath.Base(cleanTarget))
+		// Reject pre-existing symlinks at the leaf path so O_CREATE|O_WRONLY cannot overwrite outside AllowedRoots.
+		if lst, lErr := os.Lstat(resolved); lErr == nil && lst.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("access denied: target path is a symlink")
+		}
 	}
 
 	for _, root := range m.AllowedRoots {
@@ -290,6 +295,10 @@ func unzipArchive(zipPath, destDir string) (int, error) {
 	defer zr.Close()
 
 	cleanDest := filepath.Clean(destDir)
+	resolvedDest, err := filepath.EvalSymlinks(cleanDest)
+	if err != nil {
+		resolvedDest = cleanDest
+	}
 	count := 0
 	var totalBytes int64
 	const maxExtractedFiles = 100000
@@ -301,19 +310,27 @@ func unzipArchive(zipPath, destDir string) (int, error) {
 		if count >= maxExtractedFiles {
 			return count, fmt.Errorf("zip archive exceeds max entry limit (%d files)", maxExtractedFiles)
 		}
-		targetPath := filepath.Clean(filepath.Join(cleanDest, f.Name))
-		rel, rErr := filepath.Rel(cleanDest, targetPath)
+		targetPath := filepath.Clean(filepath.Join(resolvedDest, f.Name))
+		rel, rErr := filepath.Rel(resolvedDest, targetPath)
 		if rErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			return count, fmt.Errorf("illegal path in zip: %s", f.Name)
 		}
 		if f.FileInfo().IsDir() {
+			count++ // Count directory entries to prevent inode-exhaustion zip bombs
 			if err := os.MkdirAll(targetPath, 0755); err != nil {
 				return count, err
 			}
 			continue
 		}
-		if err := os.MkdirAll(filepath.Dir(targetPath), 0755); err != nil {
+		parentDir := filepath.Dir(targetPath)
+		if err := os.MkdirAll(parentDir, 0755); err != nil {
 			return count, err
+		}
+		if resolvedParent, pErr := filepath.EvalSymlinks(parentDir); pErr == nil {
+			pRel, prErr := filepath.Rel(resolvedDest, resolvedParent)
+			if prErr != nil || pRel == ".." || strings.HasPrefix(pRel, ".."+string(filepath.Separator)) {
+				return count, fmt.Errorf("zip parent symlink escapes destination: %s", f.Name)
+			}
 		}
 		rc, err := f.Open()
 		if err != nil {
@@ -323,7 +340,7 @@ func unzipArchive(zipPath, destDir string) (int, error) {
 		if perm == 0 {
 			perm = 0644
 		}
-		outFile, err := os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
+		outFile, err := os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC|syscall.O_NOFOLLOW, perm)
 		if err != nil {
 			_ = rc.Close()
 			return count, err

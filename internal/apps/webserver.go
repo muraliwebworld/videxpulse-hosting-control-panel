@@ -5,7 +5,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
+)
+
+var (
+	validNginxSizeRe = regexp.MustCompile(`^[1-9][0-9]{0,5}[kKmMgG]?$`)
+	validPHPSizeRe   = regexp.MustCompile(`^[1-9][0-9]{0,5}[KMG]?$`)
+	validPHPMemoryRe = regexp.MustCompile(`^(-1|[1-9][0-9]{0,5}[KMG]?)$`)
 )
 
 type WebServerSettings struct {
@@ -60,6 +67,25 @@ func ApplyWebServerSettings(s WebServerSettings) error {
 	}
 	if s.PHPMaxExecutionTime <= 0 {
 		s.PHPMaxExecutionTime = 120
+	}
+	// Strict validation prevents Nginx / php.ini directive injection via size fields.
+	if !validNginxSizeRe.MatchString(s.NginxClientMaxBody) {
+		return fmt.Errorf("invalid nginx_client_max_body %q (e.g. 100M)", s.NginxClientMaxBody)
+	}
+	if s.NginxKeepaliveTimeout < 5 || s.NginxKeepaliveTimeout > 600 {
+		return fmt.Errorf("nginx_keepalive_timeout must be between 5 and 600")
+	}
+	if !validPHPSizeRe.MatchString(s.PHPMaxUpload) {
+		return fmt.Errorf("invalid php_max_upload %q (e.g. 64M)", s.PHPMaxUpload)
+	}
+	if !validPHPSizeRe.MatchString(s.PHPPostMaxSize) {
+		return fmt.Errorf("invalid php_post_max_size %q (e.g. 64M)", s.PHPPostMaxSize)
+	}
+	if !validPHPMemoryRe.MatchString(s.PHPMemoryLimit) {
+		return fmt.Errorf("invalid php_memory_limit %q (e.g. 256M)", s.PHPMemoryLimit)
+	}
+	if s.PHPMaxExecutionTime < 10 || s.PHPMaxExecutionTime > 3600 {
+		return fmt.Errorf("php_max_execution_time must be between 10 and 3600")
 	}
 
 	// Apply Nginx global tuning if Nginx is installed

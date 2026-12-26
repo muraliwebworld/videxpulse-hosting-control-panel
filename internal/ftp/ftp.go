@@ -12,7 +12,15 @@ import (
 	"strings"
 )
 
-var validUserRe = regexp.MustCompile(`^[a-z][a-z0-9_-]{2,24}$`)
+var (
+	validUserRe      = regexp.MustCompile(`^[a-z][a-z0-9_-]{2,24}$`)
+	reservedOSUsers  = map[string]bool{
+		"root": true, "admin": true, "ubuntu": true, "debian": true, "centos": true,
+		"almalinux": true, "rocky": true, "ec2-user": true, "www-data": true, "nginx": true,
+		"caddy": true, "postgres": true, "mysql": true, "mariadb": true, "dovecot": true,
+		"postfix": true, "vmail": true, "vxpanel-app": true, "sshd": true, "nobody": true,
+	}
+)
 
 type FTPUser struct {
 	ID        int    `json:"id"`
@@ -125,6 +133,17 @@ func sanitizeHomeDir(homeDir string) (string, error) {
 			return "", fmt.Errorf("home_dir must be a per-user subdirectory, not the shared root %s", p)
 		}
 		if strings.HasPrefix(clean, p+"/") {
+			// Resolve existing parent symlinks so a symlink cannot escape allowed roots.
+			parent := filepath.Dir(clean)
+			if resolvedParent, err := filepath.EvalSymlinks(parent); err == nil {
+				resolvedPrefix, pErr := filepath.EvalSymlinks(p)
+				if pErr != nil {
+					resolvedPrefix = p
+				}
+				if resolvedParent != resolvedPrefix && !strings.HasPrefix(resolvedParent, resolvedPrefix+"/") {
+					return "", fmt.Errorf("home_dir parent symlink escapes %s", p)
+				}
+			}
 			return clean, nil
 		}
 	}
@@ -149,6 +168,9 @@ func ValidateCreateUser(username, password, homeDir string) (string, string, err
 	cleanUser := strings.ToLower(strings.TrimSpace(username))
 	if !validUserRe.MatchString(cleanUser) {
 		return "", "", fmt.Errorf("username must be 3-25 lowercase letters, digits, _ or -")
+	}
+	if reservedOSUsers[cleanUser] {
+		return "", "", fmt.Errorf("username %q is reserved and cannot be used for FTP", cleanUser)
 	}
 	if err := validateFTPPassword(password); err != nil {
 		return "", "", err
@@ -186,13 +208,12 @@ func (m *Manager) CreateUser(username, password, homeDir, stackName string) (*FT
 		nologin = "/sbin/nologin"
 	}
 
-	// Create OS user if not already present
-	if err := exec.Command("id", cleanUser).Run(); err != nil {
-		if out, uErr := exec.Command("useradd", "-d", cleanHome, "-s", nologin, cleanUser).CombinedOutput(); uErr != nil {
-			return nil, fmt.Errorf("useradd failed: %s", string(out))
-		}
-	} else {
-		_, _ = exec.Command("usermod", "-d", cleanHome, cleanUser).CombinedOutput()
+	// Never hijack or overwrite passwords of pre-existing OS/SSH accounts.
+	if _, lookupErr := user.Lookup(cleanUser); lookupErr == nil {
+		return nil, fmt.Errorf("OS user %q already exists; choose a unique FTP username", cleanUser)
+	}
+	if out, uErr := exec.Command("useradd", "-d", cleanHome, "-s", nologin, cleanUser).CombinedOutput(); uErr != nil {
+		return nil, fmt.Errorf("useradd failed: %s", string(out))
 	}
 
 	if err := setOSPassword(cleanUser, password); err != nil {
@@ -243,7 +264,13 @@ func (m *Manager) DeleteUser(id int) error {
 	if err := m.DB.QueryRow(`SELECT username FROM ftp_users WHERE id = ?`, id).Scan(&username); err != nil {
 		return fmt.Errorf("ftp user not found")
 	}
-	_, _ = exec.Command("userdel", username).CombinedOutput()
+	if !reservedOSUsers[strings.ToLower(username)] {
+		if u, uErr := user.Lookup(username); uErr == nil {
+			if uid, pErr := strconv.Atoi(u.Uid); pErr == nil && uid >= 1000 {
+				_, _ = exec.Command("userdel", username).CombinedOutput()
+			}
+		}
+	}
 	_, err := m.DB.Exec(`DELETE FROM ftp_users WHERE id = ?`, id)
 	return err
 }

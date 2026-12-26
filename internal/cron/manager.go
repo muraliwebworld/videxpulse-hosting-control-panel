@@ -1,6 +1,7 @@
 package cron
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"os"
@@ -130,11 +131,26 @@ func (m *Manager) Delete(id int) error {
 }
 
 func (m *Manager) RunNow(id int) (string, error) {
-	var command string
-	if err := m.DB.QueryRow(`SELECT command FROM cron_jobs WHERE id = ?`, id).Scan(&command); err != nil {
+	var command, runAs string
+	if err := m.DB.QueryRow(`SELECT command, COALESCE(NULLIF(run_as, ''), 'root') FROM cron_jobs WHERE id = ?`, id).Scan(&command, &runAs); err != nil {
 		return "", fmt.Errorf("cron job not found")
 	}
-	out, err := exec.Command("/bin/bash", "-c", command).CombinedOutput()
+	if !validCronUserRe.MatchString(runAs) {
+		return "", fmt.Errorf("invalid run_as user %q", runAs)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	var cmd *exec.Cmd
+	if runAs != "root" {
+		if ruPath, err := exec.LookPath("runuser"); err == nil {
+			cmd = exec.CommandContext(ctx, ruPath, "-u", runAs, "--", "/bin/bash", "-c", command)
+		} else {
+			cmd = exec.CommandContext(ctx, "su", "-s", "/bin/bash", runAs, "-c", command)
+		}
+	} else {
+		cmd = exec.CommandContext(ctx, "/bin/bash", "-c", command)
+	}
+	out, err := cmd.CombinedOutput()
 	now := time.Now().UTC().Format(time.RFC3339)
 	status := "success"
 	if err != nil {

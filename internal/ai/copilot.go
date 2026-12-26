@@ -39,8 +39,14 @@ type CoPilot struct {
 
 func NewCoPilot(mcp *MCPServer) *CoPilot {
 	return &CoPilot{
-		MCP:    mcp,
-		Client: &http.Client{Timeout: 60 * time.Second},
+		MCP: mcp,
+		Client: &http.Client{
+			Timeout: 60 * time.Second,
+			// Disable HTTP redirects so an LLM endpoint cannot redirect Authorization headers to internal hosts.
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 	}
 }
 

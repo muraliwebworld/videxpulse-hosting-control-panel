@@ -693,9 +693,12 @@ if ! ls /etc/apt/sources.list.d/*sury* >/dev/null 2>&1 && ! dpkg -s debsuryorg-r
   apt-get update -y
   apt-get install -y software-properties-common ca-certificates lsb-release curl
   apt-get install -y debsuryorg-repository-php || {
-    curl -sSLo /tmp/debsuryorg-archive-keyring.deb https://packages.sury.org/debsuryorg-archive-keyring.deb
-    dpkg -i /tmp/debsuryorg-archive-keyring.deb
-    rm -f /tmp/debsuryorg-archive-keyring.deb
+    TMP_SURY_DIR="$(mktemp -d)"
+    chmod 700 "$TMP_SURY_DIR"
+    trap 'rm -rf "$TMP_SURY_DIR"' EXIT
+    curl --proto '=https' --tlsv1.2 -fsSLo "$TMP_SURY_DIR/debsuryorg-archive-keyring.deb" https://packages.sury.org/debsuryorg-archive-keyring.deb
+    dpkg -i "$TMP_SURY_DIR/debsuryorg-archive-keyring.deb"
+    rm -rf "$TMP_SURY_DIR"
     echo "deb [signed-by=/usr/share/keyrings/debsuryorg-archive-keyring.gpg] https://packages.sury.org/php/ $(lsb_release -sc) main" > /etc/apt/sources.list.d/php.list
   }
   add-apt-repository -y --remove ppa:ondrej/php >/dev/null 2>&1 || true

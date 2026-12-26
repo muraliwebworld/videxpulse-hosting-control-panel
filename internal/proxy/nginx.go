@@ -8,13 +8,21 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"text/template"
 )
 
-var safeDomainFileRe = regexp.MustCompile(`[^a-z0-9._\-]`)
+var (
+	safeDomainFileRe  = regexp.MustCompile(`[^a-z0-9._\-]`)
+	validNginxBodyRe  = regexp.MustCompile(`^[1-9][0-9]{0,5}[kKmMgG]?$`)
+	validNginxTimeRe  = regexp.MustCompile(`^[1-9][0-9]{0,4}[smh]?$`)
+	validNginxIndexRe = regexp.MustCompile(`^[a-zA-Z0-9._\-\s]+$`)
+	validRulePathRe   = regexp.MustCompile(`^/[A-Za-z0-9._/\-~%]+$`)
+)
 
 type NginxDriver struct {
 	SitesDir string
+	mu       sync.Mutex
 }
 
 func NewNginxDriver(sitesDir string) *NginxDriver {
@@ -114,15 +122,46 @@ server {
 `
 
 func renderNginxVhost(cfg SiteConfig) (string, error) {
+	if strings.ContainsAny(cfg.Domain, " \t\r\n;{}#\"'") {
+		return "", fmt.Errorf("invalid nginx domain %q", cfg.Domain)
+	}
+	if strings.ContainsAny(cfg.UpstreamTarget, " \t\r\n;{}#\"'") {
+		return "", fmt.Errorf("invalid nginx upstream %q", cfg.UpstreamTarget)
+	}
+	clientMaxBody := strings.TrimSpace(cfg.ClientMaxBody)
+	if clientMaxBody == "" {
+		clientMaxBody = "100M"
+	}
+	if !validNginxBodyRe.MatchString(clientMaxBody) {
+		return "", fmt.Errorf("invalid client_max_body %q", clientMaxBody)
+	}
+	readTimeout := strings.TrimSpace(cfg.ProxyReadTimeout)
+	if readTimeout == "" {
+		readTimeout = "300s"
+	}
+	if !validNginxTimeRe.MatchString(readTimeout) {
+		return "", fmt.Errorf("invalid proxy_read_timeout %q", readTimeout)
+	}
+	if idx := strings.TrimSpace(cfg.IndexFiles); idx != "" {
+		if strings.ContainsAny(idx, "\r\n;{}#\"'") || !validNginxIndexRe.MatchString(idx) {
+			return "", fmt.Errorf("invalid index_files %q", idx)
+		}
+	}
+	for _, r := range cfg.Rules {
+		if !r.Enabled {
+			continue
+		}
+		if !validRulePathRe.MatchString(r.SourcePath) {
+			return "", fmt.Errorf("invalid site rule source_path %q", r.SourcePath)
+		}
+		if strings.ContainsAny(r.TargetURL, " \t\r\n;{}#\"'") {
+			return "", fmt.Errorf("invalid site rule target_url %q", r.TargetURL)
+		}
+	}
 	safeName := SanitizeDomainFilename(cfg.Domain)
 	tmpl, err := template.New("nginx_vhost").Parse(nginxVhostTemplate)
 	if err != nil {
 		return "", fmt.Errorf("parse nginx template: %w", err)
-	}
-
-	readTimeout := cfg.ProxyReadTimeout
-	if readTimeout == "" {
-		readTimeout = "300s"
 	}
 	nonWWW := strings.TrimPrefix(cfg.Domain, "www.")
 	canRedirectWWW := cfg.RedirectWWW && !strings.HasPrefix(strings.ToLower(cfg.Domain), "www.")
@@ -143,7 +182,7 @@ func renderNginxVhost(cfg SiteConfig) (string, error) {
 		"WAFEnabled":       cfg.WAFEnabled,
 		"WAFMode":          wafMode,
 		"ModSecAvailable":  cfg.ModSecAvailable,
-		"ClientMaxBody":    cfg.ClientMaxBody,
+		"ClientMaxBody":    clientMaxBody,
 		"ProxyReadTimeout": readTimeout,
 		"GzipEnabled":      cfg.GzipEnabled,
 		"SecurityHeaders":  cfg.SecurityHeaders,
@@ -166,58 +205,76 @@ func renderNginxVhost(cfg SiteConfig) (string, error) {
 }
 
 func (n *NginxDriver) UpsertSite(cfg SiteConfig) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
 	if err := os.MkdirAll(n.SitesDir, 0755); err != nil {
 		return err
 	}
 
 	safeName := SanitizeDomainFilename(cfg.Domain)
 	finalPath := filepath.Join(n.SitesDir, safeName+".conf")
-	backupPath := finalPath + ".bak"
-	tempPath := finalPath + ".tmp"
-
-	// Backup existing config if updating
-	hadExisting := false
-	if existing, err := os.ReadFile(finalPath); err == nil {
-		hadExisting = true
-		_ = os.WriteFile(backupPath, existing, 0644)
-	}
 
 	rendered, err := renderNginxVhost(cfg)
 	if err != nil {
 		return err
 	}
 
-	// Write staging file and atomically rename into place
-	if err := os.WriteFile(tempPath, []byte(rendered), 0644); err != nil {
+	// Backup existing config in memory if updating
+	existing, readErr := os.ReadFile(finalPath)
+	hadExisting := readErr == nil
+
+	// Write unique temp file, sync, and atomically rename into place
+	tmpFile, err := os.CreateTemp(n.SitesDir, safeName+".conf.tmp-*")
+	if err != nil {
+		return fmt.Errorf("create temp vhost: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	if _, err := tmpFile.WriteString(rendered); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
 		return fmt.Errorf("write temp vhost: %w", err)
 	}
-	if err := os.Rename(tempPath, finalPath); err != nil {
+	_ = tmpFile.Chmod(0644)
+	_ = tmpFile.Sync()
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("close temp vhost: %w", err)
+	}
+	if err := os.Rename(tmpPath, finalPath); err != nil {
+		_ = os.Remove(tmpPath)
 		return fmt.Errorf("atomic swap vhost: %w", err)
 	}
 
 	// Validate with nginx -t before reloading
 	if err := n.testConfig(); err != nil {
-		// Rollback immediately on invalid syntax
 		if hadExisting {
-			_ = os.Rename(backupPath, finalPath)
+			_ = os.WriteFile(finalPath, existing, 0644)
 		} else {
 			_ = os.Remove(finalPath)
 		}
 		return fmt.Errorf("nginx config validation failed (rolled back): %w", err)
 	}
 
-	_ = os.Remove(backupPath)
 	return n.Reload()
 }
 
 func (n *NginxDriver) RemoveSite(domain string) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
 	safeName := SanitizeDomainFilename(domain)
 	finalPath := filepath.Join(n.SitesDir, safeName+".conf")
+	existing, readErr := os.ReadFile(finalPath)
+	hadExisting := readErr == nil
 	if err := os.Remove(finalPath); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	if err := n.testConfig(); err != nil {
-		return err
+		if hadExisting {
+			_ = os.WriteFile(finalPath, existing, 0644)
+		}
+		return fmt.Errorf("nginx config test failed after remove (rolled back): %w", err)
 	}
 	return n.Reload()
 }

@@ -50,10 +50,15 @@ func DeployNativeApp(db *sql.DB, driver osdriver.OSDriver, req NativeAppRequest)
 		return NativeAppRecord{}, fmt.Errorf("create app dir: %w", err)
 	}
 
-	// Optional Git clone
-	if strings.TrimSpace(req.RepoURL) != "" {
+	// Optional Git clone (strict URL validation + '--' prevents git flag/argument injection)
+	if repoURL := strings.TrimSpace(req.RepoURL); repoURL != "" {
+		if strings.HasPrefix(repoURL, "-") || (!strings.HasPrefix(repoURL, "https://") && !strings.HasPrefix(repoURL, "http://")) || strings.ContainsAny(repoURL, " \t\r\n\x00") {
+			return NativeAppRecord{}, fmt.Errorf("invalid repo_url: must start with https:// or http:// and contain no whitespace")
+		}
 		if _, err := os.Stat(filepath.Join(rootDir, ".git")); os.IsNotExist(err) {
-			if out, err := exec.Command("git", "clone", strings.TrimSpace(req.RepoURL), rootDir).CombinedOutput(); err != nil {
+			cloneCmd := exec.Command("git", "clone", "--depth", "1", "--", repoURL, rootDir)
+			cloneCmd.Env = append(os.Environ(), "GIT_ALLOW_PROTOCOL=https:http", "GIT_TERMINAL_PROMPT=0")
+			if out, err := cloneCmd.CombinedOutput(); err != nil {
 				return NativeAppRecord{}, fmt.Errorf("git clone failed: %w (%s)", err, strings.TrimSpace(string(out)))
 			}
 		}
@@ -66,6 +71,9 @@ func DeployNativeApp(db *sql.DB, driver osdriver.OSDriver, req NativeAppRequest)
 		}
 	}
 	rtVer := strings.TrimSpace(req.RuntimeVersion)
+	if rtVer != "" && !validNativeRuntimeVerRe.MatchString(rtVer) {
+		return NativeAppRecord{}, fmt.Errorf("invalid runtime_version %q", rtVer)
+	}
 	extraPath := "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 	phpBin := "php"
 	if (req.Runtime == "php" || req.Runtime == "joomla") && rtVer != "" {
@@ -87,7 +95,7 @@ func DeployNativeApp(db *sql.DB, driver osdriver.OSDriver, req NativeAppRequest)
 			_ = driver.InstallPackages("nodejs", "npm")
 		}
 		if _, err := os.Stat(filepath.Join(rootDir, "package.json")); err == nil {
-			npmCmd := exec.Command("npm", "install", "--omit=dev")
+			npmCmd := exec.Command("npm", "install", "--omit=dev", "--ignore-scripts")
 			npmCmd.Dir = rootDir
 			npmCmd.Env = append(os.Environ(), "PATH="+extraPath)
 			_ = npmCmd.Run()
@@ -262,9 +270,23 @@ func ClearNativeAppLogs(name string) error {
 	return nil
 }
 
+var validNativeRuntimeVerRe = regexp.MustCompile(`^[0-9]{1,3}(\.[0-9]{1,3}){0,2}$`)
+
 func sanitizeAppName(name string) string {
 	r := strings.NewReplacer(" ", "-", "/", "-", "..", "-", "_", "-")
-	return strings.ToLower(strings.TrimSpace(r.Replace(name)))
+	cleaned := strings.ToLower(strings.TrimSpace(r.Replace(name)))
+	var b strings.Builder
+	for i := 0; i < len(cleaned); i++ {
+		c := cleaned[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' {
+			b.WriteByte(c)
+		}
+	}
+	out := strings.Trim(b.String(), "-")
+	if len(out) > 63 {
+		out = out[:63]
+	}
+	return out
 }
 
 // validateStartCmd checks that start_cmd uses an allow-listed executable prefix

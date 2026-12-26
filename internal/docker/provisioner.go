@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"text/template"
@@ -127,6 +128,15 @@ func (p *Provisioner) prepareStack(req DeployRequest) (string, string, error) {
 	}
 
 	cleanName := sanitizeName(req.Name)
+	if !validStackNameRe.MatchString(cleanName) {
+		return "", "", fmt.Errorf("invalid stack name %q (must match ^[a-z0-9][a-z0-9_-]{0,62}$)", req.Name)
+	}
+	if req.Domain != "" && !validStackDomainRe.MatchString(strings.TrimSpace(req.Domain)) {
+		return "", "", fmt.Errorf("invalid stack domain %q", req.Domain)
+	}
+	if req.Image != "" && !validDockerImageRe.MatchString(strings.TrimSpace(req.Image)) {
+		return "", "", fmt.Errorf("invalid docker image reference %q", req.Image)
+	}
 	dbName := ""
 	dbUser := ""
 	if req.Template == TemplateWordPress {
@@ -138,10 +148,19 @@ func (p *Provisioner) prepareStack(req DeployRequest) (string, string, error) {
 		if dbUser == "" {
 			dbUser = "wp_" + cleanName
 		}
+		if err := validateDBIdent(dbName); err != nil {
+			return "", "", fmt.Errorf("invalid db_name: %w", err)
+		}
+		if err := validateDBIdent(dbUser); err != nil {
+			return "", "", fmt.Errorf("invalid db_user: %w", err)
+		}
 	}
 	dbPassword := strings.TrimSpace(req.DBPassword)
 	if dbPassword == "" {
 		dbPassword = randomHex(16)
+	}
+	if strings.ContainsAny(dbPassword, "\r\n\x00") {
+		return "", "", fmt.Errorf("db_password must not contain newlines or control characters")
 	}
 
 	stackDir := filepath.Join(p.BaseDir, cleanName)
@@ -186,10 +205,22 @@ func (p *Provisioner) prepareStack(req DeployRequest) (string, string, error) {
 			}
 			candidates = append(candidates, "docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml")
 			foundCompose := ""
+			resolvedRepoDir, _ := filepath.EvalSymlinks(repoDir)
+			if resolvedRepoDir == "" {
+				resolvedRepoDir = filepath.Clean(repoDir)
+			}
 			for _, c := range candidates {
 				pCandidate := filepath.Join(repoDir, c)
-				if _, err := os.Stat(pCandidate); err == nil {
-					foundCompose = pCandidate
+				resolvedCand, rErr := filepath.EvalSymlinks(pCandidate)
+				if rErr != nil {
+					continue
+				}
+				rel, relErr := filepath.Rel(resolvedRepoDir, resolvedCand)
+				if relErr != nil || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+					return "", "", fmt.Errorf("compose_file %q escapes repository directory", c)
+				}
+				if fi, err := os.Stat(resolvedCand); err == nil && !fi.IsDir() {
+					foundCompose = resolvedCand
 					break
 				}
 			}
@@ -1141,13 +1172,23 @@ func ensureSharedWPInfra(stacksRoot, dbName, dbUser, dbPass string) error {
 	}
 
 	// 3. Provision isolated database and user inside vxpanel_mariadb
+	if err := validateDBIdent(dbName); err != nil {
+		return fmt.Errorf("invalid dbName: %w", err)
+	}
+	if err := validateDBIdent(dbUser); err != nil {
+		return fmt.Errorf("invalid dbUser: %w", err)
+	}
+	if strings.ContainsAny(dbPass, "\r\n\x00") {
+		return fmt.Errorf("invalid dbPass")
+	}
 	escapedPass := strings.ReplaceAll(dbPass, "'", "''")
 	sqlStmt := fmt.Sprintf(
 		"SET sql_mode='NO_BACKSLASH_ESCAPES'; CREATE DATABASE IF NOT EXISTS `%s` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci; CREATE USER IF NOT EXISTS '%s'@'%%' IDENTIFIED BY '%s'; ALTER USER '%s'@'%%' IDENTIFIED BY '%s'; GRANT ALL PRIVILEGES ON `%s`.* TO '%s'@'%%'; FLUSH PRIVILEGES;",
 		dbName, dbUser, escapedPass, dbUser, escapedPass, dbName, dbUser,
 	)
-	cmd := exec.Command("docker", "exec", "-e", "VX_SQL="+sqlStmt, "vxpanel_mariadb", "sh", "-c",
-		`if command -v mariadb >/dev/null 2>&1; then mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" -e "$VX_SQL"; else mysql -uroot -p"$MYSQL_ROOT_PASSWORD" -e "$VX_SQL"; fi`)
+	cmd := exec.Command("docker", "exec", "-i", "vxpanel_mariadb", "sh", "-c",
+		`export MYSQL_PWD="${MARIADB_ROOT_PASSWORD:-$MYSQL_ROOT_PASSWORD}"; if command -v mariadb >/dev/null 2>&1; then exec mariadb -uroot; else exec mysql -uroot; fi`)
+	cmd.Stdin = strings.NewReader(sqlStmt)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("create shared DB/user failed: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
@@ -1285,9 +1326,43 @@ func randomHex(n int) string {
 	return hex.EncodeToString(b)
 }
 
+var (
+	validStackNameRe   = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
+	validStackDomainRe = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$`)
+	validDockerImageRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._/@:-]{0,254}$`)
+	validDBIdentRe     = regexp.MustCompile(`^[a-zA-Z0-9_]{1,64}$`)
+	reservedDBIdents   = map[string]bool{
+		"root": true, "mysql": true, "sys": true,
+		"information_schema": true, "performance_schema": true, "mariadb.sys": true,
+	}
+	blockedComposeCaps = map[string]bool{
+		"ALL": true, "SYS_ADMIN": true, "SYS_PTRACE": true, "SYS_MODULE": true,
+		"DAC_OVERRIDE": true, "DAC_READ_SEARCH": true, "NET_ADMIN": true,
+		"SYS_RAWIO": true, "BPF": true, "PERFMON": true,
+	}
+)
+
+func validateDBIdent(s string) error {
+	if !validDBIdentRe.MatchString(s) {
+		return fmt.Errorf("must match ^[a-zA-Z0-9_]{1,64}$")
+	}
+	if reservedDBIdents[strings.ToLower(s)] {
+		return fmt.Errorf("reserved identifier %q is not allowed", s)
+	}
+	return nil
+}
+
 func sanitizeName(name string) string {
 	r := strings.NewReplacer(" ", "-", "/", "-", "..", "-")
-	return strings.ToLower(strings.TrimSpace(r.Replace(name)))
+	cleaned := strings.ToLower(strings.TrimSpace(r.Replace(name)))
+	var b strings.Builder
+	for i := 0; i < len(cleaned); i++ {
+		c := cleaned[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+			b.WriteByte(c)
+		}
+	}
+	return strings.TrimLeft(b.String(), "-_")
 }
 
 func validateGitURL(raw string) error {
@@ -1309,6 +1384,12 @@ func validateComposeSecurity(yamlText string) error {
 			Privileged  any      `yaml:"privileged"`
 			NetworkMode string   `yaml:"network_mode"`
 			Pid         string   `yaml:"pid"`
+			IPC         string   `yaml:"ipc"`
+			UTS         string   `yaml:"uts"`
+			UsernsMode  string   `yaml:"userns_mode"`
+			Cgroup      string   `yaml:"cgroup"`
+			Devices     []any    `yaml:"devices"`
+			SecurityOpt []string `yaml:"security_opt"`
 			CapAdd      []string `yaml:"cap_add"`
 			Volumes     []any    `yaml:"volumes"`
 		} `yaml:"services"`
@@ -1318,6 +1399,10 @@ func validateComposeSecurity(yamlText string) error {
 	}
 	if doc.Include != nil {
 		return fmt.Errorf("docker-compose rejected: top-level 'include' directive is not permitted")
+	}
+	sensitivePrefixes := []string{
+		"/etc", "/proc", "/sys", "/var/run", "/run", "/root", "/home",
+		"/var/lib/vxpanel", "/var/lib/docker", "/dev", "/boot", "/usr", "/bin", "/sbin",
 	}
 	for name, svc := range doc.Services {
 		if svc.Extends != nil {
@@ -1344,8 +1429,22 @@ func validateComposeSecurity(yamlText string) error {
 		if strings.EqualFold(strings.TrimSpace(svc.Pid), "host") {
 			return fmt.Errorf("docker-compose rejected: service %q host PID namespace is not permitted", name)
 		}
+		if strings.EqualFold(strings.TrimSpace(svc.IPC), "host") ||
+			strings.EqualFold(strings.TrimSpace(svc.UTS), "host") ||
+			strings.EqualFold(strings.TrimSpace(svc.UsernsMode), "host") ||
+			strings.EqualFold(strings.TrimSpace(svc.Cgroup), "host") {
+			return fmt.Errorf("docker-compose rejected: service %q host namespace sharing is not permitted", name)
+		}
+		if len(svc.Devices) > 0 {
+			return fmt.Errorf("docker-compose rejected: service %q host device passthrough is not permitted", name)
+		}
+		for _, opt := range svc.SecurityOpt {
+			if strings.Contains(strings.ToLower(opt), "unconfined") {
+				return fmt.Errorf("docker-compose rejected: service %q security_opt %q is not permitted", name, opt)
+			}
+		}
 		for _, c := range svc.CapAdd {
-			if strings.EqualFold(strings.TrimSpace(c), "ALL") || strings.EqualFold(strings.TrimSpace(c), "SYS_ADMIN") {
+			if blockedComposeCaps[strings.ToUpper(strings.TrimSpace(c))] {
 				return fmt.Errorf("docker-compose rejected: service %q capability %q is not permitted", name, c)
 			}
 		}
@@ -1360,11 +1459,17 @@ func validateComposeSecurity(yamlText string) error {
 				}
 			}
 			src = strings.TrimSpace(src)
-			if src == "/" || src == "/etc" || strings.HasPrefix(src, "/etc/") ||
-				src == "/proc" || strings.HasPrefix(src, "/proc/") ||
-				src == "/sys" || strings.HasPrefix(src, "/sys/") ||
-				strings.HasSuffix(src, "docker.sock") {
+			if src == "" {
+				continue
+			}
+			cleanSrc := filepath.Clean(src)
+			if cleanSrc == "/" || strings.HasSuffix(cleanSrc, "docker.sock") || strings.Contains(src, "..") {
 				return fmt.Errorf("docker-compose rejected: service %q sensitive host mount %q is not permitted", name, src)
+			}
+			for _, pfx := range sensitivePrefixes {
+				if cleanSrc == pfx || strings.HasPrefix(cleanSrc, pfx+"/") {
+					return fmt.Errorf("docker-compose rejected: service %q sensitive host mount %q is not permitted", name, src)
+				}
 			}
 		}
 	}

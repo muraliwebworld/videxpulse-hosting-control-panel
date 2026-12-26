@@ -15,8 +15,11 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 )
+
+var trivyInstallMu sync.Mutex
 
 type ScanFinding struct {
 	Category string `json:"category"` // "os-updates", "docker", "ssh", "firewall", "ssl"
@@ -197,13 +200,27 @@ func InstallTrivy() error {
 		return nil
 	}
 	const trivyVer = "0.69.3"
+	trivyInstallMu.Lock()
+	defer trivyInstallMu.Unlock()
+
 	arch := "64bit"
 	if runtime.GOARCH == "arm64" {
 		arch = "ARM64"
 	}
 	tarName := fmt.Sprintf("trivy_%s_Linux-%s.tar.gz", trivyVer, arch)
 	baseURL := fmt.Sprintf("https://github.com/aquasecurity/trivy/releases/download/v%s", trivyVer)
-	client := &http.Client{Timeout: 120 * time.Second}
+	client := &http.Client{
+		Timeout: 120 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("stopped after 5 redirects")
+			}
+			if req.URL.Scheme != "https" {
+				return fmt.Errorf("refusing non-HTTPS redirect to %s", req.URL.Scheme)
+			}
+			return nil
+		},
+	}
 
 	csResp, err := client.Get(fmt.Sprintf("%s/trivy_%s_checksums.txt", baseURL, trivyVer))
 	if err != nil {
@@ -245,12 +262,16 @@ func InstallTrivy() error {
 	tmpTarPath := tmpTar.Name()
 	defer os.Remove(tmpTarPath)
 
+	const maxTrivyArchive = 256 << 20
 	hasher := sha256.New()
-	if _, err := io.Copy(io.MultiWriter(tmpTar, hasher), resp.Body); err != nil {
-		tmpTar.Close()
+	n, err := io.Copy(io.MultiWriter(tmpTar, hasher), io.LimitReader(resp.Body, maxTrivyArchive+1))
+	tmpTar.Close()
+	if err != nil {
 		return fmt.Errorf("write trivy archive: %w", err)
 	}
-	tmpTar.Close()
+	if n > maxTrivyArchive {
+		return fmt.Errorf("trivy archive exceeds max allowed size")
+	}
 
 	gotSHA := hex.EncodeToString(hasher.Sum(nil))
 	if !strings.EqualFold(gotSHA, expectedSHA) {
@@ -277,17 +298,22 @@ func InstallTrivy() error {
 			return err
 		}
 		if filepath.Base(hdr.Name) == "trivy" && hdr.Typeflag == tar.TypeReg {
-			tmpBin := "/usr/local/bin/trivy.new"
-			out, err := os.OpenFile(tmpBin, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0755)
+			out, err := os.CreateTemp("/usr/local/bin", "trivy.new-*")
 			if err != nil {
 				return err
 			}
+			tmpBin := out.Name()
 			if _, err := io.Copy(out, io.LimitReader(tr, 256<<20)); err != nil {
 				out.Close()
 				_ = os.Remove(tmpBin)
 				return err
 			}
-			out.Close()
+			_ = out.Chmod(0755)
+			_ = out.Sync()
+			if err := out.Close(); err != nil {
+				_ = os.Remove(tmpBin)
+				return err
+			}
 			return os.Rename(tmpBin, "/usr/local/bin/trivy")
 		}
 	}

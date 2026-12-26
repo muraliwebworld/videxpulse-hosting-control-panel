@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -40,7 +41,8 @@ func buildCaddyACMERoute() map[string]any {
 	return map[string]any{
 		"@id": acmeRouteID,
 		"match": []map[string]any{{
-			"path": []string{acmeChallengeGl},
+			"method": []string{"GET", "HEAD"},
+			"path":   []string{acmeChallengeGl},
 		}},
 		"handle": []map[string]any{{
 			"handler":   "file_server",
@@ -187,11 +189,13 @@ func (c *CaddyDriver) UpsertSite(cfg SiteConfig) error {
 		},
 	}
 	if isTLSUpstream {
+		tlsTransport := map[string]any{}
+		if isLoopbackHostPort(dialTarget) {
+			tlsTransport["insecure_skip_verify"] = true
+		}
 		reverseProxyHandler["transport"] = map[string]any{
 			"protocol": "http",
-			"tls": map[string]any{
-				"insecure_skip_verify": true,
-			},
+			"tls":      tlsTransport,
 		}
 	}
 
@@ -290,11 +294,10 @@ func buildCaddySubroutes(cfg SiteConfig) []map[string]any {
 	}
 	if cfg.WAFEnabled && cfg.WAFMode != "off" {
 		if cfg.CorazaAvailable && cfg.WAFDirectives != "" {
-			// Native Coraza-Caddy v2 (OWASP CRS v4) handler; exempt HTTP-01 ACME challenges.
+			// Native Coraza-Caddy v2 (OWASP CRS v4) handler.
+			// Valid HTTP-01 ACME challenges are already served at server route index 0 (vx_acme_webroot),
+			// so non-existent /.well-known/acme-challenge/* paths cannot bypass WAF inspection.
 			subroutes = append(subroutes, map[string]any{
-				"match": []map[string]any{{
-					"not": []map[string]any{{"path": []string{"/.well-known/acme-challenge/*"}}},
-				}},
 				"handle": []map[string]any{{
 					"handler":        "waf",
 					"load_owasp_crs": true,
@@ -318,7 +321,7 @@ func buildCaddySubroutes(cfg SiteConfig) []map[string]any {
 					"match": []map[string]any{{
 						"path_regexp": map[string]any{
 							"name":    "vx_waf_path",
-							"pattern": `(\.\./|\.\.\\|<script|%3cscript)`,
+							"pattern": `(?i)(\.\./|\.\.\\|<script|%3cscript)`,
 						},
 					}},
 					"handle": []map[string]any{{
@@ -410,8 +413,16 @@ func (c *CaddyDriver) ApplyCustomCert(domain, certPath, keyPath string) error {
 		"key":         keyPath,
 		"tags":        []string{domain},
 	}
-	// Ensure tls.certificates.load_files exists
-	_, _ = c.Client.Post(c.AdminURL+"/config/apps/tls", "application/json", bytes.NewReader([]byte(`{"certificates":{"load_files":[]}}`)))
+	// Ensure tls.certificates.load_files exists without wiping existing certs/policies.
+	checkResp, checkErr := c.Client.Get(c.AdminURL + "/config/apps/tls/certificates/load_files")
+	if checkErr != nil || checkResp.StatusCode != http.StatusOK {
+		if checkResp != nil {
+			checkResp.Body.Close()
+		}
+		_, _ = c.Client.Post(c.AdminURL+"/config/apps/tls", "application/json", bytes.NewReader([]byte(`{"certificates":{"load_files":[]}}`)))
+	} else {
+		checkResp.Body.Close()
+	}
 
 	body, _ := json.Marshal(payload)
 	req, _ := http.NewRequest(http.MethodPost, c.AdminURL+"/config/apps/tls/certificates/load_files", bytes.NewReader(body))
@@ -431,4 +442,19 @@ func (c *CaddyDriver) ApplyCustomCert(domain, certPath, keyPath string) error {
 func siteRouteID(domain string) string {
 	clean := strings.ReplaceAll(domain, ".", "_")
 	return "vxpanel_site_" + clean
+}
+
+func isLoopbackHostPort(hostPort string) bool {
+	h := hostPort
+	if parsedHost, _, err := net.SplitHostPort(hostPort); err == nil {
+		h = parsedHost
+	}
+	h = strings.Trim(strings.ToLower(strings.TrimSpace(h)), "[]")
+	if h == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
 }

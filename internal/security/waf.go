@@ -807,15 +807,47 @@ func syncAuditLogFile(db *sql.DB, logPath, offsetKey string) error {
 	}
 	defer tx.Rollback()
 
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
+	// Use bufio.Reader so we only advance newOffset past complete '\n'-terminated lines
+	// (preventing partial-write drops at EOF), skip only individual oversized lines (> 1 MB),
+	// and cap per-sync work (2 MB / 2,000 events) so WAF floods cannot stall SQLite.
+	const (
+		maxSyncBytes = 2 * 1024 * 1024
+		maxLineBytes = 1024 * 1024
+		maxSyncRows  = 2000
+	)
+	reader := bufio.NewReaderSize(f, 64*1024)
+	newOffset := offset
+	var bytesRead int64
+	rowsInserted := 0
+
+	for bytesRead < maxSyncBytes && rowsInserted < maxSyncRows {
+		rawLine, readErr := reader.ReadBytes('\n')
+		if len(rawLine) == 0 {
+			break
+		}
+		if readErr == io.EOF && rawLine[len(rawLine)-1] != '\n' {
+			// Incomplete line at EOF (writer mid-flush): leave newOffset before it for the next sync.
+			break
+		}
+		newOffset += int64(len(rawLine))
+		bytesRead += int64(len(rawLine))
+
+		if len(rawLine) > maxLineBytes {
+			// Skip only this oversized line without losing subsequent events.
+			continue
+		}
+		line := strings.TrimSpace(string(rawLine))
 		if !strings.HasPrefix(line, "{") {
+			if readErr != nil {
+				break
+			}
 			continue
 		}
 		var e rawEntry
 		if err := json.Unmarshal([]byte(line), &e); err != nil {
+			if readErr != nil {
+				break
+			}
 			continue
 		}
 		msgs := e.Transaction.Messages
@@ -823,6 +855,9 @@ func syncAuditLogFile(db *sql.DB, logPath, offsetKey string) error {
 			msgs = e.Messages
 		}
 		if len(msgs) == 0 {
+			if readErr != nil {
+				break
+			}
 			continue
 		}
 		msg := msgs[0]
@@ -876,24 +911,17 @@ func syncAuditLogFile(db *sql.DB, logPath, offsetKey string) error {
 				return err
 			}
 		}
+		rowsInserted++
+		if readErr != nil {
+			break
+		}
 	}
-	// Save current offset atomically with inserts so each audit entry is ingested exactly once.
-	// If scanner stopped early (e.g. a single line exceeded 1 MB), jump to EOF so ingestion never stalls permanently.
-	if err := scanner.Err(); err != nil {
-		log.Printf("[WAF] warning: audit log scan stopped early on %s: %v (advancing offset to %d)", logPath, err, info.Size())
-		if _, err := tx.Exec(
-			`INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-			offsetKey, strconv.FormatInt(info.Size(), 10),
-		); err != nil {
-			return err
-		}
-	} else if cur, sErr := f.Seek(0, io.SeekCurrent); sErr == nil {
-		if _, err := tx.Exec(
-			`INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-			offsetKey, strconv.FormatInt(cur, 10),
-		); err != nil {
-			return err
-		}
+	// Save exact consumed offset atomically with inserts so each audit entry is ingested exactly once.
+	if _, err := tx.Exec(
+		`INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+		offsetKey, strconv.FormatInt(newOffset, 10),
+	); err != nil {
+		return err
 	}
 	// Prune old events (> 14 days)
 	_, _ = tx.Exec(`DELETE FROM waf_events WHERE created_at < datetime('now', '-14 days')`)

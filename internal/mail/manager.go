@@ -254,11 +254,13 @@ func CreateAccount(db *sql.DB, email, password string, quotaMB int) (Account, er
 	maildir := filepath.Join(VmailRoot, domain, local)
 	if err := os.MkdirAll(maildir, 0770); err == nil {
 		// Ensure Dovecot/Postfix virtual user (vmail, uid/gid 5000) owns the mailbox tree.
+		// Set 0770 only on directories (not recursively on message files).
 		domainDir := filepath.Join(VmailRoot, domain)
 		if err := exec.Command("chown", "-R", "5000:5000", domainDir).Run(); err != nil {
 			log.Printf("[Mail] warning: chown 5000:5000 %s failed: %v", domainDir, err)
 		}
-		_ = exec.Command("chmod", "-R", "770", domainDir).Run()
+		_ = os.Chmod(domainDir, 0770)
+		_ = os.Chmod(maildir, 0770)
 	}
 	if err := SyncConfigs(db); err != nil {
 		return Account{ID: int(id), Email: fullEmail, Domain: domain, LocalPart: local, QuotaMB: quotaMB, Status: "active"},
@@ -712,6 +714,9 @@ func DeployRoundcube(mailHost string) error {
 		"--name", RoundcubeContainer,
 		"--restart", "unless-stopped",
 		"--security-opt", "no-new-privileges:true",
+		"--memory", "512m",
+		"--cpus", "1",
+		"--pids-limit", "128",
 		"--cap-drop", "ALL",
 		"--cap-add", "CHOWN",
 		"--cap-add", "SETUID",

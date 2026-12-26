@@ -211,6 +211,7 @@ func (m *Manager) HandleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
 	var req struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
@@ -271,6 +272,9 @@ func (m *Manager) HandleLogin(w http.ResponseWriter, r *http.Request) {
 				sealedSecret = s
 			}
 			_, _ = m.DB.Exec(`UPDATE users SET totp_secret = ? WHERE id = ?`, sealedSecret, userID)
+		} else if plain, oErr := vxcrypto.Open(vxcrypto.DeriveKey(string(m.JWTSecret)), totpSecret); oErr == nil {
+			// Decrypt stored sealed secret on re-enrollment retry so QR/secret is valid base32, not enc:v1:...
+			totpSecret = plain
 		}
 		tempToken, err := m.signToken(userID, req.Username, "pending", "2fa-setup", 0, 10*time.Minute)
 		if err != nil {
@@ -308,6 +312,7 @@ func (m *Manager) Handle2FAVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
 	var req struct {
 		TempToken string `json:"temp_token"`
 		Code      string `json:"code"`

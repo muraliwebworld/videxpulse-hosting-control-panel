@@ -8,9 +8,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
+
+var validCustomCertDomainRe = regexp.MustCompile(`^(\*\.)?[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$`)
 
 type CustomCertRecord struct {
 	ID        int    `json:"id"`
@@ -27,6 +30,9 @@ func SaveCustomCert(db *sql.DB, certDir, domain, certPEM, keyPEM string) (Custom
 	domain = strings.ToLower(strings.TrimSpace(domain))
 	if domain == "" || strings.TrimSpace(certPEM) == "" || strings.TrimSpace(keyPEM) == "" {
 		return CustomCertRecord{}, fmt.Errorf("domain, cert_pem, and key_pem are required")
+	}
+	if !validCustomCertDomainRe.MatchString(domain) {
+		return CustomCertRecord{}, fmt.Errorf("invalid domain %q", domain)
 	}
 
 	if _, err := tls.X509KeyPair([]byte(certPEM), []byte(keyPEM)); err != nil {

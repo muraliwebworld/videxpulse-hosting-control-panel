@@ -4,6 +4,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha1"
+	"crypto/subtle"
 	"encoding/base32"
 	"encoding/binary"
 	"fmt"
@@ -47,7 +48,7 @@ func VerifyTOTP(secret, code string) bool {
 
 	nowStep := time.Now().UTC().Unix() / 30
 	for offset := int64(-1); offset <= 1; offset++ {
-		if generateTOTPCode(key, nowStep+offset) == code {
+		if subtle.ConstantTimeCompare([]byte(generateTOTPCode(key, nowStep+offset)), []byte(code)) == 1 {
 			return true
 		}
 	}

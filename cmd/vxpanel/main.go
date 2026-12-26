@@ -52,7 +52,7 @@ import (
 )
 
 var (
-	Version   = "v1.0.12"
+	Version   = "v1.0.13"
 	Commit    = "dev"
 	BuildDate = "unknown"
 )
@@ -238,6 +238,10 @@ func (a *App) StartServer(jwtSecret string) {
 	r.Use(securityHeadersMiddleware)
 	r.Use(cors.Handler(cors.Options{
 		AllowOriginFunc: func(r *http.Request, origin string) bool {
+			isHTTPS := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+			if isHTTPS && !strings.HasPrefix(origin, "https://") {
+				return false
+			}
 			clean := strings.TrimPrefix(strings.TrimPrefix(origin, "https://"), "http://")
 			return strings.EqualFold(clean, r.Host)
 		},
@@ -248,6 +252,15 @@ func (a *App) StartServer(jwtSecret string) {
 
 	// API v1 Routes
 	r.Route("/api/v1", func(r chi.Router) {
+		// Default 1 MB body limit on all API endpoints except file/brand upload (which set their own limits).
+		r.Use(func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.URL.Path != "/api/v1/files/upload" && req.URL.Path != "/api/v1/brand/upload" {
+					req.Body = http.MaxBytesReader(w, req.Body, 1<<20)
+				}
+				next.ServeHTTP(w, req)
+			})
+		})
 		// Public routes
 		r.Get("/health", a.handleHealth)
 		r.Get("/brand", a.handleGetBrand)
@@ -268,22 +281,18 @@ func (a *App) StartServer(jwtSecret string) {
 			r.Get("/system/memory", a.handleSystemMemory)
 			r.Get("/system/storage", a.handleSystemStorage)
 			r.Get("/sites", a.handleListSites)
-			r.Get("/sites/{domain}/logs", a.handleSiteLogs)
 			r.Get("/sites/{domain}/rules", a.handleListSiteRules)
 			r.Get("/sites/{domain}/settings", a.handleGetSiteSettings)
 			r.Get("/webserver/settings", a.handleGetWebServerSettings)
-			r.Get("/cron", a.handleListCron)
 			r.Get("/jobs", a.handleListAllJobs)
 			r.Get("/stacks", a.handleListStacks)
 			r.Get("/stacks/jobs", a.handleListStackJobs)
-			r.Get("/stacks/{name}/logs", a.handleStackLogs)
 			r.Get("/firewall/rules", a.handleFirewallRules)
 			r.Get("/security/decisions", a.handleListDecisions)
 			r.Get("/security/fail2ban", a.handleGetFail2BanStatus)
 			r.Get("/security/ssh", a.handleGetSSHStatus)
 			r.Get("/security/status", a.handleSecurityStatus)
 			r.Get("/native-apps", a.handleListNativeApps)
-			r.Get("/native-apps/{name}/logs", a.handleNativeAppLogs)
 			r.Get("/native-apps/runtimes", a.handleListRuntimes)
 			r.Get("/visitors", a.handleVisitors)
 			r.Get("/ssl/status", a.handleSSLStatus)
@@ -308,6 +317,10 @@ func (a *App) StartServer(jwtSecret string) {
 				// Sites & Dual Proxy mutations
 				r.Post("/sites", a.handleCreateSite)
 				r.Delete("/sites/{domain}", a.handleDeleteSite)
+				r.Get("/sites/{domain}/logs", a.handleSiteLogs)
+				r.Get("/stacks/{name}/logs", a.handleStackLogs)
+				r.Get("/native-apps/{name}/logs", a.handleNativeAppLogs)
+				r.Get("/cron", a.handleListCron)
 				r.Get("/sites/{domain}/waf", a.handleGetSiteWAF)
 				r.Post("/sites/{domain}/waf", a.handleToggleSiteWAF)
 				r.Post("/sites/{domain}/waf/exclusions", a.handleAddWAFExclusion)
@@ -461,6 +474,13 @@ func (a *App) StartServer(jwtSecret string) {
 						writeJSON(w, http.StatusBadRequest, map[string]string{"error": "provider_url host is not in allowlist"})
 						return
 					}
+					// Never send the server's cloud VXPANEL_AI_API_KEY to a local/Ollama endpoint.
+					if parsedAI, pErr := url.Parse(strings.TrimSpace(req.ProviderURL)); pErr == nil {
+						h := strings.ToLower(parsedAI.Hostname())
+						if h == "127.0.0.1" || h == "localhost" || h == "ollama" {
+							req.APIKey = ""
+						}
+					}
 					if req.Model == "" {
 						if envModel := getEnv("VXPANEL_AI_MODEL", ""); envModel != "" {
 							req.Model = envModel
@@ -501,9 +521,16 @@ func (a *App) StartServer(jwtSecret string) {
 
 	addr := ":" + a.Port
 	rootHandler := securityHeadersMiddleware(rootMux)
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           rootHandler,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
 	if getEnv("VXPANEL_INSECURE_HTTP", "false") == "true" {
 		log.Printf("VXPanel v%s starting on http://%s (OS: %s)", Version, addr, a.OSDriver.Info().ID)
-		if err := http.ListenAndServe(addr, rootHandler); err != nil {
+		if err := srv.ListenAndServe(); err != nil {
 			log.Fatalf("Server failed: %v", err)
 		}
 		return
@@ -515,7 +542,7 @@ func (a *App) StartServer(jwtSecret string) {
 		log.Fatalf("TLS setup failed: %v", err)
 	}
 	log.Printf("VXPanel v%s starting on https://%s (OS: %s)", Version, addr, a.OSDriver.Info().ID)
-	if err := http.ListenAndServeTLS(addr, certPath, keyPath, rootHandler); err != nil {
+	if err := srv.ListenAndServeTLS(certPath, keyPath); err != nil {
 		log.Fatalf("TLS server failed: %v", err)
 	}
 }
@@ -542,12 +569,12 @@ func securityHeadersMiddleware(next http.Handler) http.Handler {
 		h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
 		h.Set("Cross-Origin-Opener-Policy", "same-origin")
 		connectSrc := "'self'"
-		if isValidDomain(strings.Split(r.Host, ":")[0]) || strings.HasPrefix(r.Host, "127.0.0.1") || strings.HasPrefix(r.Host, "localhost") {
+		if safeHost, ok := sanitizeHostForCSP(r.Host); ok {
 			wsScheme := "wss://"
 			if r.TLS == nil && !strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
 				wsScheme = "ws://"
 			}
-			connectSrc = "'self' " + wsScheme + r.Host
+			connectSrc = "'self' " + wsScheme + safeHost
 		}
 		h.Set("Content-Security-Policy", "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; img-src 'self' data: blob:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src "+connectSrc+"; worker-src 'self' blob:; manifest-src 'self';")
 		if strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/" || !strings.Contains(r.URL.Path, ".") {
@@ -606,6 +633,43 @@ func resolveJWTSecret(dataDir string) string {
 	return secret
 }
 
+func sanitizeHostForCSP(rawHost string) (string, bool) {
+	h := rawHost
+	port := ""
+	if strings.Contains(rawHost, ":") {
+		var err error
+		h, port, err = net.SplitHostPort(rawHost)
+		if err != nil {
+			return "", false
+		}
+		pNum, pErr := strconv.Atoi(port)
+		if pErr != nil || pNum < 1 || pNum > 65535 {
+			return "", false
+		}
+	}
+	if !isValidDomain(h) && h != "127.0.0.1" && h != "localhost" {
+		return "", false
+	}
+	if port != "" {
+		return net.JoinHostPort(h, port), true
+	}
+	return h, true
+}
+
+func isAllowedUpgradeURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	switch host {
+	case "www.videxpulse.com", "videxpulse.com", "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com":
+		return true
+	default:
+		return false
+	}
+}
+
 func isAllowedAIProviderURL(rawURL string) bool {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
@@ -613,8 +677,11 @@ func isAllowedAIProviderURL(rawURL string) bool {
 	}
 	host := strings.ToLower(u.Hostname())
 	switch host {
-	case "openrouter.ai", "api.openai.com", "127.0.0.1", "localhost", "ollama":
-		return true
+	case "openrouter.ai", "api.openai.com":
+		return u.Scheme == "https"
+	case "127.0.0.1", "localhost", "ollama":
+		// Restrict loopback AI requests strictly to Ollama's port (11434) to prevent internal SSRF.
+		return u.Port() == "11434"
 	default:
 		return false
 	}
@@ -803,13 +870,32 @@ func (a *App) handleSelfUpgrade(w http.ResponseWriter, r *http.Request) {
 		if dlURL == "" {
 			dlURL = "https://www.videxpulse.com/api/builds/latest/download"
 		}
+		if !isAllowedUpgradeURL(dlURL) {
+			a.finishBgJob(jobKey, "failed", "Refusing upgrade download from untrusted or non-HTTPS URL")
+			return
+		}
+		if len(meta.SHA256) != 64 {
+			a.finishBgJob(jobKey, "failed", "Upgrade metadata missing required 64-char SHA-256 checksum (fail closed)")
+			return
+		}
 		a.bgMu.Lock()
 		if j := a.bgJobs[jobKey]; j != nil {
 			j.Message = fmt.Sprintf("Downloading VidexPulse Control Panel %s...", meta.Version)
 		}
 		a.bgMu.Unlock()
 
-		client := &http.Client{Timeout: 120 * time.Second}
+		client := &http.Client{
+			Timeout: 120 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 5 {
+					return fmt.Errorf("stopped after 5 redirects")
+				}
+				if !isAllowedUpgradeURL(req.URL.String()) {
+					return fmt.Errorf("refusing redirect to untrusted URL %s", req.URL.Host)
+				}
+				return nil
+			},
+		}
 		resp, err := client.Get(dlURL)
 		if err != nil {
 			a.finishBgJob(jobKey, "failed", fmt.Sprintf("Download failed: %v", err))
@@ -832,12 +918,13 @@ func (a *App) handleSelfUpgrade(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		tmpPath := outFile.Name()
+		const maxUpgradeBytes = 256 << 20
 		hasher := sha256.New()
-		_, copyErr := io.Copy(io.MultiWriter(outFile, hasher), resp.Body)
+		written, copyErr := io.Copy(io.MultiWriter(outFile, hasher), io.LimitReader(resp.Body, maxUpgradeBytes+1))
 		_ = outFile.Close()
-		if copyErr != nil {
+		if copyErr != nil || written > maxUpgradeBytes {
 			_ = os.Remove(tmpPath)
-			a.finishBgJob(jobKey, "failed", fmt.Sprintf("Download stream failed: %v", copyErr))
+			a.finishBgJob(jobKey, "failed", "Download stream failed or exceeded 256 MB cap")
 			return
 		}
 
@@ -854,7 +941,7 @@ func (a *App) handleSelfUpgrade(w http.ResponseWriter, r *http.Request) {
 		}
 
 		gotSHA := hex.EncodeToString(hasher.Sum(nil))
-		if meta.SHA256 != "" && !strings.EqualFold(gotSHA, meta.SHA256) {
+		if !strings.EqualFold(gotSHA, meta.SHA256) {
 			_ = os.Remove(tmpPath)
 			a.finishBgJob(jobKey, "failed", fmt.Sprintf("SHA-256 mismatch (expected %s, got %s)", meta.SHA256, gotSHA))
 			return
@@ -1098,6 +1185,12 @@ func (a *App) handleCreateSite(w http.ResponseWriter, r *http.Request) {
 	if cfg.Engine == "" {
 		cfg.Engine = proxy.EngineCaddy
 	}
+	// Strip advanced Nginx directives/rules on initial create so they must pass the dedicated settings/rules validators.
+	cfg.CustomDirectives = ""
+	cfg.Rules = nil
+	cfg.ClientMaxBody = "100M"
+	cfg.ProxyReadTimeout = "300s"
+	cfg.IndexFiles = ""
 	if err := a.Proxy.UpsertSite(cfg); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -1122,7 +1215,11 @@ func (a *App) handleCreateSite(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleDeleteSite(w http.ResponseWriter, r *http.Request) {
-	domain := chi.URLParam(r, "domain")
+	domain := strings.ToLower(strings.TrimSpace(chi.URLParam(r, "domain")))
+	if !isValidDomain(domain) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid domain name"})
+		return
+	}
 	var engine string
 	_ = a.DB.QueryRow(`SELECT proxy_engine FROM sites WHERE domain = ?`, domain).Scan(&engine)
 
@@ -2474,6 +2571,7 @@ func (a *App) handleRunCron(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	jobKey := fmt.Sprintf("cron-%d", id)
+	db.RecordAudit(a.DB, auth.ActorFromContext(r), "cron.run", strconv.Itoa(id), "manual run")
 	job := a.startBgJob(jobKey, "cron", fmt.Sprintf("Running cron job #%d...", id))
 	go func() {
 		out, rErr := a.Cron.RunNow(id)
@@ -2994,6 +3092,7 @@ func (a *App) handleSaveBrand(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleUploadBrandAsset(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 8<<20)
 	if err := r.ParseMultipartForm(8 << 20); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid multipart upload"})
 		return
@@ -3705,9 +3804,11 @@ func (a *App) handleUpdateDatabasePassword(w http.ResponseWriter, r *http.Reques
 		cleanUser = "root"
 	}
 	// With NO_BACKSLASH_ESCAPES enabled, only single quotes need doubling (doubling '\' corrupts passwords containing '\').
+	// Pass SQL via stdin and root password via MYSQL_PWD so neither password appears in /proc/<pid>/cmdline.
 	escapedPass := strings.ReplaceAll(req.Password, "'", "''")
 	sqlStmt := fmt.Sprintf("SET sql_mode='NO_BACKSLASH_ESCAPES'; ALTER USER IF EXISTS '%s'@'%%' IDENTIFIED BY '%s'; ALTER USER IF EXISTS '%s'@'localhost' IDENTIFIED BY '%s'; FLUSH PRIVILEGES;", cleanUser, escapedPass, cleanUser, escapedPass)
-	cmd := exec.Command("docker", "exec", "-e", "VX_SQL="+sqlStmt, req.Container, "sh", "-c", `if command -v mariadb >/dev/null 2>&1; then mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" -e "$VX_SQL"; else mysql -uroot -p"$MYSQL_ROOT_PASSWORD" -e "$VX_SQL"; fi`)
+	cmd := exec.Command("docker", "exec", "-i", req.Container, "sh", "-c", `export MYSQL_PWD="${MARIADB_ROOT_PASSWORD:-$MYSQL_ROOT_PASSWORD}"; if command -v mariadb >/dev/null 2>&1; then exec mariadb -uroot; else exec mysql -uroot; fi`)
+	cmd.Stdin = strings.NewReader(sqlStmt)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		msg := strings.TrimSpace(string(out))
 		log.Printf("[DB] ALTER USER failed for %s/%s: %v (%s)", req.Container, cleanUser, err, msg)

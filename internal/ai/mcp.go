@@ -361,11 +361,20 @@ func (m *MCPServer) ServeStdio(in io.Reader, out io.Writer) error {
 
 // --- Security Helpers ---
 
-var secretPattern = regexp.MustCompile(`(?i)(password|secret|token|api_key|authorization)[=:\s]+[^\s"']+`)
+var (
+	authHeaderPattern = regexp.MustCompile(`(?i)(authorization["']?\s*[:=]\s*["']?(?:bearer|basic)\s+)[^\s"',;]+`)
+	secretKVPattern   = regexp.MustCompile(`(?i)(["']?(?:password|passwd|secret|token|api_key|apikey|cookie|vxpanel_session|access_key|private_key)["']?\s*[:=]\s*["']?)[^\s"',;]+`)
+	jwtPattern        = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)
+	urlCredsPattern   = regexp.MustCompile(`(://[^:\s/@]+:)[^@\s/]+(@)`)
+)
 
 // sanitizeSecrets redacts accidental credential leaks in logs before sending to an LLM.
 func sanitizeSecrets(raw string) string {
-	return secretPattern.ReplaceAllString(raw, "$1=[REDACTED]")
+	s := authHeaderPattern.ReplaceAllString(raw, "${1}[REDACTED]")
+	s = secretKVPattern.ReplaceAllString(s, "${1}[REDACTED]")
+	s = jwtPattern.ReplaceAllString(s, "[REDACTED_JWT]")
+	s = urlCredsPattern.ReplaceAllString(s, "${1}[REDACTED]${2}")
+	return s
 }
 
 func okResult(text string) CallToolResult {
