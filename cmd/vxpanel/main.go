@@ -1043,6 +1043,27 @@ func (a *App) watchCaddyRoutes(ctx context.Context) {
 				a.syncCaddyRoutes()
 				continue
 			}
+			// Also verify EVERY individual active domain route exists so a single dropped
+			// route (e.g. Nginx edge TLS route for sarwa.in) self-heals automatically within 15s.
+			if rows, qErr := a.DB.Query(`SELECT domain FROM sites WHERE proxy_engine IN ('caddy', 'nginx') AND status = 'active'`); qErr == nil {
+				var missing []string
+				for rows.Next() {
+					var d string
+					if rows.Scan(&d) == nil && d != "" {
+						routeID := `"vxpanel_site_` + strings.ReplaceAll(d, ".", "_") + `"`
+						if !strings.Contains(trimmed, routeID) {
+							missing = append(missing, d)
+						}
+					}
+				}
+				rows.Close()
+				for _, d := range missing {
+					log.Printf("[Proxy] Caddy route missing for active site %s; self-healing...", d)
+					if err := a.applySiteWithRules(d); err != nil {
+						log.Printf("[Proxy] failed to self-heal Caddy route for %s: %v", d, err)
+					}
+				}
+			}
 		}
 	}
 }
@@ -1594,8 +1615,8 @@ func (a *App) handleInstallCorazaCaddy(w http.ResponseWriter, r *http.Request) {
 			a.finishBgJob(jobKey, "failed", "Coraza-Caddy install failed: "+err.Error())
 			return
 		}
-		// Re-sync all Caddy sites so Coraza handlers activate immediately.
-		if rows, err := a.DB.Query(`SELECT domain FROM sites WHERE proxy_engine = 'caddy'`); err == nil {
+		// Re-sync all active Caddy and Nginx sites so both Coraza handlers and Caddy edge TLS routes are restored.
+		if rows, err := a.DB.Query(`SELECT domain FROM sites WHERE proxy_engine IN ('caddy', 'nginx') AND status = 'active'`); err == nil {
 			var domains []string
 			for rows.Next() {
 				var d string
